@@ -8248,6 +8248,8 @@ def _log_legend(sources, width=80):
             line = "    "
         line += " " + entry
     lines.append(line)
+    if "M" in sources:
+        lines.append("BestBound: * => HiGHS's dual bound (feed_highs)")
     return "\n".join(lines)
 
 
@@ -15136,6 +15138,11 @@ class _BranchAndBound:
         if bound is None:
             bound = self.proven_bound()
         best = np.inf if self.incumbent is None else self.incumbent[0]
+        # ``*``: the bound is HiGHS's (``feed_highs``), not the search's.
+        highs = self.highs_floor()
+        bound_text = _log_value(self.model_value(bound))
+        if np.isfinite(highs) and np.isfinite(bound) and highs >= bound:
+            bound_text += "*"
         gap = self.gap(bound)
         if not np.isfinite(gap):
             gap_text = "inf"
@@ -15148,7 +15155,7 @@ class _BranchAndBound:
         print(
             f" {source:1.1} {_log_count(self.nodes):>7} {_log_count(len(self.open) + len(self.exact_reserved)):>7}"
             f"   {_log_count(leaves):>7} {100 * self.explored():6.2f}%"
-            f"   {_log_value(self.model_value(bound)):<15}"
+            f"   {bound_text:<15}"
             f" {_log_value(self.model_value(best)):<15} {gap_text:>8}"
             f"   {len(self.cut_pool):6d} {len(self.cut_list):6d} {conflicts:6d}"
             f"   {_log_count(self.lp_epochs):>7} {now - self.start:7.1f}s"
