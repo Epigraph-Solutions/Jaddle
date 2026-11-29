@@ -7468,6 +7468,56 @@ def linking_blocks(
     )
 
 
+def _stop_on(highs, stop):
+    """Make ``highs``'s MIP solves stop once ``stop`` (a ``threading.Event``)
+    is set: its MIP interrupt callback, which HiGHS calls between nodes,
+    asks it to stop (status ``kInterrupt``, with the best point so far).
+    ``Highs.cancelSolve`` alone does not stop a solve without such a
+    callback: on rmine11 a MIP ran on 60 s after it, and with the interrupt
+    callbacks started but not answering it ran on too; answered this way,
+    it stopped 2.7 s after the event. Only the MIP callback is started: the
+    simplex one runs every iteration and would take the GIL from the
+    search's thread that often. Replaces any callback ``highs`` had.
+    ``highs`` may be a tuple whose first item is the instance (as
+    ``_highs_local_branching`` returns). Returns ``highs`` as given."""
+    import highspy
+
+    def callback(kind, message, out, data_in, user_data):
+        if stop.is_set():
+            data_in.user_interrupt = True
+
+    instance = highs[0] if isinstance(highs, tuple) else highs
+    instance.setCallback(callback, None)
+    instance.startCallback(highspy.cb.HighsCallbackType.kCallbackMipInterrupt)
+    return highs
+
+
+# How long a lane's shutdown waits for its running jobs to finish once told
+# to stop (``_wait_stopped``), in seconds: a job that cannot be interrupted
+# (a numba separation round, a single time-limited LP) ends within its own
+# limit, normally well inside this.
+_SHUTDOWN_WAIT = 30.0
+
+
+def _wait_stopped(futures, name, timeout=_SHUTDOWN_WAIT):
+    """Wait for a lane's running jobs (``futures``, already told to stop) to
+    finish, so no work of the search outlives ``solve``; queued ones are
+    cancelled. Prints the lane's name if any is still running after
+    ``timeout`` (it is left to finish on its own)."""
+    from concurrent.futures import wait
+
+    # Only those that could not be cancelled: a queued future cancelled
+    # behind a running one is not "done" for ``wait`` until its worker
+    # dequeues it, so waiting on it would take the whole timeout.
+    futures = [f for f in futures if f is not None and not f.cancel()]
+    if not futures:
+        return True
+    _, running = wait(futures, timeout=timeout)
+    if running:
+        print(f"jaddle: {len(running)} {name} job(s) still running {timeout:.0f}s after the search ended")
+    return not running
+
+
 class _HighsHolder:
     """The HiGHS instance a background job is running, so another thread
     can stop it (``cancel``): a block's solve runs to its own time limit
@@ -7476,6 +7526,7 @@ class _HighsHolder:
     def __init__(self):
         self.current = None
         self.cancelled = False
+        self.stop = threading.Event()  # answers the solve's interrupt callback
         self.lock = threading.Lock()
         # Progress, for the search's result (``negotiate_blocks`` fills it).
         self.stats = {}
@@ -7484,7 +7535,7 @@ class _HighsHolder:
         with self.lock:
             if self.cancelled:
                 return False
-            self.current = highs
+            self.current = _stop_on(highs, self.stop)
         try:
             highs.run()
         finally:
@@ -7495,6 +7546,7 @@ class _HighsHolder:
     def cancel(self):
         with self.lock:
             self.cancelled = True
+            self.stop.set()
             if self.current is not None:
                 try:
                     self.current.cancelSolve()
@@ -7626,6 +7678,147 @@ class SettingsQueue:
         with self.lock:
             changes, self.pending = self.pending, []
         return changes
+
+
+class SearchStatus:
+    """A live view of a running search (``solve(status=...)``). The search
+    publishes a snapshot at its polls (between batches, as it takes an
+    ``IncumbentQueue``'s points), at most every ``every`` seconds, and once
+    more when it ends; any thread reads the latest with ``snapshot`` (a
+    dict, ``None`` before the first). Values are in the model's own sense,
+    offset included, as ``solve``'s result:
+
+    * ``"seconds"``, ``"phase"`` (``"root"``, ``"tree"`` or ``"done"``),
+      ``"status"`` (``None`` while it runs, then the result's);
+    * ``"nodes"``, ``"open_nodes"``, ``"nodes_per_second"`` (over the last
+      30 s), ``"objective"`` (``None`` without an incumbent),
+      ``"incumbents"``, ``"bound"`` (the proven bound), ``"search_bound"``
+      (the one the search prunes on) and ``"gap"``;
+    * ``"bound_holder"``: what holds ``"bound"`` (``bound_holder``'s dict:
+      its ``"source"``, and for a node its id, depth, bound, proven bound,
+      times queued and how long it has held the bound), and
+      ``"bound_unchanged_seconds"``, how long ``"bound"`` has not risen;
+    * ``"time"``: where the search's time went (``time_accounting``).
+
+    Reading costs the search nothing; publishing walks the open nodes once
+    a snapshot."""
+
+    def __init__(self, every=1.0):
+        if not float(every) > 0:
+            raise ValueError(f"every must be positive, not {every!r}")
+        self.every = float(every)
+        self.lock = threading.Lock()
+        self._snapshot = None
+        self.published = 0
+
+    def snapshot(self):
+        """The latest snapshot (a new dict a publish; do not change it), or
+        ``None`` before the first."""
+        with self.lock:
+            return self._snapshot
+
+    def _publish(self, snapshot):
+        with self.lock:
+            self._snapshot = snapshot
+            self.published += 1
+
+
+class NodeQueue:
+    """Open nodes handed out while ``solve`` runs (``solve(node_queue=...)``),
+    and bounds another thread proves on them.
+
+    At its polls (at most every ``every`` seconds) the search publishes the
+    ``size`` open nodes of lowest bound; ``nodes`` returns them as dicts with
+    the node's ``"id"``, ``"bound"`` and ``"proven"`` (the model's sense),
+    ``"depth"``, and its box ``"lower"`` and ``"upper"`` (one entry per
+    column of the model). A node's region is its box intersected with the
+    model's rows; the search's own rows (cuts, symmetry rows) only remove
+    points from it.
+
+    ``submit_bound(id, value)`` says every feasible point of the model in the
+    node's box has an objective no better than ``value`` (at least ``value``
+    for a minimisation, at most for a maximisation); ``close(id)`` says the
+    box holds no feasible point. The search takes these at its next poll and
+    **trusts them**, as it does incumbents: a wrong one can cut off the
+    optimum. A claim raises the node's bound and proven bound (``value`` at
+    or past the cutoff prunes it), wherever the node is; if the node has
+    been split since it was published, every open node inside its box gets
+    the bound instead. The node's children inherit a raised bound.
+
+    With ``hold_seconds`` the published nodes are held out of the search
+    until a claim on them arrives or ``hold_seconds`` pass, so it does not
+    split the nodes being worked on (the lowest-bound nodes are the ones a
+    best-bound search takes next); held nodes still count towards the
+    bound, the checkpoint and the result. At most ``size`` nodes are held;
+    they all go back when nothing else is left to search. Without it, the
+    published nodes stay in the search.
+
+    ``stats`` counts the claims received, those that found a node
+    (``applied``) or none (``stale``), and the nodes they raised and
+    pruned. Not with ``presolve=True`` (boxes in HiGHS's presolved columns)
+    or ``tree="lean"``."""
+
+    def __init__(self, size=8, every=1.0, hold_seconds=None):
+        if int(size) != size or size < 1:
+            raise ValueError(f"size must be a positive integer, not {size!r}")
+        if not float(every) > 0:
+            raise ValueError(f"every must be positive, not {every!r}")
+        if hold_seconds is not None and not float(hold_seconds) > 0:
+            raise ValueError(f"hold_seconds must be positive or None, not {hold_seconds!r}")
+        self.size = int(size)
+        self.every = float(every)
+        self.hold_seconds = None if hold_seconds is None else float(hold_seconds)
+        self.lock = threading.Lock()
+        self._nodes = []
+        self.pending = []
+        self.published = 0  # nodes published, counting repeats
+        self.received = 0
+        self.applied = 0
+        self.stale = 0
+        self.nodes_raised = 0
+        self.nodes_pruned = 0
+
+    def nodes(self):
+        """The nodes last published (a new list a publish), lowest bound
+        first."""
+        with self.lock:
+            return list(self._nodes)
+
+    def submit_bound(self, node_id, value):
+        """Every feasible point in node ``node_id``'s box has an objective no
+        better than ``value`` (the model's sense). Thread-safe and
+        non-blocking."""
+        value = float(value)
+        if np.isnan(value):
+            raise ValueError("value must not be NaN")
+        with self.lock:
+            self.pending.append((int(node_id), "bound", value))
+
+    def close(self, node_id):
+        """Node ``node_id``'s box holds no feasible point."""
+        with self.lock:
+            self.pending.append((int(node_id), "close", None))
+
+    def poll(self):
+        with self.lock:
+            claims, self.pending = self.pending, []
+        self.received += len(claims)
+        return claims
+
+    def _publish(self, nodes):
+        with self.lock:
+            self._nodes = nodes
+            self.published += len(nodes)
+
+    def stats(self):
+        return {
+            "published": self.published,
+            "received": self.received,
+            "applied": self.applied,
+            "stale": self.stale,
+            "nodes_raised": self.nodes_raised,
+            "nodes_pruned": self.nodes_pruned,
+        }
 
 
 class _HighsFeed:
@@ -8423,6 +8616,20 @@ def _batched_node_lp_keys():
     }
 
 
+# A "bound unchanged" line (``track_bound_holder``, ``verbose``) once the
+# reported bound has not risen for this long in the tree, and at most this
+# often; the window ``SearchStatus``'s node rate is measured over; and the
+# published nodes' boxes a ``NodeQueue`` claim can still find after the node
+# was split (their changes, kept by reference).
+_BOUND_HELD_LOG_SECONDS = 60.0
+_STATUS_RATE_SECONDS = 30.0
+_NODE_QUEUE_BOXES = 4096
+
+# Node ids (``_Node.uid``): one counter for the process, so ids stay unique
+# across sub-searches and restarts. ``next`` on it is atomic under the GIL.
+_NODE_IDS = itertools.count(1)
+
+
 class _Node:
     """An open node: its bound, depth, bound changes against the root (as
     ``(index, lower, upper)``), the parent's warm start, the branching
@@ -8457,6 +8664,8 @@ class _Node:
         "lean_basis",
         "lean_rows",
         "lean_timeouts",
+        "uid",
+        "pushes",
     )
 
     def __init__(
@@ -8529,6 +8738,11 @@ class _Node:
         self.lean_rows = None
         # Times its lean LP hit its time limit (each retry's limit is 4x).
         self.lean_timeouts = 0
+        # A process-wide id (``SearchStatus``'s bound holder, ``NodeQueue``)
+        # and the times it entered the open heap (``push``): more than once
+        # means it went back unsplit (tree cuts, an interrupt, a lane).
+        self.uid = next(_NODE_IDS)
+        self.pushes = 0
 
     @property
     def warm(self):
@@ -9028,6 +9242,9 @@ class _SubMipLane:
         # Local branching's, with its distance row.
         self.held_local = None
         self.job = None  # (future, kind)
+        # Set by ``shutdown``: the held instances' MIP interrupt callbacks
+        # (``_stop_on``) answer it, so a running job stops within a node.
+        self.stop = threading.Event()
 
     def busy(self):
         return self.job is not None
@@ -9043,7 +9260,7 @@ class _SubMipLane:
         def job():
             started = time.time()
             if self.held is None or self.held[0] is not mip:
-                self.held = (mip, _highs_submip(mip, is_int))
+                self.held = (mip, _stop_on(_highs_submip(mip, is_int), self.stop))
             highs = self.held[1]
             saved = {key: highs.getOptionValue(key)[1] for key in options}
             try:
@@ -9066,7 +9283,9 @@ class _SubMipLane:
         def job():
             started = time.time()
             if self.held_proximity is None or self.held_proximity[0] is not mip:
-                self.held_proximity = (mip, _highs_proximity(mip, is_int))
+                self.held_proximity = (
+                    mip, _stop_on(_highs_proximity(mip, is_int), self.stop)
+                )
             x, empty = _proximity_job(
                 self.held_proximity[1], mip, is_int, center, lower, upper, cutoff, seconds
             )
@@ -9084,7 +9303,9 @@ class _SubMipLane:
         def job():
             started = time.time()
             if self.held_local is None or self.held_local[0] is not mip:
-                self.held_local = (mip, _highs_local_branching(mip, is_int))
+                self.held_local = (
+                    mip, _stop_on(_highs_local_branching(mip, is_int), self.stop)
+                )
             x, empty = _local_branching_job(
                 self.held_local[1], mip, center, lower, upper, k, cutoff, seconds
             )
@@ -9108,17 +9329,11 @@ class _SubMipLane:
         return kind, x, empty, seconds
 
     def shutdown(self):
-        """Stop: a running HiGHS search is cancelled, a queued one dropped."""
-        if self.job is not None:
-            self.job[0].cancel()
-            self.job = None
-        for held in (self.held, self.held_proximity, self.held_local):
-            if held is not None:
-                try:
-                    highs = held[1][0] if isinstance(held[1], tuple) else held[1]
-                    highs.cancelSolve()
-                except Exception:
-                    pass
+        """Stop: a running HiGHS search is interrupted (``_stop_on``) and
+        waited for, a queued one dropped."""
+        self.stop.set()
+        job, self.job = self.job, None
+        _wait_stopped([None if job is None else job[0]], "sub-MIP")
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -9256,7 +9471,7 @@ class _LevelLane:
                 self.stop.wait(0.1)  # nothing to search until the search moves
                 continue
             if held is None or held[0] is not mip:
-                held = (mip, _highs_submip(mip, is_int))
+                held = (mip, _stop_on(_highs_submip(mip, is_int), self.stop))
                 self.highs = held[1]
             lo = np.array(lower, np.float64)
             up = np.array(upper, np.float64)
@@ -9282,13 +9497,18 @@ class _LevelLane:
                 self.tries[i] += 1
 
     def shutdown(self):
-        """Stop the thread; a running HiGHS search is cancelled."""
+        """Stop the thread: a running HiGHS search is interrupted
+        (``_stop_on``) and the thread waited for."""
         self.stop.set()
         if self.highs is not None:
             try:
                 self.highs.cancelSolve()
             except Exception:
                 pass
+        if self.thread is not None:
+            self.thread.join(timeout=_SHUTDOWN_WAIT)
+            if self.thread.is_alive():
+                print(f"jaddle: the objective level thread still running {_SHUTDOWN_WAIT:.0f}s after the search ended")
 
 
 def exact_lane_bounds(mip, terms, box, out, children):
@@ -9354,6 +9574,11 @@ class _ExactLane:
         self.local = threading.local()  # each thread's (mip, Highs)
         # Queued and running jobs, in order: (future, node, box, cut version).
         self.jobs = []
+        # Set by ``shutdown``: a running job returns at its next step
+        # (each HiGHS call in it is limited to ``seconds``).
+        self.stop = threading.Event()
+        # Jobs ``drop`` forgot while they ran, for ``shutdown`` to wait for.
+        self.abandoned = []
 
     def room(self):
         """Whether another node may be queued: up to two a thread, so a
@@ -9387,7 +9612,15 @@ class _ExactLane:
         lower, upper = (np.array(b, np.float64) for b in lp_box)
         node_box = (np.array(box[0], np.float64), np.array(box[1], np.float64))
 
+        def stopped():
+            return (
+                ("failed", None, None, None), [], 0.0, 0.0,
+                dict(pivots=0, warm=False, mip=mip, basis=None, sides={}, crossover=None),
+            )
+
         def job():
+            if self.stop.is_set():
+                return stopped()
             started = time.time()
             highs = self._held(mip)
             crossed = None
@@ -9399,8 +9632,12 @@ class _ExactLane:
                 pivots = int(highs.getInfo().simplex_iteration_count)
                 if out[0] == "failed" and start is not None:
                     out = None  # not solved in time: the crossover instead
+            if self.stop.is_set():
+                return stopped()
             if out is None and start is not None:
                 crossed = self.cross_over(mip, lower, upper, start)
+            if self.stop.is_set():
+                return stopped()
             if out is not None:
                 pass
             elif crossed is not None and crossed["basis"] is None:
@@ -9589,16 +9826,24 @@ class _ExactLane:
 
     def drop(self):
         """Forget every job (queued ones are cancelled; running ones finish
-        on their own) and return their nodes, unsolved."""
+        on their own, and ``shutdown`` waits for them) and return their
+        nodes, unsolved."""
         nodes = []
+        self.abandoned = [future for future in self.abandoned if not future.done()]
         for future, node, _, _ in self.jobs:
-            future.cancel()
+            if not future.cancel():
+                self.abandoned.append(future)
             nodes.append(node)
         self.jobs = []
         return nodes
 
     def shutdown(self):
+        """Stop: queued jobs are dropped, running ones return at their next
+        step and are waited for (``_wait_stopped``)."""
+        self.stop.set()
         self.drop()
+        running, self.abandoned = self.abandoned, []
+        _wait_stopped(running, "exact lane")
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -9622,7 +9867,9 @@ _RESTART_PRESOLVE_MIN_SHARE = 0.1
 _TREE_RENS_MIN_FIXED = 0.3
 
 
-def _cutoff_probe(highs, mip, lower, upper, cols, cutoff, terms, iterations, deadline):
+def _cutoff_probe(
+    highs, mip, lower, upper, cols, cutoff, terms, iterations, deadline, stop=None
+):
     """
     Cutoff probing on one thread (``_ProbeLane``): the LP of ``mip``'s rows
     (``highs``: ``_highs_rows``) over ``[lower, upper]``, then for each
@@ -9699,7 +9946,7 @@ def _cutoff_probe(highs, mip, lower, upper, cols, cutoff, terms, iterations, dea
         fresh = 0
         side_iterations = unlimited if iterations is None else int(iterations)
         for j in np.asarray(cols, np.int64).tolist():
-            if time.time() >= deadline:
+            if time.time() >= deadline or (stop is not None and stop.is_set()):
                 out["status"] = "time"
                 break
             lo, up = float(lower[j]), float(upper[j])
@@ -9799,6 +10046,8 @@ class _ProbeLane:
         self.local = threading.local()
         self.jobs = []
         self.started = None
+        # Set by ``shutdown``: a job stops before its next column.
+        self.stop = threading.Event()
 
     def busy(self):
         return bool(self.jobs)
@@ -9815,7 +10064,8 @@ class _ProbeLane:
             if held is None or held[0] is not mip:
                 held = self.local.held = (mip, _highs_rows(mip))
             return _cutoff_probe(
-                held[1], mip, lower, upper, chunk, cutoff, terms, iterations, deadline
+                held[1], mip, lower, upper, chunk, cutoff, terms, iterations, deadline,
+                stop=self.stop,
             )
 
         self.started = time.time()
@@ -9842,9 +10092,11 @@ class _ProbeLane:
         return results, time.time() - self.started
 
     def shutdown(self):
-        for job in self.jobs:
-            job.cancel()
-        self.jobs = []
+        """Stop: queued jobs are dropped, running ones stop before their
+        next column and are waited for (``_wait_stopped``)."""
+        self.stop.set()
+        jobs, self.jobs = self.jobs, []
+        _wait_stopped(jobs, "cutoff probing")
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -10484,6 +10736,8 @@ class _BranchAndBound:
         checkpoint=None,
         checkpoint_every=60.0,
         resume_from=None,
+        status=None,
+        node_queue=None,
         interrupt=None,
     ):
         # Every setting, for sub-searches (``jaddle_rins``).
@@ -10516,6 +10770,34 @@ class _BranchAndBound:
         # Called with each new incumbent (``incumbent_callback``), outermost
         # search only: a sub-search's points reach it through the parent's.
         self.incumbent_callback = incumbent_callback if interrupt is None else None
+        # The live snapshot (``status``, ``publish_status``) and the nodes
+        # handed out (``node_queue``, ``service_node_queue``), outermost
+        # search only.
+        self.status_board = status if interrupt is None else None
+        self.node_queue = node_queue if interrupt is None else None
+        if self.node_queue is not None and tree == "lean":
+            raise ValueError("node_queue needs tree='jaddle', not 'lean'")
+        self.status_due = 0.0  # when the next snapshot is due
+        self.node_queue_due = 0.0  # when the next nodes are published
+        # Nodes held out of the search for the node queue
+        # (``NodeQueue.hold_seconds``): uid -> (node, release time).
+        self.delegated = {}
+        # Published boxes by node uid, for claims on nodes split since
+        # (the last ``_NODE_QUEUE_BOXES``).
+        self.delegated_boxes = collections.OrderedDict()
+        # Where the tree loop's time goes (``time_accounting``): seconds by
+        # step, measured around each step of ``_tree``'s loop.
+        self.loop_seconds = collections.defaultdict(float)
+        self.tree_started_at = None  # when the first tree round began
+        # The bound holder's history (``track_bound_holder``): the holder's
+        # key, and the time and node count since it has held; the proven
+        # bound's last rise; the last "bound held" log line.
+        self.holder_key = None
+        self.holder_since = (time.time(), 0)
+        self.bound_seen = (-np.inf, time.time())
+        self.bound_held_logged = 0.0
+        self.rate_samples = collections.deque()  # (time, nodes), last 30 s
+        self.status_seconds = 0.0  # in ``service_status``
         # The tree's state written to ``checkpoint`` every ``checkpoint_every``
         # seconds and when the search ends (``write_checkpoint``), and the
         # state a search resumes from (``resume_from``, ``apply_resume``):
@@ -10833,6 +11115,7 @@ class _BranchAndBound:
         # takes the cuts (``submit_cut_job``, ``collect_cut_job``).
         self.tree_cut_async = bool(tree_cut_async)
         self._cut_worker = None  # its ThreadPoolExecutor, made on first use
+        self._cut_stop = threading.Event()  # set when the search ends (``run``)
         self._cut_job = None  # (future, base) of the separation in flight
         self.tree_cut_async_jobs = 0
         self.tree_cut_rounds = int(tree_cut_rounds)
@@ -11960,8 +12243,10 @@ class _BranchAndBound:
     def collect_highs_feed(self):
         """HiGHS's improving points (``feed_highs``) as incumbents (``M``),
         and the user's (``incumbent_queue``, ``A``); the user's setting
-        changes (``settings_queue``)."""
+        changes (``settings_queue``); the status snapshot and node queue
+        (``service_status``)."""
         self.apply_settings_queue()
+        self.service_status()
         if self.highs_feed is not None:
             for x in self.highs_feed.poll():
                 self.try_incumbent(x, "M", None)
@@ -12200,6 +12485,7 @@ class _BranchAndBound:
     def push(self, node):
         if node.cut_version is None:
             node.cut_version = self.cut_version
+        node.pushes += 1
         order = next(self.counter)
         heapq.heappush(self.open, (self.key(node, order), order, node))
         if self.warm_start_memory is not None:
@@ -12325,6 +12611,8 @@ class _BranchAndBound:
             nodes += self.exact_unevaluated
         if self.lean_active:
             nodes += list(self.lean_active.values())
+        # Held for the node queue (``NodeQueue.hold_seconds``).
+        nodes += [node for node, _ in self.delegated.values()]
         return iter(nodes)
 
     def plunging(self):
@@ -15182,6 +15470,344 @@ class _BranchAndBound:
             except Exception:  # a list changed under the read: next time
                 pass
 
+    # -- introspection (``status``, ``node_queue``) ---------------------------
+    def time_accounting(self):
+        """Where the search's time went, in seconds: ``"root"`` (before the
+        first tree round), ``"tree"`` (``tree_elapsed``), ``"tree_loop"``
+        (the tree loop's steps, measured around each, which partition its
+        time: ``"checkpoint"``, ``"poll"`` (background heuristics, the
+        queues, HiGHS's feed), ``"lanes"`` (the exact and sub-MIP lanes'
+        collection and feeding), ``"batches"`` (``batch_step``) or, one node
+        at a time, ``"node_lp"``, ``"node_cuts"`` and ``"evaluate"``, then
+        ``"other"``), and ``"within"``, counters kept inside those steps,
+        which may overlap one another: ``"device_wait"`` (the host blocked
+        on the device's batch LPs and children), ``"host_evaluate"`` (the
+        batches' evaluation on the host), ``"branching"``, ``"bounds"``,
+        ``"strong_branching"``, ``"tree_cuts"``, ``"heuristics"`` (on the
+        search's thread) and ``"exact_service"``. ``"background"`` has the
+        threads' own busy time (``"workers"``, ``"submip"``), which runs
+        beside the rest. ``"device_wait_share"`` is ``device_wait`` over
+        the tree's time: a small share with an idle device means the host
+        is the bottleneck."""
+        tree = self.tree_elapsed()
+        loop = dict(self.loop_seconds)
+        if loop:
+            loop["other"] = max(0.0, tree - sum(loop.values()))
+        started = self.tree_started_at
+        root = (started if started is not None else time.time()) - self.start
+        wait = getattr(self, "batch_wait_seconds", 0.0)
+        return {
+            "root": root,
+            "tree": tree,
+            "tree_loop": loop,
+            "within": {
+                "device_wait": wait,
+                "host_evaluate": getattr(self, "batch_evaluate_seconds", 0.0),
+                "branching": getattr(self, "branch_seconds", 0.0),
+                "bounds": getattr(self, "bound_seconds", 0.0),
+                "strong_branching": getattr(self, "strong_branch_seconds", 0.0),
+                "tree_cuts": getattr(self, "tree_cut_seconds", 0.0),
+                "heuristics": getattr(self, "heuristic_seconds", 0.0),
+                "exact_service": getattr(self, "exact_collect_seconds", 0.0),
+                "status_and_node_queue": self.status_seconds,
+            },
+            "background": {
+                "workers": getattr(self, "worker_seconds", 0.0),
+                "submip": getattr(self, "submip_lane_seconds", 0.0),
+            },
+            "device_wait_share": wait / tree if tree > 0 else 0.0,
+        }
+
+    def _bound_sources(self):
+        """``(proven bound, source, node)`` for every place ``proven_bound``
+        takes a bound from, in its order."""
+        for _, _, node in self.open:
+            yield node.proven, "open", node
+        if self.plunge_node is not None:
+            yield self.plunge_node.proven, "plunge", self.plunge_node
+        if self.exact_lane is not None:
+            for entry in self.exact_reserved:
+                yield entry[2].proven, "exact_lane", entry[2]
+            for node in self.exact_lane.nodes():
+                yield node.proven, "exact_lane", node
+            for node in self.exact_unevaluated:
+                yield node.proven, "exact_lane", node
+        if self.lean_active:
+            for node in self.lean_active.values():
+                yield node.proven, "lean", node
+        for node, _ in self.delegated.values():
+            yield node.proven, "node_queue", node
+        for d in self.deferred_branches:
+            yield d["node"].proven, "deferred", d["node"]
+        for node in self.batch_waiting:
+            yield node.proven, "batch", node
+        for node in self.pipeline_nodes():
+            yield node.proven, "pipeline", node
+        yield self.proven_closed, "closed", None
+        yield self.active_proven, "root", None
+
+    def bound_holder(self):
+        """What holds the reported bound (``proven_bound``): a dict with its
+        ``"source"`` (``"open"``, ``"plunge"``, ``"exact_lane"``,
+        ``"lean"``, ``"node_queue"`` (held for a ``NodeQueue``),
+        ``"deferred"`` (evaluated in a batch, not yet split), ``"batch"``,
+        ``"pipeline"``, ``"closed"`` (a region closed on a bound weaker than
+        it pruned on), ``"root"``, a floor (``"restart_floor"``,
+        ``"objective_levels"``, ``"highs"``), ``"incumbent"`` (the gap is
+        closed) or ``"none"``), its ``"bound"`` (the model's sense) and, for
+        a node, ``"node"``: its ``"id"``, ``"depth"``, ``"bound"`` and
+        ``"proven"`` (the model's sense) and ``"pushes"`` (times it entered
+        the open heap: more than one means it went back unsplit)."""
+        value, source, holder = np.inf, "none", None
+        for bound, kind, node in self._bound_sources():
+            if bound < value:
+                value, source, holder = bound, kind, node
+        for floor, kind in (
+            (self.proven_floor, "restart_floor"),
+            (self.level_floor(), "objective_levels"),
+            (self.highs_floor(), "highs"),
+        ):
+            if floor > value:
+                value, source, holder = floor, kind, None
+        if self.incumbent is not None and self.incumbent[0] < value:
+            value, source, holder = self.incumbent[0], "incumbent", None
+        out = {"source": source, "bound": self.model_value(value), "node": None}
+        if holder is not None:
+            out["node"] = {
+                "id": holder.uid,
+                "depth": holder.depth,
+                "bound": self.model_value(holder.bound),
+                "proven": self.model_value(holder.proven),
+                "pushes": holder.pushes,
+            }
+        return out
+
+    def track_bound_holder(self, now):
+        """The bound holder (``bound_holder``) with how long it has held:
+        ``"held_seconds"`` and ``"held_nodes"`` (nodes the search finished
+        meanwhile) since the holder last changed, and the seconds the
+        reported bound has not risen (``"bound_unchanged_seconds"``).
+        With ``verbose``, a line once a minute while the bound has not risen
+        for a minute of the tree, naming what holds it."""
+        holder = self.bound_holder()
+        node = holder["node"]
+        key = (holder["source"], None if node is None else node["id"])
+        if key != self.holder_key:
+            self.holder_key = key
+            self.holder_since = (now, self.nodes)
+        holder["held_seconds"] = now - self.holder_since[0]
+        holder["held_nodes"] = self.nodes - self.holder_since[1]
+        bound = self.proven_bound()
+        if bound > self.bound_seen[0] + 1e-12 * (1.0 + abs(bound)) or not np.isfinite(
+            self.bound_seen[0]
+        ):
+            self.bound_seen = (bound, now)
+        unchanged = now - self.bound_seen[1]
+        holder["bound_unchanged_seconds"] = unchanged
+        if (
+            self.verbose
+            and self.tree_clock is not None
+            and unchanged >= _BOUND_HELD_LOG_SECONDS
+            and now - self.bound_held_logged >= _BOUND_HELD_LOG_SECONDS
+        ):
+            self.bound_held_logged = now
+            where = holder["source"]
+            if node is not None:
+                where += (
+                    f" node {node['id']} (depth {node['depth']}, bound "
+                    f"{_log_value(node['bound'])}, proven {_log_value(node['proven'])}, "
+                    f"queued {node['pushes']} times)"
+                )
+            print(
+                f"Bound {_log_value(holder['bound'])} unchanged for {unchanged:.0f}s: "
+                f"held by {where} for {holder['held_seconds']:.0f}s, "
+                f"{holder['held_nodes']} nodes"
+            )
+        return holder
+
+    def service_status(self, final=None):
+        """The status snapshot (``status``) when one is due or the search
+        ends (``final``: the result's status), and the node queue's claims
+        and nodes (``service_node_queue``)."""
+        started = time.perf_counter()
+        try:
+            if self.node_queue is not None and final is None:
+                self.service_node_queue()
+            board = self.status_board
+            now = time.time()
+            if board is None and not self.verbose:
+                return
+            if final is None and now < self.status_due:
+                return
+            self.status_due = now + (board.every if board is not None else 1.0)
+            holder = self.track_bound_holder(now)
+            if board is None:
+                return
+            samples = self.rate_samples
+            samples.append((now, self.nodes))
+            while len(samples) > 2 and now - samples[0][0] > _STATUS_RATE_SECONDS:
+                samples.popleft()
+            span = samples[-1][0] - samples[0][0]
+            rate = (samples[-1][1] - samples[0][1]) / span if span > 0 else 0.0
+            bound = self.proven_bound()
+            open_count = sum(1 for _ in self.open_nodes())
+            if final is not None:
+                phase = "done"
+            elif self.tree_clock is not None:
+                phase = "tree"
+            else:
+                phase = "root"
+            board._publish(
+                {
+                    "seconds": now - self.start,
+                    "phase": phase,
+                    "status": final,
+                    "nodes": self.nodes,
+                    "open_nodes": open_count,
+                    "nodes_per_second": rate,
+                    "objective": (
+                        None if self.incumbent is None
+                        else self.model_value(self.incumbent[0])
+                    ),
+                    "incumbents": len(self.history),
+                    "bound": self.model_value(bound),
+                    "search_bound": self.model_value(self.global_bound()),
+                    "gap": self.gap(bound),
+                    "bound_holder": holder,
+                    "bound_unchanged_seconds": holder["bound_unchanged_seconds"],
+                    "time": self.time_accounting(),
+                }
+            )
+        finally:
+            self.status_seconds += time.perf_counter() - started
+
+    def min_form(self, model_value):
+        """A model-sense objective value in the search's form (minimisation,
+        without the offset): ``model_value``'s inverse."""
+        return self.mip.sign * float(model_value) - self.mip.offset
+
+    def live_nodes(self):
+        """Every node that may still be split, wherever it is, with the
+        deferred-branch entry that holds it (``None`` elsewhere)."""
+        for node in self.open_nodes():
+            yield node, None
+        for d in self.deferred_branches:
+            yield d["node"], d
+        for node in self.batch_waiting:
+            yield node, None
+        for node in self.pipeline_nodes():
+            yield node, None
+
+    def raise_node(self, node, entry, value):
+        """Raise ``node``'s bound and proven bound to ``value`` (a
+        ``NodeQueue`` claim, the search's form). Returns whether it rose."""
+        rose = value > node.proven or value > node.bound
+        node.bound = max(node.bound, value)
+        node.proven = max(node.proven, value)
+        if entry is not None:
+            entry["bound"] = max(entry["bound"], value)
+        return rose
+
+    def service_node_queue(self):
+        """The node queue's turn at a poll: apply the claims sent since the
+        last (``NodeQueue``), release held nodes whose hold is over, then
+        publish (and with ``hold_seconds`` hold) the open nodes of lowest
+        bound when due."""
+        queue = self.node_queue
+        claims = queue.poll()
+        rekey = False
+        if claims:
+            live = {}
+            for node, entry in self.live_nodes():
+                live.setdefault(node.uid, (node, entry))
+            for uid, kind, value in claims:
+                v = np.inf if kind == "close" else self.min_form(value)
+                hits = []
+                if uid in live:
+                    hits.append(live[uid])
+                elif uid in self.delegated_boxes:
+                    # Split since it was published: every live node inside
+                    # its box holds only points of its region. Its box is
+                    # the root box with its changes, and the root box only
+                    # tightens, so only the changed bounds need checking.
+                    changes = self.delegated_boxes[uid]
+                    for node, entry in live.values():
+                        if changes is not None:
+                            idx, lo, up = changes
+                            lower, upper = self.expand(node.changes)
+                            if not (np.all(lower[idx] >= lo) and np.all(upper[idx] <= up)):
+                                continue
+                        hits.append((node, entry))
+                if not hits:
+                    queue.stale += 1
+                    continue
+                queue.applied += 1
+                for node, entry in hits:
+                    if self.raise_node(node, entry, v):
+                        queue.nodes_raised += 1
+                    held = self.delegated.pop(node.uid, None)
+                    if held is not None:
+                        if node.bound >= self.cutoff():
+                            queue.nodes_pruned += 1
+                            self.close(node.bound, proven=node.proven)
+                        else:
+                            self.push(node)
+                    else:
+                        rekey = True
+                        if node.bound >= self.cutoff():
+                            queue.nodes_pruned += 1
+        if rekey:
+            self.rekey()  # nodes past the cutoff close when taken
+        now = time.time()
+        for uid in [u for u, (_, until) in self.delegated.items() if until <= now]:
+            node, _ = self.delegated.pop(uid)
+            self.push(node)
+        if now < self.node_queue_due or not self.tree_started:
+            return
+        self.node_queue_due = now + queue.every
+        hold = queue.hold_seconds
+        room = queue.size - len(self.delegated) if hold is not None else queue.size
+        picked = []
+        if room > 0 and self.open:
+            # Held at most once: a node a claim sent back stays in the search.
+            fresh = self.open
+            if hold is not None:
+                fresh = (e for e in self.open if e[2].uid not in self.delegated_boxes)
+            picked = heapq.nsmallest(room, fresh, key=lambda e: e[2].bound)
+        if hold is not None and picked:
+            taken = {id(entry[2]) for entry in picked}
+            self.open = [entry for entry in self.open if id(entry[2]) not in taken]
+            heapq.heapify(self.open)
+            for entry in picked:
+                self.delegated[entry[2].uid] = (entry[2], now + hold)
+        published = []
+        nodes = [entry[2] for entry in picked]
+        if hold is not None:
+            nodes = [node for node, _ in self.delegated.values()]
+        for node in sorted(nodes, key=lambda n: n.bound):
+            lower, upper = self.expand(node.changes)
+            self.delegated_boxes[node.uid] = node.changes
+            self.delegated_boxes.move_to_end(node.uid)
+            published.append(
+                {
+                    "id": node.uid,
+                    "bound": self.model_value(node.bound),
+                    "proven": self.model_value(node.proven),
+                    "depth": node.depth,
+                    "lower": lower.copy(),
+                    "upper": upper.copy(),
+                }
+            )
+        while len(self.delegated_boxes) > _NODE_QUEUE_BOXES:
+            self.delegated_boxes.popitem(last=False)
+        queue._publish(published)
+
+    def release_delegated(self):
+        """Every node held for the node queue back to the open heap."""
+        held, self.delegated = self.delegated, {}
+        for node, _ in held.values():
+            self.push(node)
+
     def report(self, status, bound, objective):
         """The end of the log, as HiGHS's solving report: the last table
         line, then the status, bounds, gap, time and counts."""
@@ -15211,6 +15837,18 @@ class _BranchAndBound:
         if self.strong_branch_seconds:
             rows.append(("", f"{self.strong_branch_seconds:.2f} (strong branching)"))
         tree = self.tree_elapsed()
+        if tree > 0 and self.loop_seconds:
+            # The tree loop's steps (``time_accounting``), largest first.
+            account = self.time_accounting()
+            steps = sorted(account["tree_loop"].items(), key=lambda item: -item[1])
+            shares = ", ".join(
+                f"{name} {100 * seconds / tree:.0f}%" for name, seconds in steps if seconds > 0
+            )
+            rows.append(("", f"{tree:.2f} (tree: {shares})"))
+            if self.batch_size > 1:
+                rows.append(
+                    ("", f"{account['within']['device_wait']:.2f} (tree, waiting on the device)")
+                )
         rows.append(
             (
                 "Nodes",
@@ -15335,6 +15973,8 @@ class _BranchAndBound:
             status = "optimal" if self.incumbent is not None else "infeasible"
         x = None if self.incumbent is None else self.incumbent[1]
         objective = None if x is None else self.model_value(self.incumbent[0])
+        holder = self.bound_holder()
+        self.service_status(final=status)
         if self.verbose:
             self.report(status, bound, objective)
         return {
@@ -15376,6 +16016,9 @@ class _BranchAndBound:
             "incumbent_queue": (
                 None if self.incumbent_queue is None else self.incumbent_queue.stats()
             ),
+            "node_queue": None if self.node_queue is None else self.node_queue.stats(),
+            "bound_holder": holder,
+            "time": self.time_accounting(),
             "infeasible_nodes": self.infeasible_nodes,
             "unresolved_nodes": self.unresolved_nodes,
             "lean_tree": self.lean_stats,
@@ -17202,10 +17845,12 @@ class _BranchAndBound:
         mip = self.mip
         lower, upper = self.root_lower.copy(), self.root_upper.copy()
 
+        stop = self._cut_stop
+
         def job():
             found = []
             for x in points:
-                if self.out_of_time():
+                if self.out_of_time() or stop.is_set():
                     break
                 found.append((x, *self.separate_at(x, mip, lower, upper)))
             return found
@@ -20986,6 +21631,12 @@ class _BranchAndBound:
             if self.level_lane is not None:
                 self.level_lane.shutdown()
             if self._cut_worker is not None:
+                # The worker's separation stops before its next point and is
+                # waited for: a numba round cannot be interrupted, and left
+                # running it held four separation threads after ``solve``.
+                self._cut_stop.set()
+                job, self._cut_job = self._cut_job, None
+                _wait_stopped([None if job is None else job[0]], "tree cut")
                 self._cut_worker.shutdown(wait=False, cancel_futures=True)
             if self._device_thread is not None:
                 self._device_thread.shutdown(wait=True)
@@ -21417,6 +22068,10 @@ class _BranchAndBound:
         # The tree's clock, for strong branching's share (``strong_branching_on``),
         # summed over the rounds between restarts.
         self.tree_clock = (time.time(), self.strong_branch_seconds)
+        if self.tree_started_at is None:
+            self.tree_started_at = self.tree_clock[0]
+        spent = self.loop_seconds  # by step (``time_accounting``)
+        clock = time.perf_counter
         try:
             while (
                 self.open
@@ -21427,17 +22082,34 @@ class _BranchAndBound:
                     self.exact_lane is not None
                     and (self.exact_lane.jobs or self.exact_reserved)
                 )
+                or self.delegated
             ):
                 # Every node taken last iteration is in a list by now.
                 self.in_transit = []
+                t0 = clock()
                 self.maybe_checkpoint()
+                t1 = clock()
                 self.collect_heuristics()
-                collecting = time.perf_counter()
+                t2 = clock()
                 self.collect_exact()
-                self.exact_collect_seconds += time.perf_counter() - collecting
+                self.exact_collect_seconds += clock() - t2
                 self.feed_exact()
                 self.collect_submip()
                 self.feed_submip()
+                t3 = clock()
+                spent["checkpoint"] += t1 - t0
+                spent["poll"] += t2 - t1
+                spent["lanes"] += t3 - t2
+                if (
+                    self.delegated
+                    and not self.open
+                    and self.plunge_node is None
+                    and self.in_flight is None
+                    and self.pending_children is None
+                ):
+                    # Only nodes held for the node queue are left: back to
+                    # the search with them.
+                    self.release_delegated()
                 if self.levels_settled():
                     break  # no objective level below the cutoff is left
                 if (
@@ -21477,7 +22149,9 @@ class _BranchAndBound:
                     status = "restart"
                     break
                 if self.batch_size > 1:
+                    t0 = clock()
                     self.batch_step()
+                    spent["batches"] += clock() - t0
                     continue
                 if not self.open and (
                     self.plunge_node is None or self.exact_plunges_on()
@@ -21501,9 +22175,11 @@ class _BranchAndBound:
                 if box is None:
                     continue
                 lower, upper = box
+                t0 = clock()
                 result = self.solve_node_lp(
                     lower, upper, self.fit_warm(node), self.node_max_epochs
                 )
+                spent["node_lp"] += clock() - t0
                 if result["stop_reason"] == "interrupted":
                     self.push(node)
                     status = "interrupted"
@@ -21512,19 +22188,26 @@ class _BranchAndBound:
                     self.push(node)
                     status = "time_limit"
                     break
+                t0 = clock()
                 (result,), requeued = self.after_node_solves(
                     [node], [(lower, upper)], [result]
                 )
+                t1 = clock()
+                spent["node_cuts"] += t1 - t0
                 if requeued:
                     continue  # back in the queue for new tree cuts
                 self.bound_stops += result["stop_reason"] == "bound_target"
                 self.nodes += 1
                 # ``evaluate`` builds the LP at the search's precision if needed.
                 self.evaluate(node, lower, upper, None, result)
+                spent["evaluate"] += clock() - t1
                 self.log(" ", None)
         except KeyboardInterrupt:
             status = "interrupted"
         finally:
+            # Nodes held for the node queue back in the heap, for the
+            # checkpoint, a restart and the result.
+            self.release_delegated()
             # The pipeline's nodes back in the queue (``pipeline_batches``),
             # so the bound and a restart see them; likewise the exact
             # lane's, unsolved.
@@ -22353,6 +23036,8 @@ def solve(
     checkpoint=None,
     checkpoint_every=60.0,
     resume_from=None,
+    status=None,
+    node_queue=None,
 ):
     """
     Solve a mixed-integer LP by branch and bound, with ``jaddle_linear.solve``
@@ -23599,6 +24284,23 @@ def solve(
     Not available with ``presolve=True``: points cannot be mapped into
     HiGHS's reduced MIP.
 
+    ``status`` (a ``SearchStatus``) is a live view of the search: it
+    publishes a snapshot (bounds, incumbent, nodes and their rate, what
+    holds the bound and for how long, and where the time went) at its polls,
+    at most every ``status.every`` seconds, which another thread reads with
+    ``status.snapshot()``. The result's ``"bound_holder"`` and ``"time"``
+    are the last snapshot's (``_BranchAndBound.bound_holder``,
+    ``time_accounting``). With ``verbose``, the log also prints a line once
+    a minute while the bound has not risen for a minute of the tree, naming
+    what holds it.
+
+    ``node_queue`` (a ``NodeQueue``) hands the open nodes of lowest bound to
+    another thread, as boxes, and takes bounds it proves on them back:
+    ``queue.submit_bound(id, value)``, ``queue.close(id)``. They are
+    trusted as incumbents are. With ``hold_seconds`` the nodes handed out
+    are held out of the search meanwhile. The result's ``"node_queue"`` has
+    the counts. Not with ``presolve=True`` or ``tree="lean"``.
+
     ``incumbent_callback`` is called with each new incumbent, from the
     search's thread, as a dict with the ``"history"`` entry's keys
     (``"seconds"``, ``"nodes"``, ``"objective"``, ``"bound"``, ``"source"``)
@@ -23933,6 +24635,8 @@ def solve(
         checkpoint=checkpoint,
         checkpoint_every=checkpoint_every,
         resume_from=resume_from,
+        status=status,
+        node_queue=node_queue,
     )
     return _solve_model(
         model, presolve, precision, highs_options, feasibility_tolerance, settings
@@ -23978,6 +24682,11 @@ def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):
         raise ValueError(
             "incumbent_callback needs presolve=False: the search's points are "
             "in HiGHS's presolved MIP"
+        )
+    if settings.get("node_queue") is not None:
+        raise ValueError(
+            "node_queue needs presolve=False: the search's boxes are in "
+            "HiGHS's presolved columns"
         )
     start = settings["start"]
     highs = _highs_mip(model, highs_options)

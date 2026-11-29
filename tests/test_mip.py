@@ -10806,3 +10806,230 @@ def test_checkpoint_keeps_unresolved_floor(tmp_path):
     resumed = solve(mip, resume_from=path)
     assert resumed["status"] == "unresolved"
     assert resumed["unresolved_nodes"] >= 1
+
+
+# -- status / node_queue / shutdown ----------------------------------------------
+
+
+def _tree_mip():
+    """A MIP whose search needs a tree (29 nodes from the root)."""
+    return general_integer(seed=4, n=20, m_eq=3, m_ineq=14)
+
+
+def test_search_status_snapshots_from_another_thread():
+    mip = _tree_mip()
+    status = jm.SearchStatus(every=0.01)
+    assert status.snapshot() is None
+    seen, stop = [], threading.Event()
+
+    def reader():
+        while not stop.is_set():
+            snapshot = status.snapshot()
+            if snapshot is not None:
+                seen.append(snapshot)
+            time.sleep(0.005)
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    result = solve(mip, status=status, heuristic_effort=0, rins_every=0)
+    stop.set()
+    thread.join()
+    assert_solved(result, mip, reference(mip))
+    last = status.snapshot()
+    assert last["phase"] == "done" and last["status"] == result["status"]
+    assert last["objective"] == result["objective"]
+    assert last["bound"] == pytest.approx(result["bound"])
+    assert last["nodes"] == result["nodes"]
+    assert {s["phase"] for s in seen} <= {"root", "tree", "done"}
+    # The bound reported while it ran never passes the final one.
+    sign = -1 if mip.maximise else 1
+    for snapshot in seen:
+        assert sign * snapshot["bound"] <= sign * result["bound"] + 1e-6
+    for key in ("bound_holder", "time", "nodes_per_second", "open_nodes", "gap"):
+        assert key in last
+
+
+def test_search_status_checks_every():
+    with pytest.raises(ValueError, match="every"):
+        jm.SearchStatus(every=0)
+
+
+def test_time_accounting_partitions_the_tree():
+    result = solve(_tree_mip(), heuristic_effort=0, rins_every=0)
+    account = result["time"]
+    assert account["tree"] > 0
+    steps = account["tree_loop"]
+    assert {"poll", "lanes", "other"} <= set(steps)
+    assert all(seconds >= 0 for seconds in steps.values())
+    # The steps and "other" make up the tree's time.
+    assert sum(steps.values()) == pytest.approx(account["tree"], rel=0.05, abs=0.05)
+    assert 0.0 <= account["device_wait_share"] <= 1.0
+
+
+def test_bound_holder_names_an_open_node_mid_search():
+    mip = _tree_mip()
+    result = solve(mip, max_nodes=3, heuristic_effort=0, rins_every=0)
+    assert result["status"] == "node_limit"
+    holder = result["bound_holder"]
+    # An open node, or the plunge's (never queued: ``pushes`` 0).
+    assert holder["source"] in ("open", "plunge")
+    node = holder["node"]
+    assert isinstance(node["id"], int) and node["depth"] >= 1
+    assert node["pushes"] >= (1 if holder["source"] == "open" else 0)
+    assert holder["bound"] == pytest.approx(result["bound"])
+    assert node["proven"] == pytest.approx(result["bound"])
+
+
+def _claim_optimum(queue, value, stop, delay=0.0, close=False):
+    """A thread claiming ``value`` (or closing) on every node ``queue``
+    publishes, once each, ``delay`` seconds after it first sees it."""
+    seen = {}
+
+    def run():
+        while not stop.is_set():
+            now = time.time()
+            for node in queue.nodes():
+                seen.setdefault(node["id"], now)
+            for uid, first in list(seen.items()):
+                if first is not None and now - first >= delay:
+                    if close:
+                        queue.close(uid)
+                    else:
+                        queue.submit_bound(uid, value)
+                    seen[uid] = None
+            time.sleep(0.002)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread
+
+
+@pytest.mark.parametrize("hold", [None, 0.5])
+def test_node_queue_claims_at_the_optimum_close_the_search(hold):
+    # The optimum bounds every node's region: claimed, it closes the gap.
+    mip = _tree_mip()
+    ref = reference(mip)
+    plain = solve(mip, heuristic_effort=0, rins_every=0)
+    queue = jm.NodeQueue(size=4, every=0.01, hold_seconds=hold)
+    stop = threading.Event()
+    thread = _claim_optimum(queue, ref, stop)
+    result = solve(mip, node_queue=queue, heuristic_effort=0, rins_every=0)
+    stop.set()
+    thread.join()
+    assert_solved(result, mip, ref)
+    stats = result["node_queue"]
+    assert stats["published"] >= 1 and stats["applied"] >= 1 and stats["nodes_raised"] >= 1
+    if hold is None:
+        # Held nodes leave the search meanwhile, so only without a hold is
+        # the claimed search never longer.
+        assert result["nodes"] <= plain["nodes"]
+    for node in queue.nodes():
+        assert node["lower"].shape == node["upper"].shape == (mip.num_variables,)
+
+
+def test_node_queue_claim_on_a_split_node_reaches_its_descendants():
+    # Claimed after the node was split, the bound goes to the open nodes
+    # inside its box (or the claim is stale when none is left).
+    mip = _tree_mip()
+    ref = reference(mip)
+    queue = jm.NodeQueue(size=2, every=0.01)
+    stop = threading.Event()
+    thread = _claim_optimum(queue, ref, stop, delay=0.3)
+    result = solve(mip, node_queue=queue, heuristic_effort=0, rins_every=0)
+    stop.set()
+    thread.join()
+    assert_solved(result, mip, ref)
+    stats = result["node_queue"]
+    assert stats["applied"] + stats["stale"] == stats["received"]
+
+
+def test_node_queue_close_is_trusted():
+    # A closed node is pruned whatever it held: the claims are trusted.
+    mip = _tree_mip()
+    queue = jm.NodeQueue(size=8, every=0.01, hold_seconds=5.0)
+    stop = threading.Event()
+    thread = _claim_optimum(queue, None, stop, close=True)
+    result = solve(mip, node_queue=queue, heuristic_effort=0, rins_every=0)
+    stop.set()
+    thread.join()
+    assert result["node_queue"]["nodes_pruned"] >= 1
+    assert result["status"] in ("optimal", "infeasible")
+
+
+def test_node_queue_unknown_id_is_stale():
+    queue = jm.NodeQueue(every=0.01)
+    queue.submit_bound(10**15, 0.0)
+    result = solve(_tree_mip(), node_queue=queue, heuristic_effort=0, rins_every=0)
+    assert result["node_queue"]["stale"] == 1 and result["node_queue"]["applied"] == 0
+
+
+def test_node_queue_checks_arguments():
+    with pytest.raises(ValueError, match="size"):
+        jm.NodeQueue(size=0)
+    with pytest.raises(ValueError, match="every"):
+        jm.NodeQueue(every=0)
+    with pytest.raises(ValueError, match="hold_seconds"):
+        jm.NodeQueue(hold_seconds=0)
+    with pytest.raises(ValueError, match="NaN"):
+        jm.NodeQueue().submit_bound(1, float("nan"))
+
+
+def test_node_queue_needs_no_presolve_and_the_jaddle_tree(tmp_path):
+    path = tmp_path / "knapsack.mps"
+    write_mps(knapsack(), path)
+    with pytest.raises(ValueError, match="node_queue"):
+        solve(path, presolve=True, node_queue=jm.NodeQueue())
+    with pytest.raises(ValueError, match="tree='jaddle'"):
+        solve(knapsack(), node_queue=jm.NodeQueue(), tree="lean")
+
+
+def test_node_queue_off_by_default():
+    result = solve(knapsack())
+    assert result["node_queue"] is None
+
+
+@pytest.mark.parametrize("make", [knapsack, _tree_mip, facility_location])
+def test_stop_on_interrupts_a_highs_mip(make):
+    # ``cancelSolve`` alone does not stop a HiGHS MIP; the interrupt
+    # callback ``_stop_on`` installs does, and does nothing until asked.
+    mip = make()
+    stop = threading.Event()
+    stop.set()
+    highs = jm._stop_on(jm._highs_submip(mip, mip.integrality.astype(bool)), stop)
+    highs.setOptionValue("presolve", "off")
+    highs.run()
+    assert highs.getModelStatus() == highspy.HighsModelStatus.kInterrupt
+    running = jm._stop_on(jm._highs_submip(mip, mip.integrality.astype(bool)), threading.Event())
+    running.run()
+    assert running.getModelStatus() == highspy.HighsModelStatus.kOptimal
+
+
+def test_wait_stopped_waits_for_running_jobs(capsys):
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = ThreadPoolExecutor(1)
+    release = threading.Event()
+    running = pool.submit(release.wait)
+    queued = pool.submit(lambda: None)
+    time.sleep(0.05)
+    assert not jm._wait_stopped([running, queued], "test", timeout=0.05)
+    assert queued.cancelled()
+    assert "1 test job(s) still running" in capsys.readouterr().out
+    release.set()
+    assert jm._wait_stopped([running], "test", timeout=5)
+    pool.shutdown()
+
+
+def test_no_search_threads_busy_after_solve():
+    # Every lane's work has stopped when ``solve`` returns.
+    mip = facility_location(seed=5, n_fac=8, n_cust=20)
+    before = {thread.ident for thread in threading.enumerate()}
+    solve(mip, max_seconds=5, cutoff_probing_threads=2, exact_nodes=2, batch_size=4)
+    lanes = ("jaddle-exact", "jaddle-probe", "jaddle-submip", "jaddle-cuts", "jaddle-levels")
+    time.sleep(0.2)
+    alive = [
+        thread.name
+        for thread in threading.enumerate()
+        if thread.ident not in before and thread.name.startswith(lanes)
+    ]
+    assert alive == []
