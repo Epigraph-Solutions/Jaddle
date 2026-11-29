@@ -7537,7 +7537,7 @@ class _HighsHolder:
                 return False
             self.current = _stop_on(highs, self.stop)
         try:
-            highs.run()
+            _run_highs(highs)
         finally:
             with self.lock:
                 self.current = None
@@ -7922,7 +7922,7 @@ class _HighsFeed:
     def start(self):
         def run():
             try:
-                self.highs.run()
+                _run_highs(self.highs)
                 self.status = self.highs.modelStatusToString(
                     self.highs.getModelStatus()
                 )
@@ -8826,7 +8826,7 @@ def _exact_node_lp(highs, mip, lower, upper, seconds, basis=None):
         highs.setBasis(basis)
     # ``time_limit`` counts the instance's whole run time.
     highs.setOptionValue("time_limit", highs.getRunTime() + float(seconds))
-    highs.run()
+    _run_highs(highs)
     status = highs.getModelStatus()
     MS = highspy.HighsModelStatus
     if status == MS.kInfeasible:
@@ -8952,7 +8952,7 @@ def _exact_strong(
                         "time_limit",
                         highs.getRunTime() + max(deadline - time.time(), 0.0),
                     )
-                highs.run()
+                _run_highs(highs)
                 status = highs.getModelStatus()
                 if status == MS.kInfeasible:
                     out.append((var, is_down, "infeasible", None, None, None))
@@ -9037,6 +9037,27 @@ def _highs_rows(mip):
     return highs
 
 
+def _run_highs(highs):
+    """Run ``highs``, falling back to HiGHS's existing thread pool.
+
+    HiGHS's scheduler is global to the process and sized by the first
+    solve that starts it. Once something (the user's own HiGHS, say) has
+    started it with more threads, a model asking for ``threads=1`` refuses
+    to run at all, so this retries with ``threads=0`` (use the pool as is).
+    """
+    import highspy
+
+    status = highs.run()
+    if (
+        status == highspy.HighsStatus.kError
+        and highs.getModelStatus() == highspy.HighsModelStatus.kNotset
+        and highs.getOptionValue("threads")[1] != 0
+    ):
+        highs.setOptionValue("threads", 0)
+        status = highs.run()
+    return status
+
+
 def _highs_submip(mip, is_int):
     """A ``highspy.Highs`` holding ``mip`` as a MIP over the integers
     ``is_int`` for ``_submip_job``: ``_highs_rows``'s rows with HiGHS's
@@ -9070,7 +9091,7 @@ def _submip_job(highs, mip, lower, upper, cutoff, seconds):
     highs.changeColsBounds(n, np.arange(n, dtype=np.int32), lower, upper)
     highs.setOptionValue("objective_bound", float(cutoff))
     highs.setOptionValue("time_limit", highs.getRunTime() + float(seconds))
-    highs.run()
+    _run_highs(highs)
     if highs.getInfo().primal_solution_status != 2:  # kSolutionStatusFeasible
         return None
     x = np.array(highs.getSolution().col_value, np.float64)
@@ -9123,7 +9144,7 @@ def _proximity_job(highs, mip, is_int, center, lower, upper, cutoff, seconds):
     highs.setOptionValue("objective_bound", np.inf)
     highs.setOptionValue("mip_max_improving_sols", 1)
     highs.setOptionValue("time_limit", deadline)
-    highs.run()
+    _run_highs(highs)
     status = highs.getModelStatus()
     if highs.getInfo().primal_solution_status != 2:  # kSolutionStatusFeasible
         return None, status == highspy.HighsModelStatus.kInfeasible
@@ -9136,7 +9157,7 @@ def _proximity_job(highs, mip, is_int, center, lower, upper, cutoff, seconds):
     highs.changeRowBounds(row, -np.inf, np.inf)
     highs.setOptionValue("mip_max_improving_sols", 2147483647)
     highs.setOptionValue("time_limit", max(deadline, highs.getRunTime() + 1.0))
-    highs.run()
+    _run_highs(highs)
     if highs.getInfo().primal_solution_status == 2:
         polished = np.array(highs.getSolution().col_value, np.float64)
         if float(c @ polished) <= float(c @ x):
@@ -9194,7 +9215,7 @@ def _local_branching_job(held, mip, center, lower, upper, k, cutoff, seconds):
     highs.changeColsBounds(n, np.arange(n, dtype=np.int32), lower, upper)
     highs.setOptionValue("objective_bound", float(cutoff))
     highs.setOptionValue("time_limit", highs.getRunTime() + float(seconds))
-    highs.run()
+    _run_highs(highs)
     status = highs.getModelStatus()
     if highs.getInfo().primal_solution_status != 2:  # kSolutionStatusFeasible
         return None, status == highspy.HighsModelStatus.kInfeasible
@@ -9384,7 +9405,7 @@ def _product_job(highs, mip, center, lower, upper, seconds):
     start.col_value = np.clip(np.asarray(center, np.float64), lower, upper).tolist()
     start.value_valid = True
     highs.setSolution(start)
-    highs.run()
+    _run_highs(highs)
     value = float(c @ np.asarray(center, np.float64))
     tol = 1e-9 * (1.0 + abs(value))
     status = highs.getModelStatus()
@@ -10115,7 +10136,7 @@ def _cutoff_probe(
         highs.setOptionValue(
             "time_limit", highs.getRunTime() + max(deadline - time.time(), 0.0)
         )
-        highs.run()
+        _run_highs(highs)
         out["pivots"] += int(highs.getInfo().simplex_iteration_count)
         return highs.getModelStatus()
 
@@ -16613,7 +16634,7 @@ class _BranchAndBound:
         ):
             highs.setOptionValue(option, value)
         started = time.time()
-        highs.run()
+        _run_highs(highs)
         self.root_lp_stats["highs_seconds"] += time.time() - started
         status = highs.getModelStatus()
         if status == highspy.HighsModelStatus.kInfeasible:
@@ -16990,7 +17011,7 @@ class _BranchAndBound:
                 return None
             highs.setOptionValue("time_limit", highs.getRunTime() + limit)
             solve_started = time.time()
-            highs.run()
+            _run_highs(highs)
             seconds["lp"] += time.time() - solve_started
             if highs.getModelStatus() != optimal:
                 return None
@@ -22984,7 +23005,7 @@ class _BranchAndBound:
                 limit = min(left, limit)
             highs.setOptionValue("time_limit", highs.getRunTime() + max(limit, 1e-3))
             started = time.perf_counter()
-            highs.run()
+            _run_highs(highs)
             seconds = time.perf_counter() - started
             status = highs.getModelStatus()
             with lock:

@@ -11253,10 +11253,10 @@ def test_stop_on_interrupts_a_highs_mip(make):
     stop.set()
     highs = jm._stop_on(jm._highs_submip(mip, mip.integrality.astype(bool)), stop)
     highs.setOptionValue("presolve", "off")
-    highs.run()
+    jm._run_highs(highs)
     assert highs.getModelStatus() == highspy.HighsModelStatus.kInterrupt
     running = jm._stop_on(jm._highs_submip(mip, mip.integrality.astype(bool)), threading.Event())
-    running.run()
+    jm._run_highs(running)
     assert running.getModelStatus() == highspy.HighsModelStatus.kOptimal
 
 
