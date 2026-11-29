@@ -9052,6 +9052,10 @@ def _highs_submip(mip, is_int):
         )
     highs.setOptionValue("presolve", "on")
     highs.setOptionValue("solver", "choose")
+    # One thread, as documented: HiGHS's default sizes its pool to every
+    # core, and on bab3 the lane's 24 threads took about 19 of 24 cores
+    # from the search and the user's own workers.
+    highs.setOptionValue("threads", 1)
     highs.HandleUserInterrupt = True
     return highs
 
