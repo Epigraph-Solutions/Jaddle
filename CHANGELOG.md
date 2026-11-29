@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Product LNS on the sub-MIP lane (`product_lns_seconds`, default 10 s a
+  job; `0`: off; needs `submip_solver="highs"`), for models that
+  linearise products `w = y·v` (`v` binary, `0 <= y <= M`) by McCormick's
+  three rows, such as prepack models. `jm.product_structure` finds the
+  products, their two factor sides and the factor groups (components of
+  the product graph). Around each new incumbent HiGHS searches boxes that
+  fix factors only. It starts with alternation: one side fixed whole,
+  then the other. Then it frees one group at a time, then pairs of
+  groups (marked `"Y"`). Each job starts HiGHS from the incumbent, and
+  the queue is served before the other sub-MIP heuristics and rebuilt for
+  each new incumbent, so `incumbent_queue` points are polished at once.
+  New result key: `product_lns`.
+
+### Changed
+
+- With McCormick products found, RINS and crossover leave the products
+  free (they fix only the other integers, `decision_ints`), and local
+  branching's distance row leaves them out. Fixing a product fixed its
+  factors, and on allcolor58 it left these heuristics nothing to search.
+
 ## 0.4.0
 
 ### Added

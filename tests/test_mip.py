@@ -10473,6 +10473,202 @@ def test_local_branching_in_the_search():
     assert off["local_branching_calls"] == 0
 
 
+def tiny_prepack(seed=0, packs=4, items=3, stores=5, bits=2, cap=3):
+    """A prepack model in allcolor58's linearised form: pack contents
+    ``y[k, i]`` in ``[0, cap]``, shipments in binary digits ``v[k, s, b]``,
+    the products ``w[k, i, s, b] = y·v`` by McCormick's three rows, and
+    demand rows ``Σ_k Σ_b 2^b·w − o + u = d`` with over-supply ``o`` at cost
+    1 and under-supply ``u`` at cost 10, both continuous. ``d`` is made
+    from a random design, so the optimum is 0. Returns ``(mip, point)``:
+    ``point(Y, X)`` is the feasible point of the design ``Y`` (packs ×
+    items) shipped as ``X`` (packs × stores)."""
+    rng = np.random.default_rng(seed)
+    K, I, S, B = packs, items, stores, bits
+    Y = rng.integers(0, cap + 1, (K, I))
+    X = rng.integers(0, 2**B, (K, S))
+    d = (Y.T @ X).astype(float)
+    ny, nv, nw, ns = K * I, K * S * B, K * I * S * B, I * S
+    n = ny + nv + nw + 2 * ns
+
+    def y_(k, i):
+        return k * I + i
+
+    def v_(k, s, b):
+        return ny + (k * S + s) * B + b
+
+    def w_(k, i, s, b):
+        return ny + nv + ((k * I + i) * S + s) * B + b
+
+    def o_(i, s):
+        return ny + nv + nw + i * S + s
+
+    def u_(i, s):
+        return ny + nv + nw + ns + i * S + s
+
+    A_ineq = sp.lil_matrix((3 * nw, n))
+    b_ineq = np.zeros(3 * nw)
+    r = 0
+    for k in range(K):
+        for i in range(I):
+            for s in range(S):
+                for b in range(B):
+                    w, y, v = w_(k, i, s, b), y_(k, i), v_(k, s, b)
+                    A_ineq[r, w], A_ineq[r, v] = 1.0, -cap  # w <= cap·v
+                    A_ineq[r + 1, w], A_ineq[r + 1, y] = 1.0, -1.0  # w <= y
+                    # w >= y − cap·(1 − v)
+                    A_ineq[r + 2, w], A_ineq[r + 2, y], A_ineq[r + 2, v] = -1.0, 1.0, cap
+                    b_ineq[r + 2] = cap
+                    r += 3
+    A_eq = sp.lil_matrix((ns, n))
+    for i in range(I):
+        for s in range(S):
+            row = i * S + s
+            for k in range(K):
+                for b in range(B):
+                    A_eq[row, w_(k, i, s, b)] = float(2**b)
+            A_eq[row, o_(i, s)], A_eq[row, u_(i, s)] = -1.0, 1.0
+    c = np.zeros(n)
+    c[ny + nv + nw : ny + nv + nw + ns] = 1.0
+    c[ny + nv + nw + ns :] = 10.0
+    upper = np.concatenate(
+        [np.full(ny, cap), np.ones(nv), np.full(nw, cap), np.full(2 * ns, np.inf)]
+    ).astype(float)
+    lp = jl.LP(
+        c=c, A_eq=A_eq.tocsc(), b_eq=d.ravel(), A_ineq=A_ineq.tocsc(), b_ineq=b_ineq,
+        lower_bounds=np.zeros(n), upper_bounds=upper,
+    )
+    integrality = np.zeros(n, bool)
+    integrality[: ny + nv + nw] = True
+    mip = jm.MIP(lp, integrality)
+
+    def point(Yc, Xc):
+        x = np.zeros(n)
+        for k in range(K):
+            for i in range(I):
+                x[y_(k, i)] = Yc[k, i]
+            for s in range(S):
+                for b in range(B):
+                    bit = (int(Xc[k, s]) >> b) & 1
+                    x[v_(k, s, b)] = bit
+                    for i in range(I):
+                        x[w_(k, i, s, b)] = Yc[k, i] * bit
+        dev = (np.asarray(Yc).T @ np.asarray(Xc)) - d
+        for i in range(I):
+            for s in range(S):
+                x[o_(i, s)], x[u_(i, s)] = max(dev[i, s], 0.0), max(-dev[i, s], 0.0)
+        return x
+
+    point.design = (Y, X)
+    return mip, point
+
+
+def test_product_structure_finds_the_mccormick_products():
+    K, I, S, B = 4, 3, 5, 2
+    mip, point = tiny_prepack(packs=K, items=I, stores=S, bits=B)
+    structure = jm.product_structure(mip)
+    assert len(structure["products"]) == K * I * S * B
+    assert structure["dependent"].sum() == K * I * S * B
+    assert structure["side_y"].sum() == K * I  # the pack contents
+    assert structure["side_v"].sum() == K * S * B  # the shipment digits
+    # One factor group a pack: its contents and its shipments.
+    assert sorted(len(g) for g in structure["groups"]) == [I + S * B] * K
+    w, y, v = structure["products"].T
+    assert np.all(structure["side_y"][y]) and np.all(structure["side_v"][v])
+    assert not np.any(structure["dependent"][y] | structure["dependent"][v])
+    # A model without products has none, and too few are ignored.
+    assert jm.product_structure(generalised_assignment()) is None
+    assert jm.product_structure(tiny_prepack(packs=1, items=1, stores=2, bits=1)[0]) is None
+
+
+def test_product_job_improves_from_the_centre_or_proves_the_box():
+    mip, point = tiny_prepack()
+    structure = jm.product_structure(mip)
+    is_int = np.asarray(mip.integrality, bool)
+    highs = jm._highs_submip(mip, is_int)
+    Y, X = point.design
+    # The right pack contents, nothing shipped: with the contents fixed,
+    # re-optimising the shipments reaches the optimum, 0.
+    center = point(Y, np.zeros_like(X))
+    assert mip.is_feasible(center) and mip.c @ center > 0
+    fix = structure["side_y"]
+    lower = np.where(fix, center, mip.lower)
+    upper = np.where(fix, center, mip.upper)
+    x, proven = jm._product_job(highs, mip, center, lower, upper, 30.0)
+    assert x is not None and not proven
+    assert mip.is_feasible(x) and mip.c @ x == pytest.approx(0.0, abs=1e-6)
+    # Around the optimum the same box holds nothing better: proven.
+    best = point(Y, X)
+    lower = np.where(fix, best, mip.lower)
+    upper = np.where(fix, best, mip.upper)
+    assert jm._product_job(highs, mip, best, lower, upper, 30.0) == (None, True)
+
+
+def test_product_neighbourhoods_and_boxes(monkeypatch):
+    mip, point = tiny_prepack()
+    search = search_for(mip, monkeypatch, submip_solver="highs", product_lns_seconds=5)
+    assert search.product is not None and search.product_seconds == 5
+    Y, X = point.design
+    center = point(Y, X)
+    search.incumbent = (float(mip.c @ center), center)
+    queue = search.product_neighbourhoods()
+    assert queue[:2] == [("y", ()), ("v", ())]  # alternation first
+    assert len(queue) <= jm._PRODUCT_QUEUE
+    assert {groups for _, groups in queue if len(groups) == 1} == {
+        (g,) for g in range(len(search.product["groups"]))
+    }
+    structure = search.product
+    lower, upper = search.product_box("y", (0,))
+    fixed = lower == upper
+    free_y = np.zeros(mip.num_variables, bool)
+    free_y[structure["groups"][0]] = True
+    free_y &= structure["side_y"]
+    # The y side is fixed at the centre but for group 0; the v side and the
+    # products keep the box.
+    assert np.array_equal(fixed & structure["side_y"], structure["side_y"] & ~free_y)
+    assert np.array_equal(lower[fixed], center[fixed])
+    assert not np.any(fixed & (structure["side_v"] | structure["dependent"]))
+    off = search_for(mip, monkeypatch, submip_solver="highs", product_lns_seconds=0)
+    assert off.product is None and off.product_seconds == 0
+
+
+def test_rins_leaves_products_free(monkeypatch):
+    mip, point = tiny_prepack()
+    search = search_for(mip, monkeypatch, submip_solver="highs", rins_seconds=5)
+    center = point(*point.design)
+    search.incumbent = (float(mip.c @ center), center)
+    lower, upper = search.rins_box(center.copy(), 5.0)  # agrees everywhere
+    dependent = search.product["dependent"]
+    factors = search.product["side_y"] | search.product["side_v"]
+    assert np.all(lower[factors] == upper[factors])
+    assert np.array_equal(lower[dependent], mip.lower[dependent])
+    assert np.array_equal(upper[dependent], mip.upper[dependent])
+    assert np.array_equal(search.decision_ints(), search.is_int & ~dependent)
+
+
+def test_product_lns_polishes_a_point_in_the_search():
+    mip, point = tiny_prepack(seed=1, packs=4, items=4, stores=8, bits=2)
+    Y, X = point.design
+    start = point(Y, np.zeros_like(X))  # every unit short: cost 10·Σd
+    others_off = dict(
+        rins_seconds=0, crossover_seconds=0, proximity_seconds=0,
+        local_branching_seconds=0, dual_fix_seconds=0, submip_solver="highs",
+        max_seconds=20,
+    )
+    result = solve(mip, mip_start=start, product_lns_seconds=10, **others_off)
+    stats = result["product_lns"]
+    assert stats is not None and stats["groups"] == 4
+    # Alternation's first box (contents fixed, shipments re-optimised)
+    # reaches the optimum; without product LNS the search was at 126
+    # after 120 s.
+    assert result["objective"] == pytest.approx(0.0, abs=1e-6)
+    assert "Y" in {entry["source"] for entry in result["history"]}
+    assert stats["finds"] >= 1
+    assert stats["finds"] + stats["proven"] <= stats["calls"]
+    off = solve(mip, mip_start=start, product_lns_seconds=0, **others_off)
+    assert off["product_lns"] is None
+    assert "Y" not in {entry["source"] for entry in off["history"]}
+
+
 def test_local_branching_radius_adapts(monkeypatch):
     search = search_for(facility_location(), monkeypatch, batch_size=4)
     try:

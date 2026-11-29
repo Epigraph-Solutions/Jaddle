@@ -8421,6 +8421,7 @@ _LOG_SOURCES = (
     ("C", "Crossover"),
     ("X", "Proximity"),
     ("V", "Local branching"),
+    ("Y", "Product LNS"),
     ("Q", "Presolved restart"),
     ("W", "HiGHS first solution"),
     ("M", "HiGHS MIP feed"),
@@ -9141,17 +9142,24 @@ def _proximity_job(highs, mip, is_int, center, lower, upper, cutoff, seconds):
     return x, False
 
 
-def _highs_local_branching(mip, is_int):
+def _highs_local_branching(mip, is_int, dependent=None):
     """``_highs_submip``'s MIP with one more row over the binaries
     (``_local_branching_job`` sets its coefficients), the local branching
-    row. Returns ``(highs, binaries, signs)``: ``signs`` are the row's
-    current coefficients (all ``+1``: no centre yet)."""
+    row. ``dependent`` (a mask, or ``None``) marks columns the row leaves
+    out: products of other columns (``product_structure``), which follow
+    their factors, so counting their flips would spend the radius on moves
+    the factors make anyway. Returns ``(highs, binaries, signs)``:
+    ``signs`` are the row's current coefficients (all ``+1``: no centre
+    yet)."""
     highs = _highs_submip(mip, is_int)
-    binaries = np.flatnonzero(
+    mask = (
         np.asarray(is_int, bool)
         & (np.asarray(mip.lower, np.float64) == 0.0)
         & (np.asarray(mip.upper, np.float64) == 1.0)
-    ).astype(np.int32)
+    )
+    if dependent is not None:
+        mask &= ~np.asarray(dependent, bool)
+    binaries = np.flatnonzero(mask).astype(np.int32)
     signs = np.ones(binaries.size)
     highs.addRow(-np.inf, np.inf, binaries.size, binaries, signs)
     return highs, binaries, signs
@@ -9218,6 +9226,171 @@ _DUAL_FIX_MIN_RATE = 0.1
 _DUAL_FIX_MAX_RATE = 0.95
 _DUAL_FIX_ZERO = 1e-7
 
+# Product LNS (``_BranchAndBound.product_lns``, ``product_structure``): the
+# fewest products a model needs (absolutely, and as a share of its columns)
+# before the search uses them; the fewest factor groups (components of the
+# product graph) it searches group by group, below which the factors are
+# split into ``_PRODUCT_CHUNKS`` random chunks instead; the most
+# neighbourhoods queued for one incumbent, of them the most pairs of groups;
+# and the run of consecutive jobs that time out empty-handed after which
+# the queue gives the lane back to the other heuristics.
+_PRODUCT_MIN = 10
+_PRODUCT_MIN_SHARE = 0.01
+_PRODUCT_MIN_GROUPS = 4
+_PRODUCT_CHUNKS = 8
+_PRODUCT_QUEUE = 64
+_PRODUCT_PAIRS = 16
+_PRODUCT_PATIENCE = 6
+
+
+def product_structure(mip, tol=1e-9):
+    """
+    The products ``w = y·v`` that ``mip``'s rows linearise McCormick's way,
+    with ``v`` binary and ``0 <= y <= M``: the three ``<=`` rows
+    ``w − M'·v <= 0``, ``w − y <= 0`` and ``−w + y + M·v <= M``, each up to
+    a positive scale. Prepack models, lot-sizing with setup bits and other
+    bilinear models written for a MIP solver hold them by the thousand.
+    Once ``y`` and ``v`` are fixed, ``w`` follows, so ``w`` is a dependent
+    column: a neighbourhood that fixes it (RINS and crossover fix every
+    agreeing integer; local branching counts its flips) fixes the factors
+    with it, and changing one pack's contents on allcolor58 moves hundreds
+    of ``w`` and their aggregates. Neighbourhoods over the factors leave
+    them free instead (``_BranchAndBound.product_lns``).
+
+    Returns ``None`` with fewer than ``_PRODUCT_MIN`` products, or fewer
+    than ``_PRODUCT_MIN_SHARE`` of the columns, else a dict: ``products``
+    (a ``(p, 3)`` array of ``w, y, v`` columns), ``dependent`` (a mask of
+    the ``w`` that are not factors of another product), ``side_y`` and
+    ``side_v`` (masks of the factors; a column that is a ``v`` of any
+    product is on ``v``'s side), and ``groups`` (a list of index arrays of
+    factor columns: the connected components of the graph whose edges are
+    the products, or ``_PRODUCT_CHUNKS`` random chunks of the factors when
+    there are fewer than ``_PRODUCT_MIN_GROUPS`` components).
+    """
+    n = mip.num_variables
+    A = sp.csr_matrix(mip.A[mip.n_eq :])
+    b = np.asarray(mip.b[mip.n_eq :], np.float64)
+    lower, upper = mip.lower, mip.upper
+    binary = mip.integrality & (lower == 0.0) & (upper == 1.0)
+    length = np.diff(A.indptr)
+    # ``w − r·z <= 0``: two entries of opposite signs, right-hand side 0.
+    two = np.flatnonzero((length == 2) & (np.abs(b) <= tol))
+    if two.size < _PRODUCT_MIN:
+        return None
+    first = A.indptr[two]
+    cols = np.stack([A.indices[first], A.indices[first + 1]], 1)
+    vals = np.stack([A.data[first], A.data[first + 1]], 1)
+    lead = vals[:, 0] > 0
+    opposite = lead != (vals[:, 1] > 0)
+    w2 = np.where(lead, cols[:, 0], cols[:, 1])[opposite]
+    z2 = np.where(lead, cols[:, 1], cols[:, 0])[opposite]
+    ratio = (
+        -np.where(lead, vals[:, 1], vals[:, 0]) / np.where(lead, vals[:, 0], vals[:, 1])
+    )[opposite]
+    bounds = dict(zip(zip(w2.tolist(), z2.tolist()), ratio.tolist()))
+    # ``−w + y + M·v <= M``: one negative entry (``w``), two positive.
+    three = np.flatnonzero((length == 3) & (b > tol))
+    if three.size < _PRODUCT_MIN:
+        return None
+    first = A.indptr[three]
+    cols = np.stack([A.indices[first + k] for k in range(3)], 1)
+    vals = np.stack([A.data[first + k] for k in range(3)], 1)
+    negative = vals < 0
+    one = negative.sum(1) == 1
+    cols, vals, rhs, negative = cols[one], vals[one], b[three][one], negative[one]
+    order = np.argsort(~negative, axis=1, kind="stable")  # the negative first
+    cols = np.take_along_axis(cols, order, 1)
+    vals = np.take_along_axis(vals, order, 1)
+    alpha = -vals[:, 0]
+    found = []
+    for a, b_ in ((1, 2), (2, 1)):  # which positive entry is ``y``
+        y, v = cols[:, a], cols[:, b_]
+        scale = np.maximum(alpha, 1.0)
+        ok = (
+            (np.abs(vals[:, a] - alpha) <= tol * scale)
+            & binary[v]
+            & (np.abs(vals[:, b_] - rhs) <= tol * np.maximum(rhs, 1.0))
+        )
+        M = rhs / alpha
+        ok &= (lower[y] >= -tol) & (upper[y] <= M * (1.0 + tol) + tol)
+        ok &= lower[cols[:, 0]] >= -tol
+        found.append(np.stack([cols[:, 0], y, v], 1)[ok])
+    products = []
+    seen = set()
+    for w, y, v in np.concatenate(found).tolist():
+        # The other two rows: ``w <= y`` and ``w <= M'·v``.
+        if w in seen or abs(bounds.get((w, y), 0.0) - 1.0) > 1e-9:
+            continue
+        if bounds.get((w, v), 0.0) <= 0.0:
+            continue
+        seen.add(w)
+        products.append((w, y, v))
+    if len(products) < max(_PRODUCT_MIN, _PRODUCT_MIN_SHARE * n):
+        return None
+    products = np.array(products, np.int64)
+    side_v = np.zeros(n, bool)
+    side_v[products[:, 2]] = True
+    side_y = np.zeros(n, bool)
+    side_y[products[:, 1]] = True
+    side_y &= ~side_v
+    dependent = np.zeros(n, bool)
+    dependent[products[:, 0]] = True
+    dependent &= ~(side_y | side_v)
+    from scipy.sparse.csgraph import connected_components
+
+    edges = sp.coo_matrix(
+        (np.ones(len(products)), (products[:, 1], products[:, 2])), shape=(n, n)
+    )
+    _, labels = connected_components(edges, directed=False)
+    factors = np.flatnonzero(side_y | side_v)
+    _, inverse = np.unique(labels[factors], return_inverse=True)
+    groups = [factors[inverse == g] for g in range(inverse.max(initial=-1) + 1)]
+    if len(groups) < _PRODUCT_MIN_GROUPS:
+        shuffled = np.random.default_rng(0).permutation(factors)
+        groups = [np.sort(chunk) for chunk in np.array_split(shuffled, _PRODUCT_CHUNKS)]
+    return dict(
+        products=products, dependent=dependent, side_y=side_y, side_v=side_v,
+        groups=groups,
+    )
+
+
+def _product_job(highs, mip, center, lower, upper, seconds):
+    """
+    Product LNS's search (``_BranchAndBound.product_lns``) in ``highs``
+    (``_highs_submip``) over ``[lower, upper]``, a box around ``center`` (the
+    incumbent) with some factors fixed at its values. Unlike RINS's
+    ``_submip_job`` it starts HiGHS from ``center`` (clipped to the box) and
+    sets no objective bound, which would reject that start: HiGHS's own
+    heuristics then work from a point at once, and its search proves the box
+    holds nothing better or finds a better point. A start missing any
+    column, or outside the box, is dropped by HiGHS, which then searches
+    from nothing (on allcolor58 that was the difference between a 1 s proof
+    and a time-out). Returns ``(x, proven)``: a point better than
+    ``center`` (``None``: none), and whether HiGHS showed the box holds
+    nothing better (status optimal, within HiGHS's gap).
+    """
+    import highspy
+
+    n = lower.size
+    c = np.asarray(mip.c, np.float64)
+    highs.changeColsBounds(n, np.arange(n, dtype=np.int32), lower, upper)
+    highs.setOptionValue("objective_bound", np.inf)
+    highs.setOptionValue("time_limit", highs.getRunTime() + float(seconds))
+    start = highspy.HighsSolution()
+    start.col_value = np.clip(np.asarray(center, np.float64), lower, upper).tolist()
+    start.value_valid = True
+    highs.setSolution(start)
+    highs.run()
+    value = float(c @ np.asarray(center, np.float64))
+    tol = 1e-9 * (1.0 + abs(value))
+    status = highs.getModelStatus()
+    if highs.getInfo().primal_solution_status != 2:  # kSolutionStatusFeasible
+        return None, False
+    x = np.array(highs.getSolution().col_value, np.float64)
+    if float(c @ x) < value - tol:
+        return x, False
+    return None, status == highspy.HighsModelStatus.kOptimal
+
 
 class _SubMipLane:
     """
@@ -9241,6 +9414,9 @@ class _SubMipLane:
         self.held_proximity = None
         # Local branching's, with its distance row.
         self.held_local = None
+        # Product LNS's (``_product_job``): it sets no objective bound and
+        # a start, which must not leak into RINS's instance.
+        self.held_product = None
         self.job = None  # (future, kind)
         # Set by ``shutdown``: the held instances' MIP interrupt callbacks
         # (``_stop_on``) answer it, so a running job stops within a node.
@@ -9293,9 +9469,30 @@ class _SubMipLane:
 
         self.job = (self.pool.submit(job), "proximity")
 
-    def submit_local_branching(self, mip, is_int, center, lower, upper, k, cutoff, seconds):
+    def submit_product(self, mip, is_int, center, lower, upper, seconds):
+        """Queue product LNS's search of the box around ``center``
+        (``_product_job``)."""
+        lower, upper = np.array(lower, np.float64), np.array(upper, np.float64)
+        is_int = np.array(is_int, bool)
+        center = np.array(center, np.float64)
+
+        def job():
+            started = time.time()
+            if self.held_product is None or self.held_product[0] is not mip:
+                self.held_product = (mip, _stop_on(_highs_submip(mip, is_int), self.stop))
+            x, proven = _product_job(
+                self.held_product[1], mip, center, lower, upper, seconds
+            )
+            return x, proven, time.time() - started
+
+        self.job = (self.pool.submit(job), "product")
+
+    def submit_local_branching(
+        self, mip, is_int, center, lower, upper, k, cutoff, seconds, dependent=None
+    ):
         """Queue local branching within ``k`` of ``center``
-        (``_local_branching_job``)."""
+        (``_local_branching_job``), its distance over the binaries outside
+        ``dependent``."""
         lower, upper = np.array(lower, np.float64), np.array(upper, np.float64)
         is_int = np.array(is_int, bool)
         center = np.array(center, np.float64)
@@ -9304,7 +9501,8 @@ class _SubMipLane:
             started = time.time()
             if self.held_local is None or self.held_local[0] is not mip:
                 self.held_local = (
-                    mip, _stop_on(_highs_local_branching(mip, is_int), self.stop)
+                    mip,
+                    _stop_on(_highs_local_branching(mip, is_int, dependent), self.stop),
                 )
             x, empty = _local_branching_job(
                 self.held_local[1], mip, center, lower, upper, k, cutoff, seconds
@@ -10713,6 +10911,7 @@ class _BranchAndBound:
         proximity_seconds=10.0,
         proximity_gap_share=0.0,
         local_branching_seconds=10.0,
+        product_lns_seconds=10.0,
         jump_gap_share=0.0,
         first_solution_seconds=0.0,
         dual_fix_seconds=0.0,
@@ -11516,6 +11715,28 @@ class _BranchAndBound:
         self.local_branching_calls = 0
         self.local_branching_finds = 0
         self.local_branching_empty = 0
+        # Product LNS on the sub-MIP lane (``product_lns``): the model's
+        # McCormick products (``product_structure``; ``None``: none, or off),
+        # its seconds a job, the neighbourhoods queued for the incumbent
+        # they were built around (``product_center``), the run of jobs that
+        # timed out empty-handed (``_PRODUCT_PATIENCE``), and its calls,
+        # finds, boxes shown to hold nothing better, and seconds.
+        self.product_seconds = float(product_lns_seconds or 0.0)
+        self.product = None
+        if self.product_seconds and submip_solver == "highs":
+            self.product = product_structure(mip)
+        if self.product is None:
+            self.product_seconds = 0.0
+        self.product_dependent = (
+            None if self.product is None else self.product["dependent"]
+        )
+        self.product_queue = []
+        self.product_center = None
+        self.product_misses = 0
+        self.product_calls = 0
+        self.product_finds = 0
+        self.product_proven = 0
+        self.product_lane_seconds = 0.0
         # Aggressive targets (``gap_target``): the share of the gap a new
         # point must close, for proximity search and the improving jumps;
         # the setting and the share in use (``adapt_gap_share``).
@@ -11555,6 +11776,7 @@ class _BranchAndBound:
                 or self.crossover_seconds
                 or self.proximity_seconds
                 or self.local_branching_seconds
+                or self.product_seconds
                 or first_solution_seconds
                 or self.dual_fix_seconds
             )
@@ -15409,6 +15631,7 @@ class _BranchAndBound:
             "C": bool(self.crossover_seconds and self.submip_lane is not None),
             "X": bool(self.proximity_seconds and self.submip_lane is not None),
             "V": bool(self.local_branching_seconds and self.submip_lane is not None),
+            "Y": bool(self.product_seconds and self.submip_lane is not None),
             "Q": self.restart_presolve and self.max_restarts > 0,
             "W": bool(self.first_solution_seconds and self.submip_lane is not None),
             "L": self.level_lane is not None,
@@ -16142,6 +16365,7 @@ class _BranchAndBound:
             "local_branching_calls": self.local_branching_calls,
             "local_branching_finds": self.local_branching_finds,
             "local_branching_empty": self.local_branching_empty,
+            "product_lns": self.product_stats(),
             "submip_lane_seconds": self.submip_lane_seconds,
             "objective_levels": self.level_stats(),
             "exact_cut_rounds": self.exact_cut_stats,
@@ -18286,7 +18510,9 @@ class _BranchAndBound:
         neighbourhood was searched at the same cutoff. Below a fixing rate
         of 1 (``adapt_rins_fixing``), only that share of the agreeing
         integers, drawn at random, is fixed."""
-        ints = self.is_int
+        # Products of other columns (``product_structure``) are left free:
+        # they follow their factors, and fixing them fixes the factors too.
+        ints = self.decision_ints()
         incumbent = self.incumbent[1]
         tol = self.int_tol if tolerance is None else tolerance
         agree = ints & (np.abs(np.asarray(x, np.float64) - incumbent) <= tol)
@@ -18442,6 +18668,7 @@ class _BranchAndBound:
         of ``tries`` fixes at least ``crossover_min_fixed`` of the integers in
         a neighbourhood not yet searched at this cutoff."""
         base, ints = self.base, self.is_int
+        decision = self.decision_ints()  # products stay free, as in RINS
         points = [
             x
             for _, _, x in self.solution_pool
@@ -18456,10 +18683,10 @@ class _BranchAndBound:
             return None
         for _ in range(tries):
             picks = rng.choice(len(others), size=need, replace=False)
-            agree = ints.copy()
+            agree = decision.copy()
             for i in picks:
                 agree &= others[i] == first
-            if agree.sum() < self.crossover_min_fixed * ints.sum():
+            if agree.sum() < self.crossover_min_fixed * decision.sum():
                 continue
             key = ("crossover", agree.tobytes(), first[agree].tobytes(), self.cutoff())
             if key in self.rins_seen:
@@ -18559,7 +18786,8 @@ class _BranchAndBound:
         if seconds <= 0:
             return False
         base, ints = self.base, self.is_int
-        binaries = ints & (base.lower == 0.0) & (base.upper == 1.0)
+        # Over the decision binaries: products follow their factors.
+        binaries = self.decision_ints() & (base.lower == 0.0) & (base.upper == 1.0)
         count = int(binaries.sum())
         if count <= _LOCAL_BRANCHING_MIN_K:
             return False
@@ -18570,7 +18798,8 @@ class _BranchAndBound:
             return False
         self.rins_seen.add(key)
         self.submip_lane.submit_local_branching(
-            base, ints, center, base.lower, base.upper, k, cutoff, seconds
+            base, ints, center, base.lower, base.upper, k, cutoff, seconds,
+            dependent=None if self.product is None else self.product["dependent"],
         )
         self.submip_last = "local"
         self.submip_budget = float(seconds)
@@ -18592,6 +18821,116 @@ class _BranchAndBound:
             k = k / _LOCAL_BRANCHING_STEP
         self.local_branching_k = max(_LOCAL_BRANCHING_MIN_K, int(round(k)))
 
+    def decision_ints(self):
+        """The integer columns RINS, crossover and local branching fix or
+        count: all of them, less the products of other columns when product
+        LNS found McCormick products (``product_structure``)."""
+        if self.product_dependent is None:
+            return self.is_int
+        return self.is_int & ~self.product_dependent
+
+    def product_box(self, side, groups):
+        """Product LNS's box: the factors on ``side`` (``"y"`` or ``"v"``,
+        ``product_structure``) fixed at the incumbent's values, except those
+        in the factor groups ``groups``; every other column (the other
+        side's factors, the products and the rest of the model) keeps the
+        base box. With ``y`` fixed the products are linear in ``v`` and the
+        rest decomposes (on a prepack model, one small MIP a store); with
+        ``v`` fixed, likewise in ``y``."""
+        structure, base = self.product, self.base
+        fix = (structure["side_y"] if side == "y" else structure["side_v"]).copy()
+        for g in groups:
+            fix[structure["groups"][g]] = False
+        value = np.clip(self.incumbent[1], base.lower, base.upper)
+        return np.where(fix, value, base.lower), np.where(fix, value, base.upper)
+
+    def product_neighbourhoods(self):
+        """The neighbourhoods product LNS searches around one incumbent, in
+        order: each side fixed whole (alternation: with the pack contents
+        fixed the shipments are re-optimised, and the other way round),
+        then each side fixed but for one factor group, then for random
+        pairs of groups (``_PRODUCT_PAIRS``), at most ``_PRODUCT_QUEUE``.
+        On allcolor58 these were the moves that took a structured seed
+        from 1242 to 73 and on to 44 (groups: the packs)."""
+        count = len(self.product["groups"])
+        rng = np.random.default_rng(self.product_calls)
+        queue = [("y", ()), ("v", ())]
+        for g in rng.permutation(count).tolist():
+            queue += [("y", (g,)), ("v", (g,))]
+        if count >= 2:
+            for _ in range(_PRODUCT_PAIRS):
+                pair = tuple(sorted(rng.choice(count, 2, replace=False).tolist()))
+                queue.append(("y", pair) if rng.random() < 0.5 else ("v", pair))
+        return queue[:_PRODUCT_QUEUE]
+
+    def product_lns(self):
+        """Product LNS on the sub-MIP lane (``product_lns_seconds``): the
+        next of the incumbent's neighbourhoods (``product_neighbourhoods``)
+        that has not been searched at it, by ``_product_job``, which starts
+        HiGHS from the incumbent. A new incumbent, from any source (the
+        user's ``incumbent_queue`` points included), builds a new queue, and
+        ``feed_submip`` serves the queue before the other heuristics, so a
+        point sent from outside is polished at once. After
+        ``_PRODUCT_PATIENCE`` jobs in a row that timed out without a point
+        the queue is dropped until the next incumbent: its boxes are too
+        large to search in ``product_lns_seconds``. Returns whether a job
+        went in."""
+        if not self.product_seconds or self.incumbent is None:
+            return False
+        center = self.incumbent[1]
+        key = center[self.is_int].tobytes()
+        if key != self.product_center:
+            self.product_center = key
+            self.product_queue = self.product_neighbourhoods()
+            self.product_misses = 0
+        seconds = self.submip_seconds_left(self.product_seconds)
+        while self.product_queue and seconds > 0:
+            side, groups = self.product_queue.pop(0)
+            seen = ("product", key, side, groups)
+            if seen in self.rins_seen:
+                continue
+            self.rins_seen.add(seen)
+            lower, upper = self.product_box(side, groups)
+            self.submip_lane.submit_product(
+                self.base, self.is_int, center, lower, upper, seconds
+            )
+            self.submip_last = "product"
+            self.submip_budget = float(seconds)
+            self.submip_calls += 1
+            self.product_calls += 1
+            return True
+        return False
+
+    def adapt_product(self, improved, proven, seconds):
+        """After a product LNS job: count it, and drop the incumbent's
+        queue after ``_PRODUCT_PATIENCE`` jobs in a row that ran out of
+        time without a point (neither a find nor a proof)."""
+        self.product_lane_seconds += seconds
+        self.product_finds += improved
+        self.product_proven += proven
+        if improved or proven:
+            self.product_misses = 0
+            return
+        self.product_misses += 1
+        if self.product_misses >= _PRODUCT_PATIENCE:
+            self.product_queue = []
+
+    def product_stats(self):
+        """Product LNS's counts for the result (``None``: no products, or
+        off)."""
+        if self.product is None:
+            return None
+        return {
+            "products": int(len(self.product["products"])),
+            "factors_y": int(self.product["side_y"].sum()),
+            "factors_v": int(self.product["side_v"].sum()),
+            "groups": len(self.product["groups"]),
+            "calls": self.product_calls,
+            "finds": self.product_finds,
+            "proven": self.product_proven,
+            "seconds": self.product_lane_seconds,
+        }
+
     def feed_submip(self):
         """Keep the sub-MIP lane busy between node solves: the root's RENS
         when it is waiting; while there is no incumbent, HiGHS on the whole
@@ -18612,6 +18951,11 @@ class _BranchAndBound:
             # its seconds, and the jump's first point lands within them.
             if getattr(self, "root_lower", None) is not None and self.tree_started:
                 self.feed_first_solution()
+            return
+        # Product LNS's queue for the incumbent comes first: it is built
+        # for each new incumbent, so a point from outside is polished at
+        # once, and it gives the lane back once searched or given up.
+        if self.product_seconds and self.product_lns():
             return
         order = ("rins", "proximity", "local", "crossover", "dualfix")
         start = order.index(self.submip_last) + 1 if self.submip_last in order else 0
@@ -18645,6 +18989,12 @@ class _BranchAndBound:
             return
         kind, x, empty, seconds = done
         self.submip_lane_seconds += seconds
+        if kind == "product":
+            before = self.incumbent[0]
+            if x is not None:
+                self.try_incumbent(x, "Y", None)
+            self.adapt_product(self.incumbent[0] < before, bool(empty), seconds)
+            return
         if x is None:
             if kind == "rins":
                 self.adapt_rins_fixing(False, seconds)
@@ -19106,6 +19456,7 @@ class _BranchAndBound:
             crossover_seconds=0.0,
             proximity_seconds=0.0,
             local_branching_seconds=0.0,
+            product_lns_seconds=0.0,
             first_solution_seconds=0.0,
             dual_fix_seconds=0.0,
             projected_pdhg=False,
@@ -23031,6 +23382,7 @@ def solve(
     proximity_seconds=20,
     proximity_gap_share=0.0,
     local_branching_seconds=10,
+    product_lns_seconds=10,
     jump_gap_share=0.0,
     first_solution_seconds=40,
     dual_fix_seconds=20,
@@ -23861,6 +24213,28 @@ def solve(
       with RINS, proximity search and crossover. Results:
       ``local_branching_calls``, ``local_branching_finds`` and
       ``local_branching_empty``.
+    * **Product LNS** (``product_lns_seconds``, default 10 s a job; ``0``:
+      off; needs ``submip_solver="highs"``), for models that linearise
+      products ``w = y·v`` (``v`` binary, ``0 <= y <= M``) by McCormick's
+      three rows (``product_structure``), as prepack, lot-sizing with setup
+      bits and other bilinear models do. The ``w`` follow their factors, so
+      around each new incumbent HiGHS searches boxes that fix factors only:
+      each side whole (alternation: the ``y`` fixed and the ``v``
+      re-optimised, then the other way round), then each side but for one
+      factor group (a component of the product graph, such as one pack's
+      contents and shipments), then pairs of groups; marked ``"Y"``. Each
+      job starts HiGHS from the incumbent (no objective bound, which would
+      reject that start), so HiGHS proves a box holds nothing better in
+      seconds or finds a better point. The queue is served before the
+      other sub-MIP heuristics and is rebuilt for each new incumbent, so a
+      point sent through ``incumbent_queue`` is polished at once; after
+      ``_PRODUCT_PATIENCE`` jobs in a row that time out empty-handed it
+      gives the lane back until the next incumbent. With products found,
+      RINS and crossover fix, and local branching counts, only the
+      integers that are not products (``decision_ints``). Result:
+      ``product_lns`` (``None`` without products), with ``products``,
+      ``factors_y``, ``factors_v``, ``groups``, ``calls``, ``finds``,
+      ``proven`` (boxes shown to hold nothing better) and ``seconds``.
     * **Proximity search** (``proximity_seconds``, default 20 s a call;
       ``0``: off; needs ``submip_solver="highs"``), as Fischetti and
       Monaci's. HiGHS searches the whole base box with the objective as a
@@ -24631,6 +25005,7 @@ def solve(
         proximity_seconds=proximity_seconds,
         proximity_gap_share=proximity_gap_share,
         local_branching_seconds=local_branching_seconds,
+        product_lns_seconds=product_lns_seconds,
         jump_gap_share=jump_gap_share,
         first_solution_seconds=first_solution_seconds,
         dual_fix_seconds=dual_fix_seconds,
@@ -24871,6 +25246,7 @@ def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):
             "local_branching_calls": 0,
             "local_branching_finds": 0,
             "local_branching_empty": 0,
+            "product_lns": None,
             "submip_lane_seconds": 0.0,
             "cutoff_probing": None,
             "restart_presolve": [],
