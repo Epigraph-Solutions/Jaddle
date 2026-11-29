@@ -10340,6 +10340,66 @@ def test_warm_start_budget_trims_worst_nodes_and_still_solves(monkeypatch):
             search.exact_lane.shutdown()
 
 
+def _packed(n, seed):
+    rng = np.random.default_rng(seed)
+    sol = jm.SaddleState(primal=rng.random(n), dual_ineq=np.zeros(0), dual_eq=np.zeros(0))
+    return jm._PackedWarm((sol, None))
+
+
+def test_shared_warm_starts_under_budget_keep_best_bound(monkeypatch):
+    # Children share their parent's packing: the running estimate counts it
+    # once a child and passes the budget between measurements, while the
+    # measured total stays under it. That must not switch to depth first
+    # (it did, for good, on rmine11: pressure_switches 1, warm_trims 0).
+    search = search_for(facility_location(), monkeypatch, batch_size=4)
+    try:
+        n = search.mip.num_variables
+        big, shared = _packed(64 * n, 0), _packed(8 * n, 1)
+        budget = (big.nbytes() + shared.nbytes()) / 0.9
+        assert shared.nbytes() < 0.2 * budget  # pushes land between budget and rescan
+        search.warm_start_memory = budget
+        search.warm_rescan_at = budget
+        node = jm._Node(0.0, 1, None, None, None)
+        node._warm = big
+        search.push(node)
+        for k in range(8):
+            node = jm._Node(1.0 + k, 1, None, None, None)
+            node._warm = shared
+            search.push(node)
+            assert not search.memory_pressure, k
+        assert search.warm_trims == 0 and search.pressure_switches == 0
+        assert search.warm_measured <= budget
+    finally:
+        if search.exact_lane is not None:
+            search.exact_lane.shutdown()
+
+
+def test_untrimmable_warm_starts_switch_to_depth_first_and_back(monkeypatch):
+    # Starts the exact lane relies on are never blanked: a budget trimming
+    # cannot meet means depth first, until the measured total is back at
+    # the three quarters trimming aims at.
+    search = search_for(facility_location(), monkeypatch, batch_size=4)
+    try:
+        n = search.mip.num_variables
+        packs = [_packed(8 * n, k) for k in range(4)]
+        search.warm_start_memory = 2.5 * packs[0].nbytes()
+        search.warm_rescan_at = search.warm_start_memory
+        for k, packed in enumerate(packs):
+            node = jm._Node(float(k), 1, None, None, None)
+            node._warm, node.exact_known = packed, True
+            search.push(node)
+        assert search.memory_pressure and search.warm_measured > search.warm_start_memory
+        while len(search.open) > 1:
+            heapq.heappop(search.open)
+        search.trim_warm()
+        search.update_memory_pressure()
+        assert not search.memory_pressure
+        assert search.pressure_switches == 2
+    finally:
+        if search.exact_lane is not None:
+            search.exact_lane.shutdown()
+
+
 def test_tight_memory_budgets_still_solve_to_optimality():
     mip = facility_location()
     ref = reference(mip)

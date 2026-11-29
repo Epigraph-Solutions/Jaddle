@@ -11298,13 +11298,18 @@ class _BranchAndBound:
         )
         self.warm_bytes = 0  # an upper estimate since the last trim
         self.warm_rescan_at = self.warm_start_memory  # next measurement
+        # The total ``trim_warm`` last measured, after its trimming: memory
+        # pressure goes by it, not by the estimate, which counts a packing
+        # once for each child sharing it.
+        self.warm_measured = 0
         self.warm_trims = 0
         # The lean tree's open nodes' HiGHS bases (``_Node.lean_basis``) share
         # ``exact_basis_memory``: past it the worst-bound nodes drop theirs.
         self.lean_basis_bytes = 0
         # Depth-first while the frontier is over ``max_open_nodes`` or its
         # warm starts cannot be trimmed to ``warm_start_memory``, until it is
-        # back under half of either (``update_memory_pressure``).
+        # back under half of the first and the starts measure at most the
+        # three quarters trimming aims at (``update_memory_pressure``).
         self.max_open_nodes = None if max_open_nodes is None else int(max_open_nodes)
         self.memory_pressure = False
         self.pressure_switches = 0
@@ -12502,20 +12507,32 @@ class _BranchAndBound:
 
     def update_memory_pressure(self):
         """Switch node selection to depth-first (``key``) under memory
-        pressure, and back once it eases; the heap is rekeyed on a switch."""
+        pressure, and back once it eases; the heap is rekeyed on a switch.
+
+        Warm starts count by the total ``trim_warm`` last measured after
+        trimming (``warm_measured``), never by the running estimate
+        (``warm_bytes``): the estimate counts a packing once for each child
+        sharing it and can pass the budget unmeasured (``warm_rescan_at``
+        sits up to a quarter budget beyond it), and trimming finds nothing
+        to blank when the measured total is under the budget. Going by the
+        estimate switched to depth first and stayed there: on rmine11 the
+        bound froze for minutes while hundreds of worse nodes ran
+        (``pressure_switches`` 1, ``warm_trims`` 0). Pressure from warm
+        starts thus means trimming could not meet the budget; it eases at
+        the three quarters trimming aims at."""
         count, limit = len(self.open), self.max_open_nodes
         budget = self.warm_start_memory
         if self.memory_pressure and budget is not None:
-            # ``warm_bytes`` only grows between measurements: measure again
-            # now and then, so pressure from it can ease.
+            # Measure again now and then, so pressure from warm starts can
+            # ease as the nodes holding unblankable starts are taken.
             self.pressure_pushes += 1
             if self.pressure_pushes % 1024 == 0:
                 self.trim_warm()
         over = (limit is not None and count > limit) or (
-            budget is not None and self.warm_bytes > budget
+            budget is not None and self.warm_measured > budget
         )
         eased = (limit is None or count <= limit // 2) and (
-            budget is None or self.warm_bytes <= 0.5 * budget
+            budget is None or self.warm_measured <= 0.75 * budget
         )
         if over and not self.memory_pressure:
             self.memory_pressure = True
@@ -12592,6 +12609,7 @@ class _BranchAndBound:
                     total -= size[key]
             self.warm_trims += 1
         self.warm_bytes = total
+        self.warm_measured = total
         # Measure again after a quarter budget's growth, and never below it.
         self.warm_rescan_at = max(budget, total + 0.25 * budget)
 
@@ -24099,7 +24117,8 @@ def solve(
       past it the worst-bound nodes' starts are zeroed (a cold start).
       ``max_open_nodes`` (default ``None``: no cap) and a warm start
       budget that trimming cannot meet switch node selection to depth
-      first until the frontier is back under half of them.
+      first until the frontier is back under half of ``max_open_nodes``
+      and the starts measure at most three quarters of the budget.
       ``memory_limit`` (bytes, default ``None``) caps both byte budgets
       together: at most half of it for warm starts and a quarter for
       bases (``exact_basis_memory``).
