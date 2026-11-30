@@ -55,6 +55,8 @@ cvxpy = ["cvxpy>=1.6"]
 # (jaddle._propagate_numba), cut separation (jaddle._separate_numba) and
 # Lagrangian bounds (jaddle._bound_numba).
 fast = ["numba>=0.61"]
+# Feasibility jump chains on a CUDA GPU (jaddle._jump_cuda, solve(gpu_jump=True)).
+gpu_jump = ["numba-cuda[cu13]>=0.30"]
 # Symmetry detection in jm.solve (symmetry_generators): igraph bundles bliss.
 symmetry = ["igraph>=0.11"]
 test = ["pytest>=8", "cvxpy>=1.6", "numba>=0.61", "igraph>=0.11"]

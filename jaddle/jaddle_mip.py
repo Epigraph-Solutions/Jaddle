@@ -7988,6 +7988,130 @@ class _HighsFeed:
         }
 
 
+# ``gpu_jump``: the share of the device's free memory the chains may take,
+# and how long the lane's thread sleeps between checks of a running launch.
+_GPU_JUMP_MEMORY_SHARE = 0.25
+_GPU_JUMP_POLL_SECONDS = 0.002
+
+
+class _GpuJumpLane:
+    """Feasibility jump chains on a CUDA GPU (``solve(gpu_jump=True)``,
+    ``jaddle._jump_cuda``) in a background thread. The thread launches
+    ``moves`` moves on every chain, waits for them (sleeping, so it holds
+    neither the GIL nor the search), lowers the chains' cutoff to the best
+    objective it has been told of (``offer``), and keeps each launch's best
+    points for the search (``poll``), which checks them as any incumbent.
+    The chains start from the box's point nearest 0, and are as many as
+    ``chains``, fewer when ``_GPU_JUMP_MEMORY_SHARE`` of the device's free
+    memory cannot hold them. Values are min-form without the offset, as the
+    search's."""
+
+    def __init__(self, mip, chains, moves, tol, seed=0):
+        self.mip = mip
+        self.chains_asked = int(chains)
+        self.moves_per_launch = int(moves)
+        self.tol = float(tol)
+        self.seed = int(seed)
+        self.lock = threading.Lock()
+        self.points = []
+        self.offered = np.inf  # the best objective told, min form
+        self.stop = threading.Event()
+        self.thread = None
+        self.error = None
+        self.chains = 0
+        self.launches = 0
+        self.moves = 0
+        self.points_found = 0
+        self.busy_seconds = 0.0
+
+    def offer(self, value):
+        """The search's incumbent is ``value``: look for better points."""
+        with self.lock:
+            self.offered = min(self.offered, float(value))
+
+    def poll(self):
+        """The best point found since the last poll that beats every
+        objective offered, as a list (empty when there is none): only it can
+        be an incumbent, and each one costs the search a feasibility check."""
+        with self.lock:
+            points, self.points = self.points, []
+            offered = self.offered
+        if not points:
+            return []
+        value, x = min(points, key=lambda point: point[0])
+        return [x] if value < offered else []
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, name="jaddle-gpu-jump", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            from numba import cuda
+
+            from . import _jump_cuda
+
+            mip = self.mip
+            A, row_lower, row_upper, row_tol, scale = _jump_rows(mip, self.tol, cutoff=np.inf)
+            m, n = A.shape
+            free, _ = cuda.current_context().get_memory_info()
+            fit = int(_GPU_JUMP_MEMORY_SHARE * free // _jump_cuda.bytes_per_chain(n, m))
+            self.chains = max(0, min(self.chains_asked, fit))
+            if self.chains == 0:
+                self.error = "not enough device memory for one chain"
+                return
+            c = np.asarray(mip.c, np.float64)
+            integral = bool(
+                np.all(mip.integrality[c != 0]) and np.allclose(c, np.round(c))
+            )
+            # Past each point, a chain asks for one better by half a unit
+            # (integral objectives) or 1e-6 of the objective (at least 1e-9).
+            obj_scale = float(scale[-1])
+            step, step_rel = (0.5, 0.0) if integral else (1e-9, 1e-6)
+            x0 = np.clip(np.zeros(n), mip.lower, mip.upper)
+            population = _jump_cuda.Population(
+                A, row_lower, row_upper, row_tol, mip.lower, mip.upper,
+                mip.integrality, step / obj_scale, step_rel, x0, self.chains, seed=self.seed,
+            )
+            told = np.inf
+            while not self.stop.is_set():
+                with self.lock:
+                    offered = self.offered
+                if offered < told:
+                    told = offered
+                    population.lower_cutoff(told / obj_scale)
+                started = time.perf_counter()
+                population.launch(self.moves_per_launch)
+                while not population.done():
+                    time.sleep(_GPU_JUMP_POLL_SECONDS)
+                self.busy_seconds += time.perf_counter() - started
+                self.launches += 1
+                found = population.harvest()
+                self.moves = population.moves()
+                if found:
+                    self.points_found += len(found)
+                    value, x = found[0]  # the best, ``harvest`` sorts them
+                    with self.lock:
+                        self.points.append((value * obj_scale, x))
+        except Exception as error:  # the lane failing leaves the search on
+            self.error = f"{type(error).__name__}: {error}"
+
+    def shutdown(self, timeout=None):
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join(timeout)
+
+    def stats(self):
+        return {
+            "chains": self.chains,
+            "launches": self.launches,
+            "moves": self.moves,
+            "points": self.points_found,
+            "busy_seconds": self.busy_seconds,
+            "error": self.error,
+        }
+
+
 def _block_highs(mip, cols, rows, lower, upper, gap, relax=False):
     """A silent one-thread ``highspy.Highs`` holding the block of ``mip``
     on the columns ``cols`` and rows ``rows`` (``linking_blocks``), with
@@ -8445,6 +8569,7 @@ _LOG_SOURCES = (
     ("Y", "Product LNS"),
     ("Q", "Presolved restart"),
     ("M", "HiGHS MIP feed"),
+    ("W", "GPU feasibility jump"),
     ("A", "User incumbent"),
     ("1", "1-opt"),
 )
@@ -10975,6 +11100,10 @@ class _BranchAndBound:
         highs_feed_options=None,
         park_tree=False,
         park_tree_seconds=60.0,
+        disable_jaddle_lb=False,
+        gpu_jump=False,
+        gpu_jump_chains=128,
+        gpu_jump_moves=2000,
         incumbent_queue=None,
         incumbent_callback=None,
         settings_queue=None,
@@ -11019,6 +11148,24 @@ class _BranchAndBound:
         self.park_checked = 0.0
         self.park_behind_since = None
         self.park_events = []
+        # No root LP, cut rounds or tree: HiGHS (``feed_highs``) is the bound
+        # and the proof (``disable_jaddle_lb``, ``_highs_only``), outermost
+        # search only (sub-searches keep their own bounds).
+        self.disable_jaddle_lb = bool(disable_jaddle_lb) and interrupt is None
+        if self.disable_jaddle_lb and not self.feed_highs:
+            raise ValueError(
+                "disable_jaddle_lb needs feed_highs=True: HiGHS is then the only bound"
+            )
+        # Jump chains on a CUDA GPU (``gpu_jump``, ``_GpuJumpLane``),
+        # outermost search only: started by ``run``.
+        self.gpu_jump = bool(gpu_jump) and interrupt is None
+        if self.gpu_jump and int(gpu_jump_chains) < 1:
+            raise ValueError(f"gpu_jump_chains must be at least 1, not {gpu_jump_chains!r}")
+        if self.gpu_jump and int(gpu_jump_moves) < 1:
+            raise ValueError(f"gpu_jump_moves must be at least 1, not {gpu_jump_moves!r}")
+        self.gpu_jump_chains = int(gpu_jump_chains)
+        self.gpu_jump_moves = int(gpu_jump_moves)
+        self.gpu_jump_lane = None
         # Points the user sends during the run (``incumbent_queue``),
         # outermost search only.
         self.incumbent_queue = incumbent_queue if interrupt is None else None
@@ -12522,6 +12669,38 @@ class _BranchAndBound:
         feed.start()
         self.highs_feed = feed
 
+    def start_gpu_jump(self):
+        """Start the GPU jump chains (``gpu_jump``) when a CUDA device and
+        ``numba-cuda`` are there; otherwise say why, and search on without."""
+        try:
+            from . import _jump_cuda
+
+            usable = _jump_cuda.available()
+        except Exception as error:
+            usable, reason = False, f"{type(error).__name__}: {error}"
+        else:
+            reason = "no CUDA device"
+        if not usable:
+            self.gpu_jump_unavailable = reason
+            if self.verbose:
+                print(f"GPU jump not started: {reason}")
+            return
+        lane = _GpuJumpLane(
+            self.original, self.gpu_jump_chains, self.gpu_jump_moves, self.feas_tol
+        )
+        if self.incumbent is not None:
+            lane.offer(self.incumbent[0])
+        lane.start()
+        self.gpu_jump_lane = lane
+
+    def collect_gpu_jump(self):
+        """The GPU jump chains' points (``gpu_jump``) as incumbents (``W``)."""
+        lane = self.gpu_jump_lane
+        if lane is None:
+            return
+        for x in lane.poll():
+            self.try_incumbent(x, "W", None)
+
     def collect_highs_feed(self):
         """HiGHS's improving points (``feed_highs``) as incumbents (``M``),
         and the user's (``incumbent_queue``, ``A``); the user's setting
@@ -12529,6 +12708,7 @@ class _BranchAndBound:
         (``service_status``)."""
         self.apply_settings_queue()
         self.service_status()
+        self.collect_gpu_jump()
         if self.highs_feed is not None:
             for x in self.highs_feed.poll():
                 self.try_incumbent(x, "M", None)
@@ -12724,6 +12904,8 @@ class _BranchAndBound:
         is within the margin again. Checked at most every
         ``_PARK_CHECK_SECONDS``: the frontier bound walks the open nodes."""
         feed = self.highs_feed
+        if self.parked and self.park_tree and feed is not None and self.highs_feed_closed():
+            return True  # HiGHS closed the search: it stops at its next time check
         if not self.park_tree or feed is None or feed.done():
             if self.parked:
                 reason = (
@@ -14200,6 +14382,8 @@ class _BranchAndBound:
         self.incumbent = (value, candidate)
         if self.highs_feed is not None and source != "M":
             self.highs_feed.offer(candidate, value)
+        if self.gpu_jump_lane is not None:
+            self.gpu_jump_lane.offer(value)
         if self.early_jump is not None:
             self.early_jump.set()  # the early root jumps stop
         if source != "N":
@@ -15803,6 +15987,7 @@ class _BranchAndBound:
             "K": self.linking_blocks is not None,
             "Z": self.use_trivial,
             "M": self.feed_highs,
+            "W": self.gpu_jump,
             "A": self.incumbent_queue is not None,
         }
         return {mark for mark, enabled in on.items() if enabled}
@@ -16405,6 +16590,15 @@ class _BranchAndBound:
             ),
             "nodes": self.nodes,
             "highs_feed": None if self.highs_feed is None else self.highs_feed.stats(),
+            "gpu_jump": (
+                None
+                if not self.gpu_jump
+                else (
+                    {"error": getattr(self, "gpu_jump_unavailable", None)}
+                    if self.gpu_jump_lane is None
+                    else self.gpu_jump_lane.stats()
+                )
+            ),
             "tree_parked": {
                 "seconds": self.parked_total(),
                 "events": list(self.park_events),
@@ -22106,6 +22300,10 @@ class _BranchAndBound:
             heartbeat.start()
         if self.feed_highs:
             self.start_highs_feed()
+        elif self.park_tree and self.verbose and self.settings_queue is None:
+            print("park_tree needs feed_highs: the tree will not park")
+        if self.gpu_jump:
+            self.start_gpu_jump()
         try:
             if self.device is None:
                 return self._run()
@@ -22120,6 +22318,8 @@ class _BranchAndBound:
             if self.highs_feed is not None:
                 self.highs_feed.cancel()
                 self.highs_feed.join()
+            if self.gpu_jump_lane is not None:
+                self.gpu_jump_lane.shutdown()
             if self.workers is not None:
                 self.workers.shutdown()
             if self.exact_lane is not None:
@@ -22158,6 +22358,8 @@ class _BranchAndBound:
             box = self._prepare(lower, upper, first)
             if isinstance(box, dict):
                 return box
+            if self.disable_jaddle_lb:
+                return self.result(self._highs_only(*box))
             first = False
             out = self._root(*box)
             if out is None:
@@ -22276,6 +22478,56 @@ class _BranchAndBound:
                 )
         return lower, upper
 
+    def take_mip_start(self):
+        """The user's starting point (``mip_start``), once, before the root
+        LP: its value prunes and fixes from the start."""
+        if self.mip_start is None:
+            return
+        start = _fill_start(self.mip_start, self.original.lower, self.original.upper)
+        self.mip_start = None
+        before = None if self.incumbent is None else self.incumbent[0]
+        self.try_incumbent(start, "S", None)
+        self.mip_start_accepted = self.incumbent is not None and (
+            before is None or self.incumbent[0] < before
+        )
+        if self.verbose and not self.mip_start_accepted:
+            print("mip_start: not feasible, ignored")
+
+    def _highs_only(self, lower, upper):
+        """The search with ``disable_jaddle_lb``: no root LP, cut rounds or
+        tree. HiGHS (``feed_highs``) holds the bound and proves the optimum;
+        the search finds points without an LP (the user's start, the trivial
+        points, the jumps, the GPU jump chains, the sub-MIP lane from an
+        incumbent on) and passes each to HiGHS. The loop polls them, the
+        queues and the status until HiGHS closes the gap (``out_of_time``
+        sees it), the time limit, or an interrupt. Jaddle's own bound is
+        ``-inf`` throughout (``active_bound``), so the reported one is
+        HiGHS's. Returns the status for ``result``."""
+        self.active_bound = -np.inf
+        self.active_proven = -np.inf
+        self.service_levels()
+        self.take_mip_start()
+        self.root_phase_at = time.time()
+        self.try_trivial(lower, upper)
+        self.launch_root_jumps(lower, upper)
+        self.root_phase("setup (trivial, jumps launched; no root LP: disable_jaddle_lb)")
+        self.log(" ", None, force=True)
+        status = "time_limit"
+        try:
+            while True:
+                self.collect_heuristics()
+                if self.out_of_time():
+                    break
+                if self.highs_feed is not None and self.highs_feed.done():
+                    # HiGHS stopped without closing the gap (its own limit or
+                    # an error): nothing else proves a bound.
+                    break
+                self.log(" ", None)
+                self.interrupt.wait(_PARK_WAIT_SECONDS)
+        except KeyboardInterrupt:
+            status = "interrupted"
+        return status
+
     def _root(self, lower, upper):
         """The root: its LP, cut rounds, heuristics, reduced-cost fixing and
         evaluation. Returns ``None`` (on to the tree), ``"restart"``, or the
@@ -22288,20 +22540,7 @@ class _BranchAndBound:
         # heuristics), from its LP bound once that is known.
         self.active_bound = -np.inf
         self.active_proven = -np.inf
-        if self.mip_start is not None:
-            # The user's starting point (``mip_start``), once, before the
-            # root LP: its value prunes and fixes from the start.
-            start = _fill_start(
-                self.mip_start, self.original.lower, self.original.upper
-            )
-            self.mip_start = None
-            before = None if self.incumbent is None else self.incumbent[0]
-            self.try_incumbent(start, "S", None)
-            self.mip_start_accepted = self.incumbent is not None and (
-                before is None or self.incumbent[0] < before
-            )
-            if self.verbose and not self.mip_start_accepted:
-                print("mip_start: not feasible, ignored")
+        self.take_mip_start()
         lp = self.node_lp(lower, upper)
         # The root LP straight to convergence (``root_max_epochs``, ``None``:
         # no limit). The infeasibility check (``detect_infeasibility``) runs
@@ -22842,15 +23081,19 @@ class _BranchAndBound:
                 with lock:
                     if stop.is_set():
                         return None
-                    if self.open:
+                    node = None
+                    # Parked (``park_tree``, HiGHS holds the bound): no new
+                    # nodes; the main loop unparks or stops the search.
+                    if self.open and not self.parked:
                         node = heapq.heappop(self.open)[2]
+                    if node is not None:
                         self.lean_active[id(node)] = node
                         state["busy"] += 1
                         return node
-                    if not state["busy"]:
+                    if not self.parked and not state["busy"]:
                         stop.set()
                         return None
-                stop.wait(0.001)
+                stop.wait(_PARK_WAIT_SECONDS if self.parked else 0.001)
 
         def worker():
             try:
@@ -22899,6 +23142,7 @@ class _BranchAndBound:
                     self.collect_heuristics()
                     self.collect_submip()
                     self.feed_submip()
+                    self.tree_parked()  # the workers' ``take`` reads ``parked``
                     now = time.time()
                     if (
                         not sized
@@ -23543,6 +23787,10 @@ def solve(
     highs_feed_options=None,
     park_tree=False,
     park_tree_seconds=60.0,
+    disable_jaddle_lb=False,
+    gpu_jump=False,
+    gpu_jump_chains=128,
+    gpu_jump_moves=2000,
     incumbent_queue=None,
     incumbent_callback=None,
     settings_queue=None,
@@ -24800,6 +25048,28 @@ def solve(
     16.5 GB. The result's ``"tree_parked"`` has the seconds parked and the
     events ``(seconds, "park" or "unpark", reason)``.
 
+    ``disable_jaddle_lb=True`` (with ``feed_highs``) leaves the bound and
+    the proof to HiGHS: no root LP, cut rounds or tree. The root box is still
+    propagated (and probed); the search then only finds points without an
+    LP (``mip_start``, the trivial points, the jumps, ``gpu_jump``, and the
+    sub-MIP lane once there is an incumbent) and passes each to HiGHS. The
+    reported bound is HiGHS's dual bound; the search ends when HiGHS closes
+    the gap, stops on its own, or at the time limit.
+
+    ``gpu_jump=True`` runs Feasibility Jump chains on a CUDA GPU alongside
+    the search (``jaddle._jump_cuda``; needs ``pip install
+    jaddle[gpu_jump]``): ``gpu_jump_chains`` chains (fewer when a quarter of
+    the device's free memory cannot hold them), each a thread block running
+    the host jump's incremental moves, ``gpu_jump_moves`` moves a launch.
+    Each chain keeps looking for better points past those it finds, below
+    the search's incumbent too; the search takes their points as
+    incumbents (source ``"W"``). A chain is slower than the host's jump, so
+    it pays where one trajectory stalls or a move is heavy: on
+    satellites2-40 128 chains found a point in 3.4 s where the host's jump
+    found none in 20 s. Without a device or ``numba-cuda`` the search runs
+    on without it, and says why. The result's ``"gpu_jump"`` has the chains,
+    launches, moves, points found, busy seconds and any error.
+
     ``settings_queue`` (a ``SettingsQueue``) lets another thread change
     the gaps, limits, heuristic frequencies and effort, and some branching
     and cut settings (``SettingsQueue.LIVE``) while the search runs:
@@ -25181,6 +25451,10 @@ def solve(
         highs_feed_options=highs_feed_options,
         park_tree=park_tree,
         park_tree_seconds=park_tree_seconds,
+        disable_jaddle_lb=disable_jaddle_lb,
+        gpu_jump=gpu_jump,
+        gpu_jump_chains=gpu_jump_chains,
+        gpu_jump_moves=gpu_jump_moves,
         incumbent_queue=incumbent_queue,
         incumbent_callback=incumbent_callback,
         settings_queue=settings_queue,

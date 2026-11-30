@@ -10281,6 +10281,12 @@ class _FakeFeed:
     def done(self):
         return self.finished
 
+    def optimal(self):
+        return False
+
+    def infeasible(self):
+        return False
+
 
 def test_tree_parks_while_highs_leads():
     # The state machine of ``park_tree``: parks once HiGHS's bound leads the
@@ -10321,8 +10327,9 @@ def test_tree_parks_while_highs_leads():
     assert search.parked_total() >= 0.0
 
 
+@pytest.mark.parametrize("tree", ["jaddle", "lean"])
 @pytest.mark.parametrize("highs_ends", [False, True])
-def test_parked_tree_ends_with_the_optimum(monkeypatch, highs_ends):
+def test_parked_tree_ends_with_the_optimum(monkeypatch, highs_ends, tree):
     # HiGHS starts only once the tree has parked, with a weak but valid
     # bound until it reports one, so the tree parks at its first chance.
     # Then either HiGHS closes the gap and the parked loop, polling, ends
@@ -10357,12 +10364,14 @@ def test_parked_tree_ends_with_the_optimum(monkeypatch, highs_ends):
         park_tree_seconds=0.0,
         highs_feed_options={"time_limit": 0.0} if highs_ends else None,
         max_seconds=120,
+        tree=tree,
     )
     assert_solved(result, mip, ref)
     kinds = [kind for _, kind, _ in result["tree_parked"]["events"]]
     assert kinds == (["park", "unpark"] if highs_ends else ["park"])
     assert result["tree_parked"]["seconds"] > 0.0
-    assert result["time"]["tree_loop"]["parked"] > 0.0
+    if tree == "jaddle":
+        assert result["time"]["tree_loop"]["parked"] > 0.0
 
 
 def test_park_tree_skipped_without_feed():
@@ -10371,6 +10380,79 @@ def test_park_tree_skipped_without_feed():
     result = solve(knapsack(), settings_queue=queue)
     assert queue.skipped and queue.skipped[0][0] == "park_tree"
     assert result["tree_parked"] == {"seconds": 0.0, "events": []}
+
+
+@pytest.mark.parametrize("make", [knapsack, facility_location, lambda: general_integer(seed=4, n=20, m_eq=3, m_ineq=14)])
+def test_disable_jaddle_lb_leaves_the_proof_to_highs(make):
+    # No root LP and no tree: HiGHS proves the optimum, and the bound
+    # reported is its own.
+    mip = make()
+    ref = reference(mip)
+    result = solve(mip, feed_highs=True, disable_jaddle_lb=True)
+    assert_solved(result, mip, ref)
+    assert result["nodes"] == 0
+    assert result["highs_feed"]["status"] == "Optimal"
+
+
+def test_disable_jaddle_lb_needs_feed_highs():
+    with pytest.raises(ValueError, match="feed_highs"):
+        solve(knapsack(), disable_jaddle_lb=True)
+
+
+def test_disable_jaddle_lb_with_gpu_jump():
+    _gpu_jump_or_skip()
+    mip = general_integer(seed=4, n=20, m_eq=3, m_ineq=14)
+    ref = reference(mip)
+    result = solve(mip, feed_highs=True, disable_jaddle_lb=True, gpu_jump=True, gpu_jump_chains=8)
+    assert_solved(result, mip, ref)
+    assert result["nodes"] == 0 and result["gpu_jump"]["error"] is None
+
+
+def _gpu_jump_or_skip():
+    try:
+        from jaddle import _jump_cuda
+    except Exception as error:  # numba-cuda missing or broken
+        pytest.skip(f"numba-cuda: {error}")
+    if not _jump_cuda.available():
+        pytest.skip("no CUDA device")
+    return _jump_cuda
+
+
+def test_gpu_jump_population_points_are_feasible():
+    # Every point a chain keeps meets the rows, and each later harvest is
+    # better than the cutoff given.
+    jc = _gpu_jump_or_skip()
+    mip = knapsack(seed=3, n=60)
+    A, rl, ru, rtol, scale = jm._jump_rows(mip, 1e-6, cutoff=np.inf)
+    x0 = np.clip(np.zeros(mip.num_variables), mip.lower, mip.upper)
+    pop = jc.Population(A, rl, ru, rtol, mip.lower, mip.upper, mip.integrality,
+                        0.5 / scale[-1], 0.0, x0, chains=8, seed=1)
+    best = np.inf
+    for _ in range(20):
+        pop.launch(500)
+        while not pop.done():
+            time.sleep(0.001)
+        for value, x in pop.harvest():
+            assert mip.is_feasible(x, 1e-6)
+            assert float(mip.c @ x) == pytest.approx(value * scale[-1], abs=1e-6)
+            best = min(best, float(mip.c @ x))
+        if np.isfinite(best):
+            pop.lower_cutoff(best / scale[-1])
+    assert np.isfinite(best) and pop.moves() > 0
+
+
+def test_gpu_jump_in_the_search():
+    _gpu_jump_or_skip()
+    mip = general_integer(seed=4, n=20, m_eq=3, m_ineq=14)
+    ref = reference(mip)
+    result = solve(mip, gpu_jump=True, gpu_jump_chains=8, gpu_jump_moves=200)
+    assert_solved(result, mip, ref)
+    stats = result["gpu_jump"]
+    assert stats["error"] is None and stats["chains"] == 8 and stats["launches"] > 0
+
+
+def test_gpu_jump_off_by_default():
+    assert solve(knapsack())["gpu_jump"] is None
 
 
 def test_clean_cut_drops_roundoff_cuts():
