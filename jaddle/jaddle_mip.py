@@ -7609,6 +7609,7 @@ _LIVE_SETTINGS = {
     "strong_candidates": ("strong_candidates", int, 0, False),
     "strong_epochs": ("strong_epochs", int, 1, False),
     "cut_age": ("cut_age", int, 1, False),
+    "dual_polish": ("dual_polish_live", bool, None, False),
 }
 
 
@@ -7626,7 +7627,10 @@ class SettingsQueue:
     * branching: ``reliability_threshold``, ``strong_candidates`` (at most
       the solve's ``strong_screen``), ``strong_epochs``;
     * cuts: ``cut_age``, ``tree_cut_every`` (at least 1, and only when tree
-      cuts were on at the start).
+      cuts were on at the start);
+    * bounds: ``dual_polish`` (``False`` stops the dual ascent on the nodes'
+      and children's bounds, ``True`` resumes it; only when it was on at
+      the start).
 
     ``put`` checks names and values at once and raises ``ValueError``. A
     change the running search cannot take is skipped at the poll and listed
@@ -11438,6 +11442,9 @@ class _BranchAndBound:
         self.dual_polish_sweeps = int(dual_polish_sweeps) if dual_polish else 0
         if self.dual_polish_sweeps < 0:
             raise ValueError("dual_polish_sweeps must be >= 0")
+        # Switched by ``settings_queue``: the polisher is kept (and rebuilt
+        # with the rows), so the ascent can be turned off and on again.
+        self.dual_polish_live = self.dual_polish_sweeps > 0
         self.dual_polisher = None
         self.dual_polish_stats = collections.Counter(
             tried=0, improved=0, closed=0, made_rigorous=0, gain=0.0, seconds=0.0,
@@ -12528,6 +12535,8 @@ class _BranchAndBound:
                 self.use_tree_cuts and self.tree_cut_every
             ):
                 reason = "tree cuts were off at the start"
+            elif name == "dual_polish" and value and not self.dual_polish_sweeps:
+                reason = "dual polish was off at the start"
             if reason is not None:
                 queue.skipped.append((name, value, reason))
                 if self.verbose:
@@ -13106,7 +13115,8 @@ class _BranchAndBound:
         ``dual_polish``) when that bounds the box higher; as given
         otherwise, and for an exact lane result (its duals are a vertex's)
         or a box its bound already closes."""
-        repairer, polisher = self.dual_repairer, self.dual_polisher
+        repairer = self.dual_repairer
+        polisher = self.dual_polisher if self.dual_polish_live else None
         if (
             (repairer is None and polisher is None)
             or result.get("stop_reason") == "exact"
@@ -13181,7 +13191,7 @@ class _BranchAndBound:
         repay: over 40 s, timtab1, pg5_34 and mas76 closed 1 or 2 of
         2,300 to 9,300 children for 10% to 17% of the time, and
         neos-911970 closed 18 of 628 for 4%."""
-        if self.dual_polisher is None or not self.child_polish:
+        if self.dual_polisher is None or not (self.child_polish and self.dual_polish_live):
             return False
         if max(self.round_bound(child_raw), bound) >= self.cutoff():
             return False
@@ -23889,7 +23899,10 @@ def solve(
       bound orders the queue better, and a child it closes needs no LP
       (the ``child_`` counts in ``dual_polish``). It costs each child
       about what the node's own polish costs, so past the first 200
-      children it goes on only while 1% of them close.
+      children it goes on only while 1% of them close. Both can be
+      switched off and on during a run (``settings_queue``,
+      ``dual_polish``): on rmine13 (197k rows) the node's polish cost
+      0.34 s a node, most of the tree's host time.
     * **Conflicts** (``conflicts``, on by default; ``ConflictPool``). Each
       node or child closed by its Lagrangian bound leaves a dual proof,
       ``constant + r·x <= cutoff``, which every better solution satisfies

@@ -10977,6 +10977,42 @@ def test_settings_queue_skips_what_the_search_cannot_take():
     assert result["settings_changes"] == []
 
 
+def test_settings_queue_switches_dual_polish_off_in_the_tree():
+    # Off at the first poll: only the root's first evaluation, before that
+    # poll, is polished, and no child is; the optimum is unchanged.
+    pytest.importorskip("numba")
+    mip = general_integer(seed=4, n=20, m_eq=3, m_ineq=14)
+    queue = jm.SettingsQueue()
+    queue.put(dual_polish=False)
+    result = solve(mip, dual_polish=True, settings_queue=queue)
+    assert_solved(result, mip, reference(mip))
+    assert result["settings_changes"][0][1:] == ("dual_polish", True, False)
+    assert result["nodes"] > 1
+    assert result["dual_polish"]["tried"] <= 1
+    assert result["dual_polish"]["child_tried"] == 0
+
+
+def test_settings_queue_switches_dual_polish_back_on():
+    # The polisher is kept while off, so it resumes; one that was off at the
+    # start has none to resume and the change is skipped.
+    pytest.importorskip("numba")
+    mip = facility_location()
+    ref = reference(mip)
+    queue = jm.SettingsQueue()
+    queue.put(dual_polish=False)
+    queue.put(dual_polish=True)
+    back = solve(mip, dual_polish=True, settings_queue=queue)
+    assert_solved(back, mip, ref)
+    assert [change[2:] for change in back["settings_changes"]] == [(True, False), (False, True)]
+    assert back["dual_polish"]["tried"] > 1
+    queue = jm.SettingsQueue()
+    queue.put(dual_polish=True)
+    never = solve(mip, dual_polish=False, settings_queue=queue)
+    assert_solved(never, mip, ref)
+    assert never["settings_skipped"] == [("dual_polish", True, "dual polish was off at the start")]
+    assert never["dual_polish"]["tried"] == 0
+
+
 # -- checkpoint / resume_from ---------------------------------------------------
 
 
