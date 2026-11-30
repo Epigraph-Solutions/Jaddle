@@ -7610,7 +7610,20 @@ _LIVE_SETTINGS = {
     "strong_epochs": ("strong_epochs", int, 1, False),
     "cut_age": ("cut_age", int, 1, False),
     "dual_polish": ("dual_polish_live", bool, None, False),
+    "park_tree": ("park_tree", bool, None, False),
 }
+
+# ``park_tree``: the tree parks once HiGHS's bound (``feed_highs``) is ahead of
+# its own by more than this share of the gap left (``tree_behind_highs``). On
+# bab3 HiGHS's bound was -658,544 with an incumbent of -655,772 (gap 2,772)
+# and the tree's own -682,705 after 1,300 nodes at 1.1 nodes/s: 24,161 behind,
+# while the tree's host evaluation took a core and its open nodes the RSS
+# from 6 to 16.5 GB.
+_PARK_GAP_SHARE = 0.5
+# How often the parked state is checked (the frontier bound walks the open
+# nodes), and how long a parked loop waits between its polls.
+_PARK_CHECK_SECONDS = 1.0
+_PARK_WAIT_SECONDS = 0.2
 
 
 class SettingsQueue:
@@ -7630,7 +7643,9 @@ class SettingsQueue:
       cuts were on at the start);
     * bounds: ``dual_polish`` (``False`` stops the dual ascent on the nodes'
       and children's bounds, ``True`` resumes it; only when it was on at
-      the start).
+      the start);
+    * tree: ``park_tree`` (park the tree while HiGHS's bound leads; only
+      with ``feed_highs``).
 
     ``put`` checks names and values at once and raises ``ValueError``. A
     change the running search cannot take is skipped at the poll and listed
@@ -7702,7 +7717,9 @@ class SearchStatus:
       its ``"source"``, and for a node its id, depth, bound, proven bound,
       times queued and how long it has held the bound), and
       ``"bound_unchanged_seconds"``, how long ``"bound"`` has not risen;
-    * ``"time"``: where the search's time went (``time_accounting``).
+    * ``"time"``: where the search's time went (``time_accounting``);
+    * ``"parked"``: whether the tree is parked (``park_tree``), and
+      ``"parked_seconds"``, for how long in all.
 
     Reading costs the search nothing; publishing walks the open nodes once
     a snapshot."""
@@ -10956,6 +10973,8 @@ class _BranchAndBound:
         primal_target=None,
         feed_highs=False,
         highs_feed_options=None,
+        park_tree=False,
+        park_tree_seconds=60.0,
         incumbent_queue=None,
         incumbent_callback=None,
         settings_queue=None,
@@ -10987,6 +11006,19 @@ class _BranchAndBound:
         self.highs_feed_options = highs_feed_options
         self.highs_feed = None
         self.highs_closed = False
+        # The tree parks while HiGHS's bound leads (``park_tree``,
+        # ``tree_parked``); ``park_events`` has ``(seconds, "park" or
+        # "unpark", reason)``.
+        if not float(park_tree_seconds) >= 0:
+            raise ValueError(f"park_tree_seconds must be at least 0, not {park_tree_seconds!r}")
+        self.park_tree = bool(park_tree)
+        self.park_tree_seconds = float(park_tree_seconds)
+        self.parked = False
+        self.parked_at = 0.0
+        self.parked_seconds = 0.0
+        self.park_checked = 0.0
+        self.park_behind_since = None
+        self.park_events = []
         # Points the user sends during the run (``incumbent_queue``),
         # outermost search only.
         self.incumbent_queue = incumbent_queue if interrupt is None else None
@@ -12537,6 +12569,8 @@ class _BranchAndBound:
                 reason = "tree cuts were off at the start"
             elif name == "dual_polish" and value and not self.dual_polish_sweeps:
                 reason = "dual polish was off at the start"
+            elif name == "park_tree" and value and not self.feed_highs:
+                reason = "feed_highs is off"
             if reason is not None:
                 queue.skipped.append((name, value, reason))
                 if self.verbose:
@@ -12609,6 +12643,18 @@ class _BranchAndBound:
         return self.incumbent is not None and self.global_bound() >= self.cutoff()
 
     def global_bound(self):
+        bound = max(self.frontier_bound(), self.highs_floor())
+        if self.incumbent is not None:
+            bound = min(bound, self.incumbent[0])
+        return bound
+
+    def frontier_bound(self):
+        """The search's own bound: its open regions' (nodes, batches, the
+        root's rounds), raised by the restart and objective-level floors,
+        without HiGHS's (``feed_highs``) or the incumbent's cap. The global
+        bound is this one raised by HiGHS's and capped by the incumbent.
+        ``park_tree`` compares it with HiGHS's."""
+
         # A node's rigorous bound (``proven``) can pass its pruning bound
         # (a strong-branching or exact LP proved more than its own LP did):
         # both hold, so the larger one counts, and ``proven_bound`` never
@@ -12640,17 +12686,110 @@ class _BranchAndBound:
         bound = max(bound, self.bound_floor)
         # Every solution is in an objective level not yet shown empty
         # (``objective_levels``).
-        bound = max(bound, self.level_floor())
-        bound = max(bound, self.highs_floor())
-        if self.incumbent is not None:
-            bound = min(bound, self.incumbent[0])
-        return bound
+        return max(bound, self.level_floor())
 
     def highs_floor(self):
         """HiGHS's dual bound (``feed_highs``), rounded as the search's."""
         if self.highs_feed is None:
             return -np.inf
         return self.round_bound(self.highs_feed.bound())
+
+    def tree_behind_highs(self):
+        """Whether HiGHS's bound (``feed_highs``) is ahead of the search's
+        own (``frontier_bound``) by more than ``_PARK_GAP_SHARE`` of the gap
+        left (the cutoff less HiGHS's bound): the tree would have to close
+        that much of the gap before its nodes raised the bound at all. Never
+        without an incumbent (no gap to measure, and the tree's node points
+        feed RENS and dual-guided fixing then)."""
+        if self.incumbent is None:
+            return False
+        floor = self.highs_floor()
+        if not np.isfinite(floor):
+            return False
+        gap = self.cutoff() - floor
+        if not gap > 0:
+            return False  # the search is closing on HiGHS's bound
+        return floor - self.frontier_bound() > _PARK_GAP_SHARE * gap
+
+    def tree_parked(self):
+        """Whether the tree is parked (``park_tree``): HiGHS's search
+        (``feed_highs``) holds the bound, and has been ahead of the tree's
+        own by a wide margin (``tree_behind_highs``) for
+        ``park_tree_seconds``. A parked tree takes no new nodes; the loop
+        goes on polling the queues, the heuristic and sub-MIP lanes and
+        HiGHS, checkpointing, and checking the bound against the cutoff, so
+        HiGHS closing the gap still ends the search. It unparks when
+        ``park_tree`` is turned off (``settings_queue``), HiGHS's search ends
+        without closing it (a time limit or an error), or the tree's bound
+        is within the margin again. Checked at most every
+        ``_PARK_CHECK_SECONDS``: the frontier bound walks the open nodes."""
+        feed = self.highs_feed
+        if not self.park_tree or feed is None or feed.done():
+            if self.parked:
+                reason = (
+                    "park_tree turned off"
+                    if not self.park_tree
+                    else f"HiGHS's search ended ({feed.status})"
+                )
+                self.set_parked(False, reason)
+            self.park_behind_since = None
+            return False
+        now = time.time()
+        if now - self.park_checked < _PARK_CHECK_SECONDS:
+            return self.parked
+        self.park_checked = now
+        behind = self.tree_behind_highs()
+        if self.parked:
+            if not behind:
+                self.set_parked(False, "the tree's bound is within the margin of HiGHS's")
+            return self.parked
+        if not behind:
+            self.park_behind_since = None
+            return False
+        if self.park_behind_since is None:
+            self.park_behind_since = now
+        if now - self.park_behind_since >= self.park_tree_seconds:
+            floor = self.highs_floor()
+            self.set_parked(
+                True,
+                f"HiGHS's bound {self.model_value(floor):.10g} ahead of the tree's "
+                f"{self.model_value(self.frontier_bound()):.10g} for "
+                f"{now - self.park_behind_since:.0f}s",
+            )
+        return self.parked
+
+    def set_parked(self, parked, reason):
+        now = time.time()
+        if self.parked and not parked:
+            self.parked_seconds += now - self.parked_at
+        if parked:
+            self.parked_at = now
+        self.parked = parked
+        self.park_events.append((now - self.start, "park" if parked else "unpark", reason))
+        if self.verbose:
+            print(f"Tree {'parked' if parked else 'unparked'}: {reason}", flush=True)
+
+    def parked_total(self):
+        """Seconds the tree has been parked (``park_tree``), so far."""
+        extra = time.time() - self.parked_at if self.parked else 0.0
+        return self.parked_seconds + extra
+
+    def drain_step(self):
+        """Finish the pipelined batches (``pipelined_step``) without taking
+        new nodes: the children pending are read and queued, the batch in
+        flight evaluated and its children launched. The parked tree
+        (``tree_parked``) empties the pipeline this way."""
+        pending = self.pending_children
+        if pending is not None:
+            if hasattr(pending["out"], "result"):
+                self.await_device(pending["out"])
+            self.pending_children = None
+            self.finish_branches(pending)
+        current, self.in_flight = self.in_flight, None
+        self.in_transit = []
+        if current is not None:
+            self.process_batch(current)
+            self.pending_children = self.launch_branches()
 
     def close(self, bound, rigorous=True, proven=None):
         """Close a region at ``bound``. ``proven``: the rigorous bound the
@@ -15744,8 +15883,9 @@ class _BranchAndBound:
         time: ``"checkpoint"``, ``"poll"`` (background heuristics, the
         queues, HiGHS's feed), ``"lanes"`` (the exact and sub-MIP lanes'
         collection and feeding), ``"batches"`` (``batch_step``) or, one node
-        at a time, ``"node_lp"``, ``"node_cuts"`` and ``"evaluate"``, then
-        ``"other"``), and ``"within"``, counters kept inside those steps,
+        at a time, ``"node_lp"``, ``"node_cuts"`` and ``"evaluate"``,
+        ``"parked"`` (waiting between polls while the tree is parked,
+        ``park_tree``), then ``"other"``), and ``"within"``, counters kept inside those steps,
         which may overlap one another: ``"device_wait"`` (the host blocked
         on the device's batch LPs and children), ``"host_evaluate"`` (the
         batches' evaluation on the host), ``"branching"``, ``"bounds"``,
@@ -15942,6 +16082,8 @@ class _BranchAndBound:
                     "bound_holder": holder,
                     "bound_unchanged_seconds": holder["bound_unchanged_seconds"],
                     "time": self.time_accounting(),
+                    "parked": self.parked,
+                    "parked_seconds": self.parked_total(),
                 }
             )
         finally:
@@ -16263,6 +16405,10 @@ class _BranchAndBound:
             ),
             "nodes": self.nodes,
             "highs_feed": None if self.highs_feed is None else self.highs_feed.stats(),
+            "tree_parked": {
+                "seconds": self.parked_total(),
+                "events": list(self.park_events),
+            },
             "settings_changes": (
                 None if self.settings_queue is None else list(self.settings_queue.applied)
             ),
@@ -22502,6 +22648,17 @@ class _BranchAndBound:
                 if self.restart_due(_RESTART_TREE_SHARE):
                     status = "restart"
                     break
+                if self.tree_parked():
+                    # HiGHS holds the bound (``park_tree``): finish the
+                    # batches in flight, then only poll.
+                    t0 = clock()
+                    if self.in_flight is not None or self.pending_children is not None:
+                        self.drain_step()
+                        spent["batches"] += clock() - t0
+                    else:
+                        self.interrupt.wait(_PARK_WAIT_SECONDS)
+                        spent["parked"] += clock() - t0
+                    continue
                 if self.batch_size > 1:
                     t0 = clock()
                     self.batch_step()
@@ -23384,6 +23541,8 @@ def solve(
     primal_target=None,
     feed_highs=False,
     highs_feed_options=None,
+    park_tree=False,
+    park_tree_seconds=60.0,
     incumbent_queue=None,
     incumbent_callback=None,
     settings_queue=None,
@@ -24625,6 +24784,22 @@ def solve(
     each the better of the two sides (HiGHS's points marked ``M``). The result's ``"highs_feed"`` has HiGHS's status,
     bound (model sense), and the counts of points fed and received.
 
+    ``park_tree=True`` (with ``feed_highs``) parks the tree while HiGHS
+    holds the bound by a wide margin: once HiGHS's bound has been ahead of
+    the tree's own by more than half the gap left (the cutoff less HiGHS's
+    bound) for ``park_tree_seconds``, the loop finishes the batches in
+    flight and takes no new nodes. Everything else goes on: the heuristic
+    and sub-MIP lanes, HiGHS, the queues, the status, checkpoints, and the
+    check of the bound against the cutoff, so HiGHS closing the gap still
+    ends the search. The tree's open nodes stay (they stop growing). It
+    unparks if HiGHS's search ends without closing the gap, if the tree's
+    bound is within the margin again, or when ``park_tree`` is turned off
+    (``settings_queue``; turning it on there parks as above). On bab3 the
+    tree ran 1.1 nodes/s with its own bound 24,161 below HiGHS's, and its
+    host evaluation took a core and its open nodes grew the RSS from 6 to
+    16.5 GB. The result's ``"tree_parked"`` has the seconds parked and the
+    events ``(seconds, "park" or "unpark", reason)``.
+
     ``settings_queue`` (a ``SettingsQueue``) lets another thread change
     the gaps, limits, heuristic frequencies and effort, and some branching
     and cut settings (``SettingsQueue.LIVE``) while the search runs:
@@ -25004,6 +25179,8 @@ def solve(
         primal_target=primal_target,
         feed_highs=feed_highs,
         highs_feed_options=highs_feed_options,
+        park_tree=park_tree,
+        park_tree_seconds=park_tree_seconds,
         incumbent_queue=incumbent_queue,
         incumbent_callback=incumbent_callback,
         settings_queue=settings_queue,

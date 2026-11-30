@@ -10271,6 +10271,108 @@ def test_feed_highs_off_by_default():
     assert solve(knapsack())["highs_feed"] is None
 
 
+class _FakeFeed:
+    def __init__(self, bound):
+        self.value, self.finished, self.status = bound, False, None
+
+    def bound(self):
+        return self.value
+
+    def done(self):
+        return self.finished
+
+
+def test_tree_parks_while_highs_leads():
+    # The state machine of ``park_tree``: parks once HiGHS's bound leads the
+    # tree's own by over half the gap for ``park_tree_seconds``, unparks when
+    # the tree is back within the margin, HiGHS ends, or it is turned off.
+    mip = knapsack()
+    search = jm._BranchAndBound(mip, **{**jm_settings(), "park_tree": True, "park_tree_seconds": 0.0})
+    search.objective_step = None
+    feed = search.highs_feed = _FakeFeed(-10.0)
+    search.cutoff = lambda box=True: -5.0
+    search.frontier_bound = lambda: -100.0
+
+    def check():
+        search.park_checked = 0.0  # past the check interval
+        return search.tree_parked()
+
+    assert not check()  # no incumbent: no gap to measure
+    search.incumbent = (-5.0, np.zeros(mip.num_variables))
+    assert check()  # 90 behind, gap 5
+    search.frontier_bound = lambda: -12.0  # 2 behind: within half the gap
+    assert not check()
+    search.frontier_bound = lambda: -100.0
+    assert check()
+    feed.finished, feed.status = True, "Time limit reached"
+    assert not check()
+    feed.finished = False
+    assert check()
+    search.park_tree = False  # as ``settings_queue`` sets it
+    assert not check()
+    kinds = [kind for _, kind, _ in search.park_events]
+    assert kinds == ["park", "unpark", "park", "unpark", "park", "unpark"]
+    assert "ended" in search.park_events[3][2] and "off" in search.park_events[5][2]
+    # With a delay, it parks only after HiGHS has led that long.
+    search.park_tree, search.park_tree_seconds = True, 60.0
+    assert not check()
+    search.park_behind_since -= 61.0
+    assert check()
+    assert search.parked_total() >= 0.0
+
+
+@pytest.mark.parametrize("highs_ends", [False, True])
+def test_parked_tree_ends_with_the_optimum(monkeypatch, highs_ends):
+    # HiGHS starts only once the tree has parked, with a weak but valid
+    # bound until it reports one, so the tree parks at its first chance.
+    # Then either HiGHS closes the gap and the parked loop, polling, ends
+    # the search, or HiGHS stops at once (a time limit) and the tree
+    # unparks and finishes the search itself.
+    monkeypatch.setattr(jm, "_PARK_GAP_SHARE", -1e12)
+    parked = threading.Event()
+    run = jm._run_highs
+
+    def gated(highs):
+        if threading.current_thread().name == "jaddle-highs-feed":
+            parked.wait(60.0)
+        return run(highs)
+
+    monkeypatch.setattr(jm, "_run_highs", gated)
+    bound = jm._HighsFeed.bound
+    monkeypatch.setattr(jm._HighsFeed, "bound", lambda self: max(-1e9, bound(self)))
+    set_parked = jm._BranchAndBound.set_parked
+
+    def record(self, value, reason):
+        set_parked(self, value, reason)
+        if value:
+            parked.set()
+
+    monkeypatch.setattr(jm._BranchAndBound, "set_parked", record)
+    mip = general_integer(seed=4, n=20, m_eq=3, m_ineq=14)
+    ref = reference(mip)
+    result = solve(
+        mip,
+        feed_highs=True,
+        park_tree=True,
+        park_tree_seconds=0.0,
+        highs_feed_options={"time_limit": 0.0} if highs_ends else None,
+        max_seconds=120,
+    )
+    assert_solved(result, mip, ref)
+    kinds = [kind for _, kind, _ in result["tree_parked"]["events"]]
+    assert kinds == (["park", "unpark"] if highs_ends else ["park"])
+    assert result["tree_parked"]["seconds"] > 0.0
+    assert result["time"]["tree_loop"]["parked"] > 0.0
+
+
+def test_park_tree_skipped_without_feed():
+    queue = jm.SettingsQueue()
+    queue.put(park_tree=True)
+    result = solve(knapsack(), settings_queue=queue)
+    assert queue.skipped and queue.skipped[0][0] == "park_tree"
+    assert result["tree_parked"] == {"seconds": 0.0, "events": []}
+
+
 def test_clean_cut_drops_roundoff_cuts():
     # app1-1: MIR left ``6.2e-9·x <= 1e-9`` on a binary (a cancelled
     # ``0 <= 0``); propagation divided by it and fixed x = 0, cutting off
