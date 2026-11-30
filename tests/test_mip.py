@@ -7631,7 +7631,7 @@ def test_highs_rins_and_crossover_in_the_search(make):
     # this small tree could take its only turn.
     result = jm.solve(
         mip, max_seconds=120, batch_size=4, rins_seconds=5, crossover_seconds=5,
-        cuts=False, first_solution_seconds=0, dual_fix_seconds=0,
+        cuts=False, dual_fix_seconds=0,
         proximity_seconds=0, local_branching_seconds=0,
     )
     assert_solved(result, mip, reference(mip))
@@ -7641,7 +7641,6 @@ def test_highs_rins_and_crossover_in_the_search(make):
     off = jm.solve(
         mip, max_seconds=120, batch_size=4, rins_seconds=0, crossover_seconds=0,
         proximity_seconds=0, local_branching_seconds=0, dual_fix_seconds=0,
-        first_solution_seconds=0,
     )
     assert off["rins_calls"] == off["crossover_calls"] == off["submip_lane_seconds"] == 0
 
@@ -7707,7 +7706,6 @@ def test_proximity_in_the_search():
     off = jm.solve(
         mip, max_seconds=120, batch_size=4, rins_seconds=0, crossover_seconds=0,
         proximity_seconds=0, local_branching_seconds=0, dual_fix_seconds=0,
-        first_solution_seconds=0,
     )
     assert off["proximity_calls"] == off["submip_lane_seconds"] == 0
 
@@ -10756,7 +10754,7 @@ def test_root_time_limit_keeps_the_cut_rounds_best_bound(monkeypatch):
     result = jm.solve(
         mip, batch_size=4, cut_rounds=3, symmetry=False, feasibility_jump=False,
         rins_seconds=0, crossover_seconds=0, proximity_seconds=0,
-        local_branching_seconds=0, first_solution_seconds=0,
+        local_branching_seconds=0,
     )
     assert "best" in seen, "the cut loop must run for this test"
     assert result["status"] in ("interrupted", "time_limit")

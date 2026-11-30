@@ -4,6 +4,33 @@
 
 ### Added
 
+- **Jaddle: COGNITO**, interaction with a MIP solve while it is in flight
+  (`tree="jaddle"`). Run `jm.solve` in one thread and steer it from
+  another; the search takes what is sent at its polls, between batches.
+  - `jm.IncumbentQueue` (`incumbent_queue`): send points to the running
+    search. Each is checked as a `mip_start` is and becomes the incumbent
+    if feasible and better (source `"A"`). New result key:
+    `incumbent_queue`.
+  - `incumbent_callback`: called with each new incumbent (its history
+    entry plus `x`); errors in it are reported and ignored.
+  - `jm.SettingsQueue` (`settings_queue`): change limits, heuristic,
+    branching and cut settings mid-solve (`SettingsQueue.LIVE`). New
+    result keys: `settings_changes`, `settings_skipped`.
+  - `jm.SearchStatus` (`status`): a live, thread-safe snapshot of the
+    search: nodes, open nodes, objective, bound, gap, what holds the bound
+    and where the time went.
+  - `jm.NodeQueue` (`node_queue`): the open nodes of lowest bound, handed
+    out so another thread or solver can prove bounds on them
+    (`submit_bound`, `close`); claims are trusted. With `hold_seconds`
+    the published nodes are kept out of the search while worked on. New
+    result key: `node_queue`.
+  - Checkpoints (`checkpoint`, `checkpoint_every`, default 60 s;
+    `resume_from`; `jm.load_checkpoint`): write the tree to disk while it
+    runs and restart the search from it later. New result keys:
+    `checkpoint`, `resumed`.
+  - Ctrl-C stops the search cleanly and returns its incumbent and bound
+    (status `"interrupted"`).
+
 - Product LNS on the sub-MIP lane (`product_lns_seconds`, default 10 s a
   job; `0`: off; needs `submip_solver="highs"`), for models that
   linearise products `w = y·v` (`v` binary, `0 <= y <= M`) by McCormick's
@@ -16,6 +43,15 @@
   the queue is served before the other sub-MIP heuristics and rebuilt for
   each new incumbent, so `incumbent_queue` points are polished at once.
   New result key: `product_lns`.
+
+### Removed
+
+- HiGHS's first solution (`first_solution_seconds`; marked `"W"`; result
+  keys `first_solution_calls`, `first_solution_finds`). HiGHS on the
+  whole MIP before the first incumbent is superseded by `feed_highs`,
+  which runs it alongside the search for the whole solve. Passing
+  `first_solution_seconds` now raises `TypeError`. Before the first
+  incumbent the sub-MIP lane alternates RENS and dual-guided fixing.
 
 ### Changed
 

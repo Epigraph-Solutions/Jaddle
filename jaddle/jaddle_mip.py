@@ -8423,7 +8423,6 @@ _LOG_SOURCES = (
     ("V", "Local branching"),
     ("Y", "Product LNS"),
     ("Q", "Presolved restart"),
-    ("W", "HiGHS first solution"),
     ("M", "HiGHS MIP feed"),
     ("A", "User incumbent"),
     ("1", "1-opt"),
@@ -9451,8 +9450,8 @@ class _SubMipLane:
         return self.job is not None
 
     def submit(self, kind, mip, is_int, lower, upper, cutoff, seconds, options=None):
-        """Queue ``kind``'s (``"rins"``, ``"crossover"``, ``"rens"`` or
-        ``"first"``) search of ``mip`` over ``[lower, upper]``
+        """Queue ``kind``'s (``"rins"``, ``"crossover"``, ``"rens"``, ...)
+        search of ``mip`` over ``[lower, upper]``
         (``_submip_job``), with HiGHS ``options`` for this job only."""
         lower, upper = np.array(lower, np.float64), np.array(upper, np.float64)
         is_int = np.array(is_int, bool)
@@ -10938,7 +10937,6 @@ class _BranchAndBound:
         local_branching_seconds=10.0,
         product_lns_seconds=10.0,
         jump_gap_share=0.0,
-        first_solution_seconds=0.0,
         dual_fix_seconds=0.0,
         dual_fix_rate=0.7,
         projected_pdhg=False,
@@ -11802,7 +11800,6 @@ class _BranchAndBound:
                 or self.proximity_seconds
                 or self.local_branching_seconds
                 or self.product_seconds
-                or first_solution_seconds
                 or self.dual_fix_seconds
             )
             else None
@@ -11857,12 +11854,6 @@ class _BranchAndBound:
         self.rens_pending = None
         self.rens_calls = 0
         self.rens_finds = 0
-        # HiGHS on the whole root box before the first incumbent
-        # (``submit_first_solution``): the next call's time, doubling.
-        self.first_solution_seconds = float(first_solution_seconds or 0.0)
-        self.first_solution_budget = self.first_solution_seconds
-        self.first_solution_calls = 0
-        self.first_solution_finds = 0
         self.plunge_depth = plunge_depth
         self.plunge_node = None  # the child the next step plunges into
         self.plunge_left = 0
@@ -15658,7 +15649,6 @@ class _BranchAndBound:
             "V": bool(self.local_branching_seconds and self.submip_lane is not None),
             "Y": bool(self.product_seconds and self.submip_lane is not None),
             "Q": self.restart_presolve and self.max_restarts > 0,
-            "W": bool(self.first_solution_seconds and self.submip_lane is not None),
             "L": self.level_lane is not None,
             "1": self.use_one_opt,
             "K": self.linking_blocks is not None,
@@ -16363,8 +16353,6 @@ class _BranchAndBound:
             "rins_calls": self.rins_calls,
             "rens_calls": self.rens_calls,
             "rens_finds": self.rens_finds,
-            "first_solution_calls": self.first_solution_calls,
-            "first_solution_finds": self.first_solution_finds,
             "dual_fix_calls": self.dual_fix_calls,
             "dual_fix_finds": self.dual_fix_finds,
             "dual_fix_rate": self.dual_fix_rate,
@@ -18958,9 +18946,8 @@ class _BranchAndBound:
 
     def feed_submip(self):
         """Keep the sub-MIP lane busy between node solves: the root's RENS
-        when it is waiting; while there is no incumbent, HiGHS on the whole
-        root box (``first_solution``) and RENS around the node points
-        (``tree_rens``) in turn; then a pending RINS call (around the
+        when it is waiting; while there is no incumbent, RENS around the
+        node points (``tree_rens``) and dual-guided fixing in turn; then a pending RINS call (around the
         latest node point), proximity search and crossover take turns, and
         each fills the lane when the others have nothing to search."""
         lane = self.submip_lane
@@ -19037,7 +19024,7 @@ class _BranchAndBound:
             return
         before = None if self.incumbent is None else self.incumbent[0]
         source = {
-            "rins": "N", "proximity": "X", "rens": "E", "first": "W", "dualfix": "G",
+            "rins": "N", "proximity": "X", "rens": "E", "dualfix": "G",
             "local": "V",
         }.get(kind, "C")
         self.try_incumbent(x, source, None)
@@ -19057,8 +19044,6 @@ class _BranchAndBound:
             self.adapt_local_branching(improved, False, seconds)
         elif kind == "rens":
             self.rens_finds += improved
-        elif kind == "first":
-            self.first_solution_finds += improved
         elif kind == "dualfix":
             self.adapt_dual_fixing(improved, seconds)
             self.dual_fix_finds += improved
@@ -19482,8 +19467,7 @@ class _BranchAndBound:
             proximity_seconds=0.0,
             local_branching_seconds=0.0,
             product_lns_seconds=0.0,
-            first_solution_seconds=0.0,
-            dual_fix_seconds=0.0,
+                dual_fix_seconds=0.0,
             projected_pdhg=False,
             submip_solver="jaddle",
             cutoff_probing=False,
@@ -19722,52 +19706,18 @@ class _BranchAndBound:
         return box is not None and self.submit_rens(box)
 
     def feed_first_solution(self):
-        """The lane's work before the first incumbent: HiGHS on the whole
-        root box (``submit_first_solution``), RENS around a node point
-        (``tree_rens``) and dual-guided fixing (``dual_fix``) take turns,
-        each filling the lane when the others have nothing to search."""
-        order = ("first", "rens", "dualfix")
+        """The lane's work before the first incumbent: RENS around a node
+        point (``tree_rens``) and dual-guided fixing (``dual_fix``) take
+        turns, each filling the lane when the other has nothing to search.
+        HiGHS on the whole MIP is ``feed_highs``'s job."""
+        order = ("rens", "dualfix")
         start = order.index(self.submip_last) + 1 if self.submip_last in order else 0
         for kind in order[start:] + order[:start]:
-            if kind == "first":
-                if self.first_solution_seconds and self.submit_first_solution():
-                    return
-            elif kind == "rens":
+            if kind == "rens":
                 if self.rens_seconds and self.tree_rens():
                     return
             elif self.dual_fix_seconds and self.dual_fix():
                 return
-
-    def submit_first_solution(self):
-        """HiGHS's MIP solver on the whole root box (``first_solution_seconds``),
-        stopped at its first point (``mip_max_improving_sols=1``), as
-        proximity search searches the whole box once there is an incumbent:
-        HiGHS's own probing, cuts and heuristics put to finding a first
-        point. Each call gets twice the last one's time, since HiGHS starts
-        over each time. On piperout-08 every RENS neighbourhood of the root
-        vertex and of the node points was infeasible (fixing even a random
-        tenth of the integral binaries was), and Jaddle had no incumbent
-        after 120 s; HiGHS on the whole MIP finds its first point, the
-        optimum, at 20 s. Marked ``"W"``. Returns whether a job went in."""
-        seconds = self.submip_seconds_left(self.first_solution_budget)
-        if seconds <= 0:
-            return False
-        self.submip_lane.submit(
-            "first",
-            self.base,
-            self.is_int,
-            self.lp_lower(self.root_lower),
-            self.lp_upper(self.root_upper),
-            self.cutoff(box=False),
-            seconds,
-            options={"mip_max_improving_sols": 1},
-        )
-        self.submip_last = "first"
-        self.submip_budget = float(seconds)
-        self.submip_calls += 1
-        self.first_solution_calls += 1
-        self.first_solution_budget *= 2.0
-        return True
 
     def dive_seconds(self):
         """The time a dive may take: the heuristic budget
@@ -23409,7 +23359,6 @@ def solve(
     local_branching_seconds=10,
     product_lns_seconds=10,
     jump_gap_share=0.0,
-    first_solution_seconds=40,
     dual_fix_seconds=20,
     dual_fix_rate=0.7,
     projected_pdhg=False,
@@ -24282,17 +24231,12 @@ def solve(
       after each point they find.
     * **Before the first incumbent** (needs ``submip_solver="highs"``):
       RINS, proximity search and crossover start from an incumbent, so
-      until there is one the lane runs, in turn, HiGHS's MIP solver on the
-      whole root box stopped at its first point (``first_solution_seconds``,
-      default 40; each call twice as long as the last, as HiGHS starts
-      over; marked ``"W"``) and, with ``rens_seconds``, RENS around the
-      latest node LP point (an integer within ``rins_tolerance`` of a whole
-      number fixed there, at least 30% of them; marked ``"E"``). With the
-      lane, the root's RENS goes to it too, instead of a Jaddle
-      sub-search. On piperout-08 every RENS neighbourhood is infeasible,
-      while HiGHS on the whole MIP finds its first point, the optimum, at
-      20 s. Results: ``first_solution_calls``, ``first_solution_finds``,
-      ``rens_calls`` and ``rens_finds``.
+      until there is one the lane runs, in turn, RENS around the latest
+      node LP point (``rens_seconds``; an integer within ``rins_tolerance``
+      of a whole number fixed there, at least 30% of them; marked ``"E"``)
+      and dual-guided fixing. With the lane, the root's RENS goes to it
+      too, instead of a Jaddle sub-search. For HiGHS on the whole MIP, use
+      ``feed_highs``. Results: ``rens_calls`` and ``rens_finds``.
     * **Dual-guided fixing** (``dual_fix_seconds``, default 20; a
       call's seconds; needs ``submip_solver="highs"``). The root LP's
       reduced costs ``r = c + Aᵀy`` rank the free integers of the root box:
@@ -24302,7 +24246,7 @@ def solve(
       without the proof: an integer off that bound costs the LP bound at
       least ``|rⱼ|``, so good solutions seldom move it, and any point found
       is feasible. It needs no incumbent and no LP point, so it takes turns
-      with HiGHS's first solution and RENS before the first incumbent, and
+      with RENS before the first incumbent, and
       with RINS, proximity search and crossover after it. The rate moves as
       RINS's does (down after a box HiGHS shows empty early, up after one
       that runs out of time, within 0.1–0.95). Results: ``dual_fix_calls``,
@@ -25032,7 +24976,6 @@ def solve(
         local_branching_seconds=local_branching_seconds,
         product_lns_seconds=product_lns_seconds,
         jump_gap_share=jump_gap_share,
-        first_solution_seconds=first_solution_seconds,
         dual_fix_seconds=dual_fix_seconds,
         dual_fix_rate=dual_fix_rate,
         projected_pdhg=projected_pdhg,
@@ -25249,8 +25192,6 @@ def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):
             "rins_finds": 0,
             "rens_calls": 0,
             "rens_finds": 0,
-            "first_solution_calls": 0,
-            "first_solution_finds": 0,
             "dual_fix_calls": 0,
             "dual_fix_finds": 0,
             "dual_fix_rate": float(settings["dual_fix_rate"]),

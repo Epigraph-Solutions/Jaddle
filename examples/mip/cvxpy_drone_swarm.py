@@ -259,7 +259,6 @@ problem.solve(
     batch_size=8,
     symmetry=False,
     support_gate=False,
-    first_solution_seconds=0,
     # Keep Jaddle's own CPU threads to a minimum so the HiGHS feed
     # (feed_highs) gets the cores.
     separation_threads=1,

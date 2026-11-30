@@ -220,7 +220,6 @@ def run_jaddle(path, args, primal_target=None):
         lean_cuts=args.lean,
         symmetry=False,
         support_gate=False,
-        first_solution_seconds=0,
         exact_nodes=0,
         # Keep Jaddle's own CPU threads to a minimum so the HiGHS feed
         # (feed_highs) gets the cores.

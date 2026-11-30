@@ -41,6 +41,7 @@ up on demanding benchmarks.
 - [Quick start](#quick-start)
 - [The linear programming solver](#the-linear-programming-solver)
 - [The mixed-integer solver](#the-mixed-integer-solver)
+  - [Jaddle: COGNITO](#jaddle-cognito--interacting-with-a-solve-in-flight)
 - [The convex programming solver](#the-convex-programming-solver)
 - [The stochastic convex solver](#the-stochastic-convex-solver)
 - [Modelling with CVXPY](#modelling-with-cvxpy)
@@ -874,6 +875,53 @@ little of a weak relaxation, and a gap usually remains. On ns1830653
 (presolved) a single cover cut raises the root bound from 6,797 to 7,297
 (the optimum is 20,622), and 240 s on a CPU explored 98 nodes without an
 incumbent.
+
+### Jaddle: COGNITO — interacting with a solve in flight
+
+COGNITO lets you watch and steer a MIP solve while it runs
+(`tree="jaddle"`). Run `jm.solve` in a background thread and talk to it
+through thread-safe objects; the search takes what you send at its polls,
+between batches.
+
+```python
+import threading
+import jaddle.jaddle_mip as jm
+
+incumbents = jm.IncumbentQueue()
+settings = jm.SettingsQueue()
+status = jm.SearchStatus(every=1.0)
+nodes = jm.NodeQueue(size=8, hold_seconds=30)
+
+out = {}
+run = threading.Thread(target=lambda: out.update(jm.solve(
+    mip,
+    incumbent_queue=incumbents, settings_queue=settings, status=status,
+    node_queue=nodes, incumbent_callback=lambda e: print("new", e["objective"]),
+    checkpoint="search.ckpt", checkpoint_every=60,
+)))
+run.start()
+
+status.snapshot()                       # nodes, objective, bound, gap, ...
+incumbents.put(x_from_my_heuristic)     # a point found elsewhere
+settings.put(mip_rel_gap=1e-3, heuristic_effort=0.5)
+for node in nodes.nodes():              # lowest-bound open nodes, with boxes
+    nodes.submit_bound(node["id"], my_bound(node["lower"], node["upper"]))
+run.join()
+```
+
+| Object / argument | What it does |
+|---|---|
+| `IncumbentQueue` (`incumbent_queue`) | Send points in; each is checked as a `mip_start` and becomes the incumbent if feasible and better (source `A`). |
+| `incumbent_callback` | Called with each new incumbent's history entry and `x`. |
+| `SettingsQueue` (`settings_queue`) | Change gaps, limits, heuristic, branching and cut settings (`SettingsQueue.LIVE`) mid-solve. |
+| `SearchStatus` (`status`) | A live snapshot: phase, nodes, open nodes, nodes/s, objective, bound, gap, what holds the bound, where the time went. |
+| `NodeQueue` (`node_queue`) | The lowest-bound open nodes, for another thread or solver to prove bounds on (`submit_bound`) or close (`close`). Claims are trusted. `hold_seconds` keeps them out of the search meanwhile. |
+| `checkpoint`, `checkpoint_every`, `resume_from` | Write the tree to disk while it runs, and restart from it later (`jm.load_checkpoint`). |
+| Ctrl-C | Stops cleanly with the incumbent and bound (status `"interrupted"`). |
+
+The result reports what happened under `incumbent_queue`,
+`settings_changes`, `settings_skipped`, `node_queue`, `checkpoint` and
+`resumed`. `NodeQueue` is not available with `presolve=True`.
 
 ## The convex programming solver
 
