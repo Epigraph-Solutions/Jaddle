@@ -7611,6 +7611,7 @@ _LIVE_SETTINGS = {
     "cut_age": ("cut_age", int, 1, False),
     "dual_polish": ("dual_polish_live", bool, None, False),
     "park_tree": ("park_tree", bool, None, False),
+    "gpu_jump": ("gpu_jump_live", bool, None, False),
 }
 
 # ``park_tree``: the tree parks once HiGHS's bound (``feed_highs``) is ahead of
@@ -7645,7 +7646,10 @@ class SettingsQueue:
       and children's bounds, ``True`` resumes it; only when it was on at
       the start);
     * tree: ``park_tree`` (park the tree while HiGHS's bound leads; only
-      with ``feed_highs``).
+      with ``feed_highs``);
+    * lanes: ``gpu_jump`` (``False`` shuts the GPU jump chains down after
+      their launch in flight, freeing their device memory; ``True`` starts
+      new chains, also when they were off at the start).
 
     ``put`` checks names and values at once and raises ``ValueError``. A
     change the running search cannot take is skipped at the poll and listed
@@ -11166,6 +11170,11 @@ class _BranchAndBound:
         self.gpu_jump_chains = int(gpu_jump_chains)
         self.gpu_jump_moves = int(gpu_jump_moves)
         self.gpu_jump_lane = None
+        # Switched by ``settings_queue``: off shuts the lane down, on starts
+        # a new one (``sync_gpu_jump``); the stats of lanes shut down are
+        # kept in ``gpu_jump_done``.
+        self.gpu_jump_live = self.gpu_jump
+        self.gpu_jump_done = []
         # Points the user sends during the run (``incumbent_queue``),
         # outermost search only.
         self.incumbent_queue = incumbent_queue if interrupt is None else None
@@ -12693,6 +12702,37 @@ class _BranchAndBound:
         lane.start()
         self.gpu_jump_lane = lane
 
+    def sync_gpu_jump(self):
+        """Shut down or start the GPU jump lane to match ``gpu_jump_live``
+        (``settings_queue``). Shutting down waits for the launch in flight,
+        and the lane's device memory is freed with it."""
+        lane = self.gpu_jump_lane
+        if not self.gpu_jump_live:
+            if lane is not None:
+                lane.shutdown()
+                self.gpu_jump_done.append(lane.stats())
+                self.gpu_jump_lane = None
+            return
+        if lane is None:
+            self.gpu_jump = True
+            self.start_gpu_jump()
+
+    def gpu_jump_stats(self):
+        """``result["gpu_jump"]``: the chains' counts summed over every lane
+        of the run (``settings_queue`` can stop and start them), ``chains``
+        and ``error`` the last lane's, and whether one is running."""
+        lanes = list(self.gpu_jump_done)
+        if self.gpu_jump_lane is not None:
+            lanes.append(self.gpu_jump_lane.stats())
+        if not lanes:
+            return {"error": getattr(self, "gpu_jump_unavailable", None)}
+        stats = dict(lanes[-1])
+        for key in ("launches", "moves", "points", "busy_seconds"):
+            stats[key] = sum(lane[key] for lane in lanes)
+        stats["lanes"] = len(lanes)
+        stats["running"] = self.gpu_jump_lane is not None
+        return stats
+
     def collect_gpu_jump(self):
         """The GPU jump chains' points (``gpu_jump``) as incumbents (``W``)."""
         lane = self.gpu_jump_lane
@@ -12751,6 +12791,10 @@ class _BranchAndBound:
                 reason = "dual polish was off at the start"
             elif name == "park_tree" and value and not self.feed_highs:
                 reason = "feed_highs is off"
+            elif name == "gpu_jump" and value and self.gpu_jump_lane is None and (
+                self.gpu_jump_chains < 1 or self.gpu_jump_moves < 1
+            ):
+                reason = "gpu_jump_chains and gpu_jump_moves must be at least 1"
             if reason is not None:
                 queue.skipped.append((name, value, reason))
                 if self.verbose:
@@ -12763,6 +12807,8 @@ class _BranchAndBound:
             else:
                 old = getattr(self, attribute)
                 setattr(self, attribute, value)
+                if name == "gpu_jump":
+                    self.sync_gpu_jump()
             queue.applied.append((time.time() - self.start, name, old, value))
             if self.verbose:
                 print(f"settings_queue: {name} {old!r} -> {value!r}")
@@ -16590,15 +16636,7 @@ class _BranchAndBound:
             ),
             "nodes": self.nodes,
             "highs_feed": None if self.highs_feed is None else self.highs_feed.stats(),
-            "gpu_jump": (
-                None
-                if not self.gpu_jump
-                else (
-                    {"error": getattr(self, "gpu_jump_unavailable", None)}
-                    if self.gpu_jump_lane is None
-                    else self.gpu_jump_lane.stats()
-                )
-            ),
+            "gpu_jump": self.gpu_jump_stats() if self.gpu_jump else None,
             "tree_parked": {
                 "seconds": self.parked_total(),
                 "events": list(self.park_events),
@@ -25069,6 +25107,10 @@ def solve(
     found none in 20 s. Without a device or ``numba-cuda`` the search runs
     on without it, and says why. The result's ``"gpu_jump"`` has the chains,
     launches, moves, points found, busy seconds and any error.
+    ``settings_queue`` can shut the chains down (``gpu_jump=False``, after
+    the launch in flight, freeing their device memory) and start new ones,
+    also in a run that began without them; the counts are then summed over
+    the lanes (``"lanes"``), and ``"running"`` says whether one still is.
 
     ``settings_queue`` (a ``SettingsQueue``) lets another thread change
     the gaps, limits, heuristic frequencies and effort, and some branching

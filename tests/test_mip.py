@@ -10455,6 +10455,40 @@ def test_gpu_jump_off_by_default():
     assert solve(knapsack())["gpu_jump"] is None
 
 
+def test_sync_gpu_jump_shuts_the_lane_down():
+    # ``settings_queue``'s ``gpu_jump``: off shuts the lane down and keeps
+    # its stats; no device needed.
+    mip = knapsack()
+    search = jm._BranchAndBound(mip, **{**jm_settings(), "gpu_jump": True})
+    lane = jm._GpuJumpLane(mip, 8, 100, 1e-6)
+    lane.launches = 3
+    search.gpu_jump_lane = lane
+    search.gpu_jump_live = False
+    search.sync_gpu_jump()
+    assert lane.stop.is_set() and search.gpu_jump_lane is None
+    stats = search.gpu_jump_stats()
+    assert stats["launches"] == 3 and stats["lanes"] == 1 and not stats["running"]
+
+
+def test_settings_queue_switches_gpu_jump():
+    _gpu_jump_or_skip()
+    mip = general_integer(seed=4, n=20, m_eq=3, m_ineq=14)
+    ref = reference(mip)
+    queue = jm.SettingsQueue()
+    queue.put(gpu_jump=False)
+    off = solve(mip, gpu_jump=True, gpu_jump_chains=8, gpu_jump_moves=200, settings_queue=queue)
+    assert_solved(off, mip, ref)
+    assert off["settings_changes"][0][1:] == ("gpu_jump", True, False)
+    assert not off["gpu_jump"]["running"]
+    # Off at the start: turning it on starts the lane.
+    queue = jm.SettingsQueue()
+    queue.put(gpu_jump=True)
+    on = solve(mip, gpu_jump_chains=8, gpu_jump_moves=200, settings_queue=queue)
+    assert_solved(on, mip, ref)
+    assert on["gpu_jump"] is not None and on["gpu_jump"]["error"] is None
+    assert on["gpu_jump"]["running"] and on["gpu_jump"]["launches"] > 0
+
+
 def test_clean_cut_drops_roundoff_cuts():
     # app1-1: MIR left ``6.2e-9·x <= 1e-9`` on a binary (a cancelled
     # ``0 <= 0``); propagation divided by it and fixed x = 0, cutting off
