@@ -10470,6 +10470,40 @@ def test_sync_gpu_jump_shuts_the_lane_down():
     assert stats["launches"] == 3 and stats["lanes"] == 1 and not stats["running"]
 
 
+def test_switch_heuristic_keeps_and_restores_settings():
+    # ``settings_queue``'s heuristic switches: off zeroes the gates and
+    # keeps them, on restores them; one off at the start stays off.
+    search = jm._BranchAndBound(knapsack(), **jm_settings())
+    search.rins_seconds, search.dive_every, search.gpu_dive_every = 7.0, 3, 0
+    search.use_tree_heuristics = False
+    assert search.switch_heuristics("rins", False) == (True, None)
+    assert search.rins_seconds == 0.0 and not search.heuristic_on("rins")
+    assert search.switch_heuristics("rins", True) == (False, None)
+    assert search.rins_seconds == 7.0
+    old, reason = search.switch_heuristics("tree_heuristics", True)
+    assert not old and "off at the start" in reason
+    search.switch_heuristics("heuristics", False)
+    assert not any(search.heuristic_on(name) for name in jm._LIVE_HEURISTICS)
+    search.switch_heuristics("heuristics", True)
+    assert search.dive_every == 3 and search.gpu_dive_every == 0
+    assert search.rins_seconds == 7.0 and not search.use_tree_heuristics
+
+
+def test_settings_queue_switches_heuristics():
+    mip = general_integer(seed=4, n=20, m_eq=3, m_ineq=14)
+    ref = reference(mip)
+    queue = jm.SettingsQueue()
+    queue.put(heuristics=False)
+    queue.put(rins=True, tree_heuristics=True)
+    result = solve(mip, settings_queue=queue)
+    assert_solved(result, mip, ref)
+    names = [change[1] for change in result["settings_changes"]]
+    assert names == ["heuristics", "rins"]
+    assert [entry[0] for entry in queue.skipped] == ["tree_heuristics"]
+    with pytest.raises(ValueError):
+        queue.put(not_a_heuristic=False)
+
+
 def test_settings_queue_switches_gpu_jump():
     _gpu_jump_or_skip()
     mip = general_integer(seed=4, n=20, m_eq=3, m_ineq=14)

@@ -7612,7 +7612,38 @@ _LIVE_SETTINGS = {
     "dual_polish": ("dual_polish_live", bool, None, False),
     "park_tree": ("park_tree", bool, None, False),
     "gpu_jump": ("gpu_jump_live", bool, None, False),
+    "heuristic_every": ("heuristic_every", int, 0, False),
 }
+
+# The primal heuristics ``SettingsQueue`` can switch off and on: name -> the
+# attributes of ``_BranchAndBound`` that gate it (``switch_heuristic``). Off
+# sets them to ``False``/0 and keeps their values; on puts them back. A
+# heuristic that was off at the start cannot be switched on (its lanes and
+# buffers were never set up). ``heuristics`` switches them all.
+_LIVE_HEURISTICS = {
+    "fix_and_propagate": ("use_fix_and_propagate",),
+    "round_repair": ("use_round_repair",),
+    "bulk_rounding": ("use_bulk_rounding",),
+    "parallel_rounding": ("use_parallel_rounding",),
+    "feasibility_jump": ("use_jump",),
+    "repair": ("use_repair",),
+    "feasibility_pump": ("use_pump",),
+    "projected_pdhg": ("use_projected_pdhg",),
+    "trivial_heuristic": ("use_trivial",),
+    "block_decomposition": ("use_block_decomposition",),
+    "tree_heuristics": ("use_tree_heuristics",),
+    "one_opt": ("use_one_opt",),
+    "dive": ("dive_every", "gpu_dive_every"),
+    "rins": ("rins_seconds",),
+    "rens": ("rens_seconds",),
+    "crossover": ("crossover_seconds",),
+    "proximity": ("proximity_seconds",),
+    "local_branching": ("local_branching_seconds",),
+    "product_lns": ("product_seconds",),
+    "dual_fix": ("dual_fix_seconds",),
+}
+for _name in (*_LIVE_HEURISTICS, "heuristics"):
+    _LIVE_SETTINGS[_name] = (None, bool, None, False)
 
 # ``park_tree``: the tree parks once HiGHS's bound (``feed_highs``) is ahead of
 # its own by more than this share of the gap left (``tree_behind_highs``). On
@@ -7649,7 +7680,21 @@ class SettingsQueue:
       with ``feed_highs``);
     * lanes: ``gpu_jump`` (``False`` shuts the GPU jump chains down after
       their launch in flight, freeing their device memory; ``True`` starts
-      new chains, also when they were off at the start).
+      new chains, also when they were off at the start);
+    * primal heuristics, each switched off (``False``) and back on
+      (``True``) by name: ``fix_and_propagate``, ``round_repair``,
+      ``bulk_rounding``, ``parallel_rounding``, ``feasibility_jump``,
+      ``repair``, ``feasibility_pump``, ``projected_pdhg``,
+      ``trivial_heuristic``, ``block_decomposition``, ``tree_heuristics``,
+      ``one_opt``, ``dive`` (CPU and GPU dives), ``rins``, ``rens``,
+      ``crossover``, ``proximity``, ``local_branching``, ``product_lns``,
+      ``dual_fix``; ``heuristics`` switches all of them (and ``gpu_jump``),
+      and ``heuristic_every`` sets the node rounding's frequency. On puts
+      back the settings the heuristic had when it went off, and is skipped
+      for one that was off at the start. A job already running (a sub-MIP,
+      a background jump) finishes, and its point is still taken. The
+      root-only ones (pump, projected PDHG, trivial, block decomposition)
+      matter at restarts.
 
     ``put`` checks names and values at once and raises ``ValueError``. A
     change the running search cannot take is skipped at the poll and listed
@@ -11175,6 +11220,9 @@ class _BranchAndBound:
         # kept in ``gpu_jump_done``.
         self.gpu_jump_live = self.gpu_jump
         self.gpu_jump_done = []
+        # The gating values of the heuristics ``settings_queue`` switched
+        # off (``switch_heuristic``), restored when they are switched on.
+        self.heuristics_off = {}
         # Points the user sends during the run (``incumbent_queue``),
         # outermost search only.
         self.incumbent_queue = incumbent_queue if interrupt is None else None
@@ -12795,6 +12843,13 @@ class _BranchAndBound:
                 self.gpu_jump_chains < 1 or self.gpu_jump_moves < 1
             ):
                 reason = "gpu_jump_chains and gpu_jump_moves must be at least 1"
+            if reason is None and (name in _LIVE_HEURISTICS or name == "heuristics"):
+                old, reason = self.switch_heuristics(name, value)
+                if reason is None:
+                    queue.applied.append((time.time() - self.start, name, old, value))
+                    if self.verbose:
+                        print(f"settings_queue: {name} {old!r} -> {value!r}")
+                    continue
             if reason is not None:
                 queue.skipped.append((name, value, reason))
                 if self.verbose:
@@ -12812,6 +12867,49 @@ class _BranchAndBound:
             queue.applied.append((time.time() - self.start, name, old, value))
             if self.verbose:
                 print(f"settings_queue: {name} {old!r} -> {value!r}")
+
+    def heuristic_on(self, name):
+        """Whether the primal heuristic ``name`` (``_LIVE_HEURISTICS``) runs:
+        any of its gating attributes set."""
+        return any(getattr(self, attribute) for attribute in _LIVE_HEURISTICS[name])
+
+    def switch_heuristic(self, name, on):
+        """Switch the primal heuristic ``name`` off (its gating attributes
+        to ``False``/0, their values kept in ``heuristics_off``) or back on
+        (the kept values restored). Returns ``(old, reason)``: whether it
+        ran before, and why it cannot be switched on (``None``: done)."""
+        old = self.heuristic_on(name)
+        kept = self.heuristics_off
+        if not on:
+            if old:
+                for attribute in _LIVE_HEURISTICS[name]:
+                    value = getattr(self, attribute)
+                    kept[attribute] = value
+                    setattr(self, attribute, type(value)())
+            return old, None
+        restored = False
+        for attribute in _LIVE_HEURISTICS[name]:
+            if attribute in kept:
+                setattr(self, attribute, kept.pop(attribute))
+                restored = True
+        if not restored and not old:
+            return old, f"{name} was off at the start"
+        return old, None
+
+    def switch_heuristics(self, name, on):
+        """``settings_queue``'s heuristic switches: one (``switch_heuristic``)
+        or, for ``"heuristics"``, every one of them and ``gpu_jump``; those
+        off at the start stay off. Returns ``(old, reason)``."""
+        if name != "heuristics":
+            return self.switch_heuristic(name, on)
+        old = any(self.heuristic_on(each) for each in _LIVE_HEURISTICS)
+        old = old or self.gpu_jump_lane is not None
+        for each in _LIVE_HEURISTICS:
+            self.switch_heuristic(each, on)
+        if self.gpu_jump:  # on only when it ran at some point
+            self.gpu_jump_live = on
+            self.sync_gpu_jump()
+        return old, None
 
     def request_interrupt(self):
         """Stop the search as a time limit would, with the best point so
@@ -25115,7 +25213,9 @@ def solve(
     ``settings_queue`` (a ``SettingsQueue``) lets another thread change
     the gaps, limits, heuristic frequencies and effort, and some branching
     and cut settings (``SettingsQueue.LIVE``) while the search runs:
-    ``queue.put(mip_rel_gap=0.01)``.
+    ``queue.put(mip_rel_gap=0.01)``. Every primal heuristic can be switched
+    off and back on by name (``queue.put(rins=False)``), or all of them at
+    once (``queue.put(heuristics=False)``).
     The search applies them between batches; the result's
     ``"settings_changes"`` lists them. Works with ``presolve=True``.
 
