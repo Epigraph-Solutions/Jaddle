@@ -11229,6 +11229,87 @@ def test_settings_queue_skips_what_the_search_cannot_take():
     assert result["settings_changes"] == []
 
 
+@pytest.mark.parametrize("batch_size", [1, 4])
+@pytest.mark.parametrize("tree_cut_async", [False, True])
+def test_settings_queue_switches_tree_cuts(batch_size, tree_cut_async):
+    mip = generalised_assignment(1)
+    ref = reference(mip)
+    options = dict(
+        tree_cuts=True, tree_cut_every=1, gomory_cuts=False, mir_cuts=False,
+        batch_size=batch_size, tree_cut_async=tree_cut_async,
+    )
+    queue = jm.SettingsQueue()
+    queue.put(tree_cuts=False)
+    off = solve(mip, **options, settings_queue=queue)
+    assert_solved(off, mip, ref)
+    assert off["settings_changes"][0][1:] == ("tree_cuts", True, False)
+    assert off["nodes"] > 1
+    # Only the first refresh can come before the poll.
+    assert off["tree_cut_refreshes"] <= 1
+    queue = jm.SettingsQueue()
+    queue.put(tree_cuts=False)
+    queue.put(tree_cuts=True)
+    back = solve(mip, **options, settings_queue=queue)
+    assert_solved(back, mip, ref)
+    assert [change[2:] for change in back["settings_changes"]] == [(True, False), (False, True)]
+    assert back["tree_cut_refreshes"] > 1
+
+
+def test_settings_queue_tree_cuts_stop_and_resume_in_the_tree(monkeypatch):
+    # Off mid-tree after cuts went in: they stay in the LP, none is added
+    # while off, and refreshes resume once on.
+    mip = generalised_assignment(1)
+    queue = jm.SettingsQueue()
+    search = search_for(
+        mip, monkeypatch, tree_cuts=True, tree_cut_every=1, gomory_cuts=False,
+        mir_cuts=False, max_nodes=40, settings_queue=queue,
+    )
+    monkeypatch.undo()
+    seen = []
+    real = search.after_node_solves
+
+    def switched(members, boxes, results):
+        before = (search.tree_cut_refreshes, len(search.cut_list))
+        live = search.tree_cuts_live
+        out = real(members, boxes, results)
+        seen.append((live, before, (search.tree_cut_refreshes, len(search.cut_list))))
+        if len(seen) == 3:
+            queue.put(tree_cuts=False)
+        if len(seen) == 8:
+            queue.put(tree_cuts=True)
+        return out
+
+    search.after_node_solves = switched
+    search._run()
+    off = [step for step in seen if not step[0]]
+    assert off and all(before == after for _, before, after in off)
+    assert off[0][1][1] > 0  # cuts held while off
+    last = max(i for i, step in enumerate(seen) if not step[0])
+    assert any(after[0] > before[0] for _, before, after in seen[last + 1 :])
+
+
+def test_settings_queue_tree_cuts_off_at_the_start_stay_off():
+    mip = knapsack(seed=3, n=60)
+    queue = jm.SettingsQueue()
+    queue.put(tree_cuts=True)
+    result = solve(mip, tree_cuts=False, settings_queue=queue)
+    assert_solved(result, mip, reference(mip))
+    assert result["settings_skipped"] == [
+        ("tree_cuts", True, "tree cuts were off at the start")
+    ]
+
+
+def test_settings_queue_switches_lean_cuts_off():
+    mip = generalised_assignment()
+    queue = jm.SettingsQueue()
+    queue.put(tree_cuts=False)
+    result = solve(
+        mip, **LEAN_ONLY, cuts=False, tree_cut_every=1, lean_cuts=True, settings_queue=queue
+    )
+    assert_solved(result, mip, reference(mip))
+    assert result["tree_cuts_added"] == 0
+
+
 def test_settings_queue_switches_dual_polish_off_in_the_tree():
     # Off at the first poll: only the root's first evaluation, before that
     # poll, is polished, and no child is; the optimum is unchanged.

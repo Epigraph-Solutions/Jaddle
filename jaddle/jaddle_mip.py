@@ -7610,6 +7610,7 @@ _LIVE_SETTINGS = {
     "strong_epochs": ("strong_epochs", int, 1, False),
     "cut_age": ("cut_age", int, 1, False),
     "dual_polish": ("dual_polish_live", bool, None, False),
+    "tree_cuts": ("tree_cuts_live", bool, None, False),
     "park_tree": ("park_tree", bool, None, False),
     "gpu_jump": ("gpu_jump_live", bool, None, False),
     "heuristic_every": ("heuristic_every", int, 0, False),
@@ -7672,7 +7673,9 @@ class SettingsQueue:
     * branching: ``reliability_threshold``, ``strong_candidates`` (at most
       the solve's ``strong_screen``), ``strong_epochs``;
     * cuts: ``cut_age``, ``tree_cut_every`` (at least 1, and only when tree
-      cuts were on at the start);
+      cuts were on at the start), ``tree_cuts`` (``False`` stops adding
+      cuts in the tree, separated or pooled, and keeps those already in
+      the LP; ``True`` resumes; only when they were on at the start);
     * bounds: ``dual_polish`` (``False`` stops the dual ascent on the nodes'
       and children's bounds, ``True`` resumes it; only when it was on at
       the start);
@@ -11703,6 +11706,9 @@ class _BranchAndBound:
         self.gate_dives = self.use_support_gate and bool(support_gate_dives)
         self.support_gate_reported = False
         self.use_tree_cuts = bool(tree_cuts)
+        # Switched by ``settings_queue``: ``use_tree_cuts`` stays, as the cut
+        # block's shape goes by it, so the cuts can go off and on again.
+        self.tree_cuts_live = self.use_tree_cuts
         self.tree_cut_every = tree_cut_every
         if int(tree_pool_every) < 0:
             raise ValueError(
@@ -12834,6 +12840,8 @@ class _BranchAndBound:
             elif name == "tree_cut_every" and not (
                 self.use_tree_cuts and self.tree_cut_every
             ):
+                reason = "tree cuts were off at the start"
+            elif name == "tree_cuts" and value and not self.use_tree_cuts:
                 reason = "tree cuts were off at the start"
             elif name == "dual_polish" and value and not self.dual_polish_sweeps:
                 reason = "dual polish was off at the start"
@@ -18426,7 +18434,7 @@ class _BranchAndBound:
         ``tree_pool_every``, else ``None``. Neither while refreshes have
         taken more than ``tree_cut_share`` of the tree's time (after its
         first seconds)."""
-        if not (self.use_tree_cuts and self.slot_version):
+        if not (self.use_tree_cuts and self.tree_cuts_live and self.slot_version):
             return None
         full = (
             self.tree_cut_every
@@ -18591,7 +18599,7 @@ class _BranchAndBound:
         def job():
             found = []
             for x in points:
-                if self.out_of_time() or stop.is_set():
+                if self.out_of_time() or stop.is_set() or not self.tree_cuts_live:
                     break
                 found.append((x, *self.separate_at(x, mip, lower, upper)))
             return found
@@ -23366,7 +23374,8 @@ class _BranchAndBound:
         ``lock``."""
         with lock:
             if (
-                self.nodes - self.last_refresh_nodes < self.tree_cut_every
+                not self.tree_cuts_live
+                or self.nodes - self.last_refresh_nodes < self.tree_cut_every
                 or self.out_of_time()
             ):
                 return
@@ -24328,7 +24337,8 @@ def solve(
       made under). Refreshes take at most ``tree_cut_share`` (default 0.25)
       of the tree's time after its first seconds, and the tree heuristics
       then run by a clock that counts their time as nodes
-      (``heuristic_clock``). Results: ``tree_cut_refreshes``,
+      (``heuristic_clock``). They can be switched off and on during a run
+      (``settings_queue``, ``tree_cuts``). Results: ``tree_cut_refreshes``,
       ``tree_cuts_added``, ``tree_cut_pool_hits``, ``tree_cut_requeued``,
       ``tree_cut_families``, ``tree_cut_seconds``, ``tree_cut_skipped`` and
       ``cut_pool``.
