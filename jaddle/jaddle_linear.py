@@ -5305,8 +5305,9 @@ def solve_concurrent(
     The PDLP leg counts as converged when its reduced (presolved) solve meets
     the tolerances (``"reduced_converged"``), even if the postsolved point
     misses them on the original problem (see ``solve_with_presolve``: on leo1
-    presolve rescales ‖c‖ by ~3e9); its ``"converged"`` key still reports
-    the original-problem verdict.
+    presolve rescales ‖c‖ by ~3e9). The returned ``"converged"`` is that
+    verdict; the original-problem one is in ``"original_converged"`` when
+    PDLP wins.
 
     ``highs_options`` (a dict of HiGHS options) applies to both legs.
     ``run_crossover=True`` makes the IPM leg return a vertex; the PDLP leg
@@ -5377,6 +5378,9 @@ def solve_concurrent(
 
     winner = winner or finished[0]
     result = dict(results[winner])
+    if "reduced_converged" in result:
+        result["original_converged"] = result["converged"]
+    result["converged"] = _leg_accepted(result)
     result["winner"] = LEG_NAMES[winner]
     result["legs"] = {
         LEG_NAMES[name]: {
