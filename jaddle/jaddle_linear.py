@@ -5302,6 +5302,12 @@ def solve_concurrent(
     finish has not converged, the race waits for the other one. If neither
     converges, the first to finish is returned with ``"converged"`` False.
 
+    The PDLP leg counts as converged when its reduced (presolved) solve meets
+    the tolerances (``"reduced_converged"``), even if the postsolved point
+    misses them on the original problem (see ``solve_with_presolve``: on leo1
+    presolve rescales ‖c‖ by ~3e9); its ``"converged"`` key still reports
+    the original-problem verdict.
+
     ``highs_options`` (a dict of HiGHS options) applies to both legs.
     ``run_crossover=True`` makes the IPM leg return a vertex; the PDLP leg
     never crosses over. ``max_seconds`` bounds both legs, and other keyword
@@ -5359,7 +5365,7 @@ def solve_concurrent(
                 name = futures[future]
                 results[name] = future.result()
                 finished.append(name)
-                if winner is None and results[name]["converged"]:
+                if winner is None and _leg_accepted(results[name]):
                     winner = name
     finally:
         cancel.set()
@@ -5374,13 +5380,19 @@ def solve_concurrent(
     result["winner"] = LEG_NAMES[winner]
     result["legs"] = {
         LEG_NAMES[name]: {
-            "converged": leg["converged"],
+            "converged": _leg_accepted(leg),
             "stop_reason": leg["stop_reason"],
             "seconds": leg["seconds"],
         }
         for name, leg in results.items()
     }
     return result
+
+
+def _leg_accepted(leg):
+    """Whether a ``solve_concurrent`` leg wins the race: the PDLP leg on its
+    presolved problem's verdict, the IPM leg on its own."""
+    return bool(leg.get("reduced_converged", leg["converged"]))
 
 
 def _require_no_cones(lp, what):
