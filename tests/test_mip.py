@@ -3167,7 +3167,13 @@ def test_node_points_are_rounded_in_the_background(monkeypatch):
     def submit(self, lane, kind, *args, **kwargs):
         if kind == "fixprop" and lane == "round":
             in_tree.append(evaluating[-1] if evaluating else False)
-        return real_submit(self, lane, kind, *args, **kwargs)
+        out = real_submit(self, lane, kind, *args, **kwargs)
+        if kind == "fixprop" and lane == "round":
+            # Finish the job now: a slow one (the numba jump's compile on a
+            # slow runner) would keep the lane busy for the whole search,
+            # and a busy lane takes no node points.
+            self.jobs[lane][-1][1].result()
+        return out
 
     evaluating = []
 
@@ -9025,9 +9031,12 @@ def test_device_waits_service_the_exact_lane():
 def test_lane_serviced_during_batches_keeps_the_optimum():
     mip = generalised_assignment(agents=10, jobs=40)
     ref = reference(mip)
+    # Verbose: pytest shows the log on a failure. CI once had the bound at
+    # 639 over an optimum of 638, not reproduced in 108 local solves.
     result = jm.solve(
         mip, max_seconds=300, batch_size=4, exact_nodes=2, exact_band=0.5,
         rins_seconds=0, crossover_seconds=0, proximity_seconds=0, local_branching_seconds=0,
+        verbose=True,
     )
     assert result["bound"] <= ref + 1e-6
     if result["status"] == "optimal":
@@ -11532,7 +11541,6 @@ def test_node_queue_claims_at_the_optimum_close_the_search(hold):
     # The optimum bounds every node's region: claimed, it closes the gap.
     mip = _tree_mip()
     ref = reference(mip)
-    plain = solve(mip, heuristic_effort=0, rins_every=0)
     queue = jm.NodeQueue(size=4, every=0.01, hold_seconds=hold)
     stop = threading.Event()
     thread = _claim_optimum(queue, ref, stop)
@@ -11542,10 +11550,8 @@ def test_node_queue_claims_at_the_optimum_close_the_search(hold):
     assert_solved(result, mip, ref)
     stats = result["node_queue"]
     assert stats["published"] >= 1 and stats["applied"] >= 1 and stats["nodes_raised"] >= 1
-    if hold is None:
-        # Held nodes leave the search meanwhile, so only without a hold is
-        # the claimed search never longer.
-        assert result["nodes"] <= plain["nodes"]
+    # No node count against a plain solve: the search's threads make its
+    # count vary run to run (46-54 here, 131 against a claimed 137 on CI).
     for node in queue.nodes():
         assert node["lower"].shape == node["upper"].shape == (mip.num_variables,)
 
