@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 ### Added
 
@@ -44,6 +44,39 @@
   each new incumbent, so `incumbent_queue` points are polished at once.
   New result key: `product_lns`.
 
+- GPU feasibility jump lane (`gpu_jump=True`): a population of
+  Feasibility Jump chains on a CUDA GPU, one thread block per chain, each
+  improving past its own points and the search's incumbent (source
+  `"W"`). On satellites2-40, 128 chains found a point in 3.4 s where 8
+  host jump seeds found none in 60 s. Needs the new `jaddle[gpu_jump]`
+  extra (numba-cuda).
+
+- `park_tree` (with `feed_highs`): stops the tree taking new nodes while
+  HiGHS's bound has led the tree's own by more than half the remaining
+  gap for `park_tree_seconds`. The queues, heuristic and sub-MIP lanes,
+  HiGHS and checkpoints keep running; the tree unparks if HiGHS ends
+  without closing the gap or the tree comes back within the margin. Also
+  parks `tree="lean"`. On bab3 the tree ran 1.1 nodes/s, 24,161 behind
+  HiGHS's bound, and grew the RSS from 6 to 16.5 GB.
+
+- `disable_jaddle_lb=True` (with `feed_highs`): skips the root LP, cut
+  rounds and tree. HiGHS holds the bound and the proof; the search runs
+  only the LP-free heuristics and passes their points to HiGHS.
+
+- More live settings for `SettingsQueue`: `park_tree`, `gpu_jump` (off
+  frees the lane's device memory; on starts a lane, even in a run that
+  began without one), `dual_polish`, `tree_cuts` (main and lean tree),
+  `heuristic_every`, and each primal heuristic by name (`rins`, `dive`,
+  `crossover`, `feasibility_jump`, ...) or all at once with
+  `heuristics=False/True`. Turning on a feature that was off at the start
+  is skipped with a reason. `result["gpu_jump"]` sums over the run's
+  lanes.
+
+- With `feed_highs`, the verbose log marks the BestBound column with `*`
+  when HiGHS's dual bound is the one holding it.
+
+- `checkpoint` / `resume_from` restore node warm starts.
+
 ### Removed
 
 - HiGHS's first solution (`first_solution_seconds`; marked `"W"`; result
@@ -59,6 +92,26 @@
   free (they fix only the other integers, `decision_ints`), and local
   branching's distance row leaves them out. Fixing a product fixed its
   factors, and on allcolor58 it left these heuristics nothing to search.
+
+- `jl.solve_concurrent` accepts the PDLP leg on its presolved problem's
+  verdict (`reduced_converged`), even when the postsolved point misses the
+  tolerances on the original problem (on leo1 presolve rescales ‖c‖ by
+  ~3e9). `"converged"` reports the accepted verdict; the original-problem
+  one is in `"original_converged"` when PDLP wins.
+
+- HiGHS runs inside the MIP search use one thread each. HiGHS's scheduler
+  is process-global, so when a default-threaded solve has already started
+  it and `threads=1` is refused, the run retries on the existing pool.
+
+- `LowRankPSD`: improved factorization and scaling.
+
+### Fixed
+
+- Memory pressure could lock the tree into depth-first search for good:
+  the warm-start estimate passed the budget while the measured total did
+  not, so trimming freed nothing and the pressure never eased (on rmine11
+  the bound froze for minutes). Pressure now follows the total measured
+  after trimming, easing at three quarters of the budget.
 
 ## 0.4.0
 
