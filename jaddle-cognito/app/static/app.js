@@ -78,8 +78,8 @@ async function pollState() {
 }
 
 // ---------- headline numbers ----------
-// status.json is published every few seconds; the log gains a progress row about once a
-// second. While Jaddle runs and the log is the newer of the two, the tiles show its row.
+// All from the newest jaddle_run*.log: its latest progress row (about once a second) and,
+// once the run has ended, the seed script's DONE line with the final objective and bound.
 async function pollLive() {
   if (!S.dir) return;
   const dir = S.dir;
@@ -87,40 +87,32 @@ async function pollLive() {
 }
 
 function renderKpis() {
-  const st = S.state;
-  if (!st || !st.exists) return;
-  const s = st.status || {}, f = st.final || {}, holder = s.bound_holder || {};
-  const alive = st.processes.some((p) => p.role === "jaddle");
-  // Once Jaddle has stopped, its final result (written after the last snapshot) is the last word.
-  const fin = !alive && st.final_current ? f : {};
-  const lv = S.live, row = lv && lv.row;
-  const fromLog = !!(alive && row && lv.mtime && (lv.status_mtime === null || lv.mtime >= lv.status_mtime));
-  const pick = (logValue, statusValue) => (fromLog && logValue !== null && logValue !== undefined ? logValue : statusValue);
-  const inc = pick(row && row[2], fin.objective ?? s.objective ?? f.objective), bound = pick(row && row[1], fin.bound ?? s.bound ?? f.bound);
-  const gap = fin.gap ?? s.gap;
-  const gapPct = pick(row && row[3], gap !== undefined && gap !== null ? gap * 100 : null);
-  const nodes = pick(row && row[4], fin.nodes ?? s.nodes), open = pick(row && row[5], s.open_nodes), secs = pick(row && row[0], s.seconds);
-  // The bound's age: Jaddle's own count, carried forward by the solve time since the snapshot,
-  // unless the log saw the bound move after the snapshot.
-  let frozen = s.bound_unchanged_seconds;
-  if (fromLog && s.seconds !== undefined) {
-    frozen = lv.bound_since !== null && lv.bound_since > s.seconds ? row[0] - lv.bound_since
-      : frozen !== undefined && frozen !== null ? frozen + Math.max(0, row[0] - s.seconds) : frozen;
+  const lv = S.live, row = lv && lv.row, done = lv && lv.done;
+  const set = (id, text) => { $(id).textContent = text; };
+  if (!row) {
+    for (const k of ["inc", "bound", "gap", "nodes", "frozen", "run"]) { set("k-" + k, "—"); set(`k-${k}-sub`, ""); }
+    if (lv) set("k-run-sub", lv.log ? `waiting for progress rows in ${lv.log}` : "no jaddle_run*.log yet");
+    return;
   }
-  $("k-inc").textContent = fmtNum(inc);
-  $("k-inc-sub").textContent = s.incumbents !== undefined ? `${s.incumbents} incumbents · ${st.minimise ? "minimise" : "maximise"}` : "";
-  $("k-bound").textContent = fmtNum(bound);
-  $("k-bound-sub").textContent = holder.source ? `held by ${holder.source}${holder.node !== null && holder.node !== undefined ? " node " + holder.node : ""}` : "";
-  $("k-gap").textContent = fmtPct(gapPct);
-  $("k-gap-sub").textContent = inc !== undefined && bound !== undefined && inc !== null && bound !== null ? "abs " + fmtNum(Math.abs(inc - bound), 4) : "";
-  $("k-nodes").textContent = fmtInt(nodes);
-  $("k-nodes-sub").textContent = open !== undefined && open !== null ? `${fmtInt(open)} open · ${(s.nodes_per_second ?? 0).toFixed(2)}/s` : "";
-  $("k-frozen").textContent = fmtDur(frozen);
-  $("k-frozen-sub").textContent = holder.held_nodes !== undefined ? `holder kept ${fmtDur(holder.held_seconds)}` : "";
-  $("k-run").textContent = fmtDur(secs);
-  const fresh = fromLog ? lv.mtime : (st.status_age !== null ? Date.now() / 1000 - st.status_age : null);
-  $("k-run-sub").textContent = fin.status ? `${fin.status} · final result`
-    : `${alive ? "running" : (s.status || s.phase || "stopped")} · ${fromLog ? "log" : "status"} ${fresh ? ago(fresh) : "—"}`;
+  const [t, rowBound, rowInc, rowGap, nodes, open, fromHighs] = row;
+  const inc = done && done.objective !== null ? done.objective : rowInc;
+  const bound = done && done.bound !== null ? done.bound : rowBound;
+  const has = (x) => x !== null && x !== undefined;
+  const gapPct = done && has(inc) && has(bound) ? 100 * Math.abs(inc - bound) / Math.max(Math.abs(inc), 1e-9) : rowGap;
+  const sense = has(inc) && has(bound) ? (bound <= inc ? "minimise" : "maximise") : "";
+  set("k-inc", fmtNum(inc));
+  set("k-inc-sub", [`${lv.incumbents} found`, sense].filter(Boolean).join(" · "));
+  set("k-bound", fmtNum(bound));
+  set("k-bound-sub", done ? "final" : fromHighs ? "from HiGHS" : "from the tree");
+  set("k-gap", fmtPct(gapPct));
+  set("k-gap-sub", has(inc) && has(bound) ? "abs " + fmtNum(Math.abs(inc - bound), 4) : "");
+  set("k-nodes", fmtInt(nodes));
+  set("k-nodes-sub", `${fmtInt(open)} open` + (has(lv.rate) && !done ? ` · ${lv.rate.toFixed(1)}/s` : ""));
+  set("k-frozen", has(lv.bound_since) ? fmtDur(t - lv.bound_since) : "—");
+  set("k-frozen-sub", has(lv.bound_since) ? `since ${fmtClock(lv.bound_since)}` : "");
+  set("k-run", fmtDur(t));
+  const alive = !!(S.state && S.state.processes && S.state.processes.some((p) => p.role === "jaddle"));
+  set("k-run-sub", `${done ? done.status : alive ? "running" : "stopped"} · log ${ago(lv.mtime)}`);
 }
 
 function renderState(st) {

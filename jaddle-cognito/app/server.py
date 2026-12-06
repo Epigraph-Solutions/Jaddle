@@ -26,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -54,6 +55,7 @@ LOG_ROW = re.compile(
     r"^ ([A-Z0-9 ]) +(\d+) +(\d+) +(\d+) +([\d.]+)% +([^\s*]+)(\*?) +(\S+) +(\S+) +(\d+) +(\d+) +(\d+) +(\d+) +([\d.]+)s\s*$"
 )
 SRC_LEGEND = re.compile(r"([A-Z0-9]) => ([^;]+)")
+DONE_LINE = re.compile(r"^DONE (\S+) (\S+) (\S+)\s*$")  # the seed script's last line: status, objective, bound
 
 
 # ---------------------------------------------------------------------------
@@ -358,7 +360,7 @@ class LogSeries:
         entry = self.cache.get(str(path))
         if entry is None or st.st_size < entry["offset"] or st.st_ino != entry["ino"]:
             entry = {"offset": 0, "ino": st.st_ino, "points": [], "events": [], "legend": {}, "last": None,
-                     "bound_since": None, "rest": b""}
+                     "bound_since": None, "recent": deque(maxlen=120), "done": None, "rest": b""}
             self.cache[str(path)] = entry
         entry["mtime"] = st.st_mtime
         if st.st_size > entry["offset"]:
@@ -373,10 +375,18 @@ class LogSeries:
         return entry
 
     def latest(self, path):
-        """The newest progress row, when the bound last changed, and when the log was written."""
+        """What the headline shows: the newest progress row, when the bound last changed, the
+        recent node rate, the incumbents found, the DONE line if the run has ended, and when
+        the log was last written."""
         with self.lock:
             entry = self.update(path)
-            return {"row": entry["last"], "bound_since": entry["bound_since"], "mtime": entry["mtime"]}
+            recent, rate = entry["recent"], None
+            if len(recent) >= 2:
+                t1, n1 = recent[-1]
+                t0, n0 = next(((t, n) for t, n in reversed(recent) if t1 - t >= 10.0), recent[0])
+                rate = (n1 - n0) / (t1 - t0) if t1 > t0 else None
+            return {"row": entry["last"], "bound_since": entry["bound_since"], "rate": rate,
+                    "incumbents": len(entry["events"]), "done": entry["done"], "mtime": entry["mtime"]}
 
     def get(self, path):
         with self.lock:
@@ -390,6 +400,10 @@ class LogSeries:
     def parse(entry, line):
         m = LOG_ROW.match(line)
         if not m:
+            d = DONE_LINE.match(line)
+            if d:
+                entry["done"] = {"status": d.group(1), "objective": finite(num(d.group(2))), "bound": finite(num(d.group(3)))}
+                return
             if line.startswith("Src:") or line.startswith("     ") and "=>" in line:
                 entry["legend"].update({k: v.strip() for k, v in SRC_LEGEND.findall(line)})
             return
@@ -399,6 +413,8 @@ class LogSeries:
             num(m.group(14)), finite(bound), finite(inc), finite(gap),
             int(m.group(2)), int(m.group(3)), 1 if m.group(7) else 0,
         ]  # t, bound, incumbent, gap %, nodes, open, bound from HiGHS
+        entry["done"] = None
+        entry["recent"].append((point[0], point[4]))
         last = entry["last"]
         if last is None or last[1] != point[1] or point[0] < last[0]:
             entry["bound_since"] = point[0]
@@ -474,10 +490,7 @@ def state(run_dir):
     status_path = run_dir / "status.json"
     status = read_json(status_path)
     status_age = time.time() - status_path.stat().st_mtime if status_path.exists() else None
-    final_path = run_dir / "final_result.json"
-    final = read_json(final_path)
-    # The final result belongs to the latest run only if it was written after the last snapshot.
-    final_current = bool(final) and (not status_path.exists() or final_path.stat().st_mtime >= status_path.stat().st_mtime)
+    final = read_json(run_dir / "final_result.json")
     obj = finite((status or {}).get("objective"))
     bound = finite((status or {}).get("bound"))
     minimise = True
@@ -496,7 +509,6 @@ def state(run_dir):
         "status_age": status_age,
         "minimise": minimise,
         "final": final,
-        "final_current": final_current,
         "pool": {"count": len(pool), "best": pool[:15]},
         "nodes": {"count": count, "recent": nodes},
         "inbox": inbox_summary(run_dir),
@@ -946,15 +958,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"log": None, "points": [], "events": [], "legend": {}})
                 return self.send_json({"log": log.name, **SERIES.get(log)})
             if url.path == "/api/live":
-                # The headline numbers: the newest progress row of the newest log (written about
-                # once a second), which runs ahead of status.json (every few seconds).
-                run_dir = run_dir_from(q.get("dir"))
-                log = pick_log(run_dir, None)
-                status_path = run_dir / "status.json"
-                status_mtime = status_path.stat().st_mtime if status_path.exists() else None
+                # The headline numbers, all from the newest log (a progress row about once a second).
+                log = pick_log(run_dir_from(q.get("dir")), None)
                 if log is None:
-                    return self.send_json({"log": None, "row": None, "status_mtime": status_mtime})
-                return self.send_json(clean({"log": log.name, **SERIES.latest(log), "status_mtime": status_mtime}))
+                    return self.send_json({"log": None, "row": None})
+                return self.send_json(clean({"log": log.name, **SERIES.latest(log)}))
             if url.path == "/api/logtail":
                 run_dir = run_dir_from(q.get("dir"))
                 log = pick_log(run_dir, q.get("log"))
