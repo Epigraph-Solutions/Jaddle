@@ -923,6 +923,31 @@ The result reports what happened under `incumbent_queue`,
 `settings_changes`, `settings_skipped`, `node_queue`, `checkpoint` and
 `resumed`. `NodeQueue` is not available with `presolve=True`.
 
+#### An agent at the wheel: `jaddle-cognito/`
+
+COGNITO's queues are a natural interface for an AI coding agent: the
+agent runs Jaddle in the background and works on the same instance
+alongside it, with its own heuristics and exact sub-proofs.
+[`jaddle-cognito/`](https://github.com/BrendanVR/Jaddle/tree/main/jaddle-cognito)
+holds a prompt for such a session:
+
+- `prompt_template.md` asks the agent to find the best lower and upper
+  bounds it can for one MIP in a fixed time. It sets the ground rules (an
+  upper bound counts only if checked against the original model; a lower
+  bound only if Jaddle proves it), seeds a Jaddle run with a file-based
+  bridge to the four COGNITO objects (`inbox/inc`, `inbox/set`,
+  `inbox/claims`, `status.json`), and guides the primal and dual work and
+  the clean finish.
+- `create_prompt.py` fills in the template's fields and writes the result
+  to `prompt.md`, copying it to the clipboard as well:
+
+```bash
+python jaddle-cognito/create_prompt.py --model-path /path/to/model.mps.gz \
+    --time-budget "4 hours" --cadence 15 --log-dir /path/to/logs
+```
+
+Fields left out stay as `{PLACEHOLDERS}` and are reported.
+
 ## The convex programming solver
 
 ### Problem form
@@ -1446,6 +1471,7 @@ these results are described in [`benchmarks/README.md`](https://github.com/Brend
 | [`jaddle/highs_helpers.py`](https://github.com/BrendanVR/Jaddle/blob/main/jaddle/highs_helpers.py) | HiGHS converters and presolve interface |
 | [`examples/`](https://github.com/BrendanVR/Jaddle/blob/main/examples/README.md) | Worked LP, MIP, conic, convex and stochastic examples |
 | [`benchmarks/`](https://github.com/BrendanVR/Jaddle/blob/main/benchmarks/README.md) | MIPLIB and convex benchmark harnesses |
+| [`jaddle-cognito/`](https://github.com/BrendanVR/Jaddle/tree/main/jaddle-cognito) | Agent prompt template and filler for COGNITO-driven solves |
 | [`tests/`](https://github.com/BrendanVR/Jaddle/tree/main/tests) | Test suite (`pytest`) |
 | [`CHANGELOG.md`](https://github.com/BrendanVR/Jaddle/blob/main/CHANGELOG.md) | Changes in each release |
 
