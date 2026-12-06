@@ -466,9 +466,6 @@ async function pollAgent() {
 function renderAgentState(a) {
   const pill = $("agent-pill"), run = $("agent-run"), composer = $("composer");
   const show = $("agent-show");
-  $("run-claude").disabled = !S.config.claude || !!(a && a.alive);
-  $("run-claude").title = !S.config.claude ? "The claude CLI was not found on the server's PATH"
-    : a && a.alive ? "A Claude session is already running for this run folder" : "Start a Claude session orchestrating the solve (options in the Claude panel)";
   if (!a) { show.dataset.status = ""; show.title = "Show the Claude panel"; pill.hidden = true; run.hidden = true; composer.hidden = true; $("agent-form").hidden = false; $("agent-sub").replaceChildren("Orchestrates the solve from ", el("code", { text: "prompt_template.md" })); return; }
   const status = a.alive ? (a.busy ? "working" : "idle") : (a.crashed ? "crashed" : "ended");
   pill.hidden = false; pill.className = "pill " + status;
@@ -582,7 +579,6 @@ function setupAgent() {
       $("prompt-dialog").showModal();
     } catch (x) { toast(x.message, true); }
   });
-  $("run-claude").addEventListener("click", () => $("agent-form").requestSubmit());
   $("prompt-close").addEventListener("click", () => $("prompt-dialog").close());
   $("a-stop").addEventListener("click", () => {
     if (!confirm("End the Claude session? The Jaddle run and any workers it started keep running.")) return;
