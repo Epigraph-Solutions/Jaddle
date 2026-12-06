@@ -948,6 +948,36 @@ python jaddle-cognito/create_prompt.py --model-path /path/to/model.mps.gz \
 
 Fields left out stay as `{PLACEHOLDERS}` and are reported.
 
+`jaddle-cognito/app/` is a local web console for such a session. It needs
+only the Python standard library (with numpy, it also shows the bound and
+depth of each published node):
+
+```bash
+jaddle-cognito --run-dir /path/to/logs   # serves http://127.0.0.1:8765 and opens it in your browser
+```
+
+`pip install -e .` installs the `jaddle-cognito` command from a source checkout;
+without it, run `python jaddle-cognito/app/server.py --open` with the same options.
+
+It opens one run folder (the prompt's `{LOG_DIR}`) and shows the incumbent,
+the proven bound and the gap over time, read from the `jaddle_run*.log`
+progress rows. It also shows the `status.json` diagnostics (bound holder,
+tree-loop timings, queue counters), the pool, the published nodes, the
+processes working on the run and the machine's load, with warnings for the
+cases the prompt flags, such as a long-frozen bound or a load above the core
+count. From the console you can send live settings, node claims and
+incumbents through the inbox, and start Jaddle from the seed script or stop
+it with SIGINT.
+
+**Orchestrate with Claude** fills `prompt_template.md` and runs Claude Code
+headless (`claude -p`) in the repository, with the run folder added.
+`agent_driver.py` keeps the session running in the background, so it
+survives restarts of the console. It forwards the messages you type to the
+agent, sends a check-in at each cadence interval when the agent goes idle,
+and sends a wrap-up message when the time budget runs out. The transcript,
+cost and state are kept in `{LOG_DIR}/agent/`, and an ended session can be
+resumed. The console only accepts requests from the local machine.
+
 ## The convex programming solver
 
 ### Problem form
@@ -1471,7 +1501,7 @@ these results are described in [`benchmarks/README.md`](https://github.com/Brend
 | [`jaddle/highs_helpers.py`](https://github.com/BrendanVR/Jaddle/blob/main/jaddle/highs_helpers.py) | HiGHS converters and presolve interface |
 | [`examples/`](https://github.com/BrendanVR/Jaddle/blob/main/examples/README.md) | Worked LP, MIP, conic, convex and stochastic examples |
 | [`benchmarks/`](https://github.com/BrendanVR/Jaddle/blob/main/benchmarks/README.md) | MIPLIB and convex benchmark harnesses |
-| [`jaddle-cognito/`](https://github.com/BrendanVR/Jaddle/tree/main/jaddle-cognito) | Agent prompt template and filler for COGNITO-driven solves |
+| [`jaddle-cognito/`](https://github.com/BrendanVR/Jaddle/tree/main/jaddle-cognito) | Agent prompt template and filler for COGNITO-driven solves, and a web console to monitor and steer them |
 | [`tests/`](https://github.com/BrendanVR/Jaddle/tree/main/tests) | Test suite (`pytest`) |
 | [`CHANGELOG.md`](https://github.com/BrendanVR/Jaddle/blob/main/CHANGELOG.md) | Changes in each release |
 

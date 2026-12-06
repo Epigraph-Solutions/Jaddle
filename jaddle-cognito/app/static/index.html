@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jaddle COGNITO</title>
+<link rel="icon" href="favicon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#" title="Jaddle COGNITO: Cognition Guided Integer Optimisation">
+    <img src="mark.png" alt="" class="brand-mark">
+    <span class="brand-text"><span class="brand-jaddle">Jaddle</span><span class="brand-cognito">COGNITO</span></span>
+  </a>
+  <form id="dir-form" class="dir-form">
+    <label for="dir-input">Run folder</label>
+    <input id="dir-input" list="dir-recent" spellcheck="false" placeholder="/absolute/path/to/run folder ({LOG_DIR})">
+    <datalist id="dir-recent"></datalist>
+    <button type="submit" class="btn">Open</button>
+  </form>
+  <div class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text">connecting…</span></div>
+  <button type="button" class="btn agent-show" id="agent-show" title="Show the Claude panel" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.2 6.6L21 11l-6.8 2.4L12 20l-2.2-6.6L3 11l6.8-2.4z"/></svg>
+    Claude<span class="agent-show-dot" id="agent-show-dot"></span>
+  </button>
+</header>
+<div class="spectrum" aria-hidden="true"></div>
+
+<main class="layout">
+  <section class="col-main">
+    <div id="empty" class="card empty" hidden>
+      <img src="logo.png" alt="Jaddle COGNITO logo" class="empty-logo">
+      <p id="empty-text">Open a run folder to monitor a solve, or start a new one with Claude.</p>
+    </div>
+
+    <div id="kpis" class="kpis">
+      <div class="kpi kpi-inc"><div class="kpi-label"><i class="key key-inc"></i>Incumbent</div><div class="kpi-value" id="k-inc">—</div><div class="kpi-sub" id="k-inc-sub"></div></div>
+      <div class="kpi kpi-bound"><div class="kpi-label"><i class="key key-bound"></i>Proven bound</div><div class="kpi-value" id="k-bound">—</div><div class="kpi-sub" id="k-bound-sub"></div></div>
+      <div class="kpi"><div class="kpi-label">Gap</div><div class="kpi-value" id="k-gap">—</div><div class="kpi-sub" id="k-gap-sub"></div></div>
+      <div class="kpi"><div class="kpi-label">Nodes</div><div class="kpi-value" id="k-nodes">—</div><div class="kpi-sub" id="k-nodes-sub"></div></div>
+      <div class="kpi"><div class="kpi-label">Bound unchanged</div><div class="kpi-value" id="k-frozen">—</div><div class="kpi-sub" id="k-frozen-sub"></div></div>
+      <div class="kpi"><div class="kpi-label">Run</div><div class="kpi-value" id="k-run">—</div><div class="kpi-sub" id="k-run-sub"></div></div>
+    </div>
+
+    <div id="alerts" class="alerts"></div>
+
+    <div class="card" id="bounds-card">
+      <div class="card-head">
+        <h2>Bounds</h2>
+        <div class="legend" id="legend">
+          <span><i class="line-key key-inc"></i>Incumbent</span>
+          <span><i class="line-key key-bound"></i>Proven bound</span>
+          <span><i class="dot-key"></i>New incumbent</span>
+        </div>
+        <div class="spacer"></div>
+        <div class="seg" role="group" aria-label="Vertical range">
+          <button type="button" class="seg-btn on" data-range="focus">Focus</button>
+          <button type="button" class="seg-btn" data-range="all">All</button>
+        </div>
+        <select id="log-select" class="small-select" title="Log file"></select>
+        <button type="button" class="btn-link" id="table-toggle">Table</button>
+      </div>
+      <div class="chart-wrap" id="chart-wrap">
+        <svg id="chart-bounds" class="chart" role="img" aria-label="Incumbent and proven bound over time"></svg>
+        <div class="chart-sub">Gap, % (log scale)</div>
+        <svg id="chart-gap" class="chart chart-small" role="img" aria-label="Relative gap over time"></svg>
+        <div id="tooltip" class="tooltip" hidden></div>
+      </div>
+      <div id="series-table" class="table-scroll" hidden></div>
+    </div>
+
+    <div class="two">
+      <div class="card">
+        <div class="card-head"><h2>Tree</h2><div class="spacer"></div><span class="muted small" id="tree-phase"></span></div>
+        <dl class="facts" id="tree-facts"></dl>
+        <h3>Tree loop time</h3>
+        <div id="time-loop" class="bars"></div>
+        <h3>Within batches</h3>
+        <div id="time-within" class="bars"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Steer</h2>
+          <div class="spacer"></div>
+          <div class="tabs" role="tablist">
+            <button type="button" class="tab on" data-tab="setting">Live setting</button>
+            <button type="button" class="tab" data-tab="claim">Node claim</button>
+            <button type="button" class="tab" data-tab="jaddle">Jaddle</button>
+          </div>
+        </div>
+        <form id="f-setting" class="tab-pane form">
+          <label>Setting <select id="set-name"></select></label>
+          <label id="set-value-wrap">Value <input id="set-value" autocomplete="off"></label>
+          <p class="hint" id="set-hint"></p>
+          <button class="btn btn-solid" type="submit">Send to SettingsQueue</button>
+        </form>
+        <form id="f-claim" class="tab-pane form" hidden>
+          <div class="row2">
+            <label>Node id <input id="claim-id" inputmode="numeric" autocomplete="off"></label>
+            <label>Proven bound <input id="claim-bound" autocomplete="off"></label>
+          </div>
+          <label class="check"><input type="checkbox" id="claim-close"> Close the node (proven: nothing better inside)</label>
+          <p class="hint">Jaddle trusts claims without checking them. Claim only HiGHS's <code>mip_dual_bound</code> or a proven optimum.</p>
+          <button class="btn btn-solid" type="submit">Submit to NodeQueue</button>
+        </form>
+        <form id="f-jaddle" class="tab-pane form" hidden>
+          <label>Model path <input id="j-model" spellcheck="false" placeholder="used only to write run_jaddle.py if it is missing"></label>
+          <label class="check"><input type="checkbox" id="j-resume"> Resume from <code>checkpoint.npz</code></label>
+          <label>Extra settings (JSON) <input id="j-extra" spellcheck="false" placeholder='{"cuts": false}'></label>
+          <div class="btn-row">
+            <button class="btn btn-solid" type="submit" id="j-start">Start Jaddle</button>
+            <button class="btn btn-danger" type="button" id="j-stop">Stop (SIGINT)</button>
+          </div>
+          <p class="hint">Stop sends SIGINT to the python process; Jaddle writes its checkpoint and prints <code>DONE</code>.</p>
+        </form>
+        <h3>Recent inbox traffic</h3>
+        <ul class="inbox-list" id="inbox-list"></ul>
+      </div>
+    </div>
+
+    <div class="two">
+      <div class="card">
+        <div class="card-head"><h2>Pool</h2><span class="muted small" id="pool-count"></span></div>
+        <div class="table-scroll"><table class="tbl" id="pool-table"></table></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Published nodes</h2><span class="muted small" id="nodes-count"></span></div>
+        <div class="table-scroll"><table class="tbl" id="nodes-table"></table></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>Processes</h2><div class="spacer"></div><div class="machine" id="machine"></div></div>
+      <div class="table-scroll"><table class="tbl" id="proc-table"></table></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>Jaddle log</h2><span class="muted small" id="log-name"></span><div class="spacer"></div>
+        <label class="check small"><input type="checkbox" id="log-follow" checked> Follow</label></div>
+      <pre class="log" id="log"></pre>
+    </div>
+  </section>
+
+  <aside class="col-agent card" id="agent">
+    <div class="agent-head">
+      <svg class="constellation" viewBox="0 0 64 28" aria-hidden="true">
+        <polyline points="2,16 14,12 24,18 36,8 48,14 62,4" />
+        <circle cx="2" cy="16" r="1.6"/><circle cx="14" cy="12" r="2"/><circle cx="24" cy="18" r="2.4"/>
+        <circle cx="36" cy="8" r="2"/><circle cx="48" cy="14" r="2.6"/><circle cx="62" cy="4" r="3"/>
+      </svg>
+      <div>
+        <h2>Claude</h2>
+        <div class="muted small" id="agent-sub">Orchestrates the solve from <code>prompt_template.md</code></div>
+      </div>
+      <div class="spacer"></div>
+      <span class="pill" id="agent-pill" hidden></span>
+      <button type="button" class="icon-btn" id="agent-hide" title="Hide the Claude panel" aria-label="Hide the Claude panel">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M15 4v16M8 9.5l2.5 2.5L8 14.5"/></svg>
+      </button>
+    </div>
+
+    <form id="agent-form" class="form agent-form">
+      <label>Model path <input id="a-model-path" spellcheck="false" placeholder="/path/to/model.mps.gz" required></label>
+      <div class="row2">
+        <label>Time budget, min <input id="a-budget" type="number" min="1" step="1" value="240" required></label>
+        <label>Report every, min <input id="a-cadence" type="number" min="1" step="1" value="15" required></label>
+      </div>
+      <div class="row2">
+        <label>Claude model
+          <select id="a-model">
+            <option value="opus">Opus 5.5</option>
+            <option value="fable">Fable 5.2</option>
+            <option value="sonnet">Sonnet 5.5</option>
+            <option value="haiku">Haiku 5.5</option>
+          </select>
+        </label>
+        <label>Effort
+          <select id="a-effort">
+            <option>low</option><option>medium</option><option selected>high</option><option>xhigh</option><option>max</option>
+          </select>
+        </label>
+      </div>
+      <label>Permissions
+        <select id="a-perm">
+          <option value="auto">Auto: a classifier allows routine actions, blocks risky ones</option>
+          <option value="dontAsk">Pre-approved only: tools allowed in your settings, nothing else</option>
+          <option value="bypassPermissions">Bypass: no checks at all</option>
+        </select>
+      </label>
+      <div class="row2">
+        <label>Spend cap, USD <input id="a-cap" type="number" min="0" step="1" placeholder="none"></label>
+        <label class="check check-inline"><input type="checkbox" id="a-nudge" checked> Check in when idle</label>
+      </div>
+      <label>Extra guidance <textarea id="a-guidance" rows="2" placeholder="Optional: appended to the prompt"></textarea></label>
+      <p class="hint" id="a-hint">Runs <code>claude -p</code> headless in the repository, with this run folder added. The agent starts Jaddle itself from the seed script.</p>
+      <div class="btn-row">
+        <button type="submit" class="btn btn-claude" id="a-start">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.2 6.6L21 11l-6.8 2.4L12 20l-2.2-6.6L3 11l6.8-2.4z"/></svg>
+          Orchestrate with Claude
+        </button>
+        <button type="button" class="btn" id="a-preview">Preview prompt</button>
+      </div>
+    </form>
+
+    <div id="agent-run" hidden>
+      <div class="budget">
+        <div class="budget-bar"><div id="budget-fill"></div></div>
+        <div class="budget-text"><span id="budget-text"></span><span id="agent-cost"></span></div>
+      </div>
+      <div class="btn-row tight">
+        <button type="button" class="btn" id="a-new" hidden>New session</button>
+        <div class="spacer"></div>
+        <button type="button" class="btn btn-danger" id="a-stop">End session</button>
+      </div>
+    </div>
+
+    <div class="transcript" id="transcript"></div>
+
+    <form id="composer" class="composer" hidden>
+      <div class="chips">
+        <button type="button" class="chip" data-say="Report progress now: incumbent, proven bound, gap, what changed and why. Then keep working.">Progress report</button>
+        <button type="button" class="chip" data-say="Wrap up now as in section 5: stop the solve cleanly and give the final report.">Wrap up now</button>
+      </div>
+      <div class="composer-row">
+        <textarea id="say" rows="2" placeholder="Message the agent… (Enter sends, Shift+Enter for a new line)"></textarea>
+        <button type="submit" class="btn btn-solid" id="say-btn">Send</button>
+      </div>
+    </form>
+  </aside>
+</main>
+
+<dialog id="prompt-dialog">
+  <div class="dialog-head"><h2>Prompt</h2><span class="muted small" id="prompt-missing"></span><div class="spacer"></div><button class="btn" id="prompt-close">Close</button></div>
+  <pre id="prompt-text"></pre>
+</dialog>
+<div id="toast" class="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

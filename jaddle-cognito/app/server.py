@@ -1,0 +1,1018 @@
+"""COGNITO console: a local web app to monitor and steer a Jaddle solve.
+
+It works on one run folder at a time, the folder the jaddle-cognito prompt calls
+{LOG_DIR}: it reads status.json, pool/, nodes/, inbox/ and the jaddle_run*.log
+files the seed script writes, writes live settings, node claims and incumbents
+into the inbox, starts and stops Jaddle, and runs a Claude Code session that
+orchestrates the solve from prompt_template.md (see agent_driver.py).
+
+Standard library only (numpy, when importable, adds node bounds and depths).
+
+Usage:
+    python jaddle-cognito/app/server.py [--run-dir DIR] [--port 8765] [--open]
+then open http://127.0.0.1:8765 (--open does that for you, and only opens the
+browser if the console is already running on that port).
+"""
+
+import argparse
+import ast
+import json
+import mimetypes
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import urllib.request
+import webbrowser
+from urllib.parse import parse_qs, quote, urlparse
+
+HERE = Path(__file__).resolve().parent
+STATIC = HERE / "static"
+COGNITO = HERE.parent
+REPO = COGNITO.parent
+MIP_SOURCE = REPO / "jaddle" / "jaddle_mip.py"
+
+sys.path.insert(0, str(COGNITO))
+from create_prompt import FIELD, TEMPLATE  # noqa: E402  (the template and its placeholder pattern)
+
+try:
+    import numpy as np
+except ImportError:  # the console works without it, minus node details
+    np = None
+
+SKIP_EXES = {"bash", "sh", "zsh", "dash", "sleep", "tail", "timeout", "nohup", "ps", "awk", "grep", "curl"}
+POOL_NAME = re.compile(r"^(-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)_(.+)_(\d+)\.npy$")
+# One row of Jaddle's progress table: Src Proc InQueue Leaves Expl% BestBound[*] BestSol Gap Cuts InLp Confl Epochs Time
+LOG_ROW = re.compile(
+    r"^ ([A-Z0-9 ]) +(\d+) +(\d+) +(\d+) +([\d.]+)% +([^\s*]+)(\*?) +(\S+) +(\S+) +(\d+) +(\d+) +(\d+) +(\d+) +([\d.]+)s\s*$"
+)
+SRC_LEGEND = re.compile(r"([A-Z0-9]) => ([^;]+)")
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+def num(text):
+    try:
+        return float(text.rstrip("%"))
+    except (ValueError, AttributeError):
+        return None
+
+
+def finite(x):
+    return x if isinstance(x, (int, float)) and x == x and abs(x) != float("inf") else None
+
+
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def write_json_atomic(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=1))
+    os.replace(tmp, path)
+
+
+def human_minutes(minutes):
+    minutes = float(minutes)
+    if minutes >= 60 and minutes % 60 == 0:
+        h = int(minutes // 60)
+        return f"{h} hour" + ("s" if h != 1 else "")
+    if minutes >= 60:
+        return f"{minutes / 60:g} hours"
+    return f"{minutes:g} minutes"
+
+
+def run_dir_from(value):
+    if not value:
+        raise ValueError("no run folder given")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError("give the run folder as an absolute path")
+    return path.resolve()
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except (ProcessLookupError, PermissionError, ValueError):
+        return False
+    return True
+
+
+def cmdline(pid):
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return []
+
+
+# ---------------------------------------------------------------------------
+# Jaddle facts read from the repository
+# ---------------------------------------------------------------------------
+def live_settings():
+    """SettingsQueue.LIVE with types, read from jaddle_mip.py without importing it (no JAX start-up)."""
+    try:
+        tree = ast.parse(MIP_SOURCE.read_text())
+    except (OSError, SyntaxError):
+        return []
+    found, heuristics = [], []
+    for node in tree.body:
+        if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict)):
+            continue
+        name = getattr(node.targets[0], "id", None)
+        if name == "_LIVE_SETTINGS":
+            for key, val in zip(node.value.keys, node.value.values):
+                if not isinstance(key, ast.Constant) or not isinstance(val, ast.Tuple):
+                    continue
+                kind = getattr(val.elts[1], "id", "float")
+                least = val.elts[2].value if isinstance(val.elts[2], ast.Constant) else None
+                nullable = bool(val.elts[3].value) if isinstance(val.elts[3], ast.Constant) else False
+                found.append({"name": key.value, "type": kind, "min": least, "nullable": nullable, "group": "search"})
+        elif name == "_LIVE_HEURISTICS":
+            heuristics = [k.value for k in node.value.keys if isinstance(k, ast.Constant)]
+    found += [{"name": h, "type": "bool", "min": None, "nullable": False, "group": "heuristic"} for h in [*heuristics, "heuristics"]]
+    return found
+
+
+LIVE = {s["name"]: s for s in live_settings()}
+
+
+def fill_template(values):
+    template = TEMPLATE.read_text(encoding="utf-8")
+    missing = set()
+
+    def substitute(match):
+        value = values.get(match.group(1))
+        if value in (None, ""):
+            missing.add(match.group(1))
+            return match.group(0)
+        return str(value)
+
+    return FIELD.sub(substitute, template), sorted(missing)
+
+
+def seed_script(model_path, run_dir):
+    filled, _ = fill_template({"MODEL_PATH": model_path, "LOG_DIR": str(run_dir), "TIME_BUDGET": "", "CADENCE": ""})
+    match = re.search(r"## Seed:.*?```python\n(.*?)```", filled, re.S)
+    if not match:
+        raise RuntimeError("could not find the seed script in prompt_template.md")
+    return match.group(1)
+
+
+def model_from_seed(run_dir):
+    try:
+        text = (run_dir / "run_jaddle.py").read_text()
+    except OSError:
+        return None
+    match = re.search(r'^MODEL = "(.*)"', text, re.M)
+    return match.group(1) if match else None
+
+
+# ---------------------------------------------------------------------------
+# Machine and processes
+# ---------------------------------------------------------------------------
+_gpu_cache = {"t": 0.0, "value": None}
+
+
+def gpu():
+    if time.time() - _gpu_cache["t"] < 5:
+        return _gpu_cache["value"]
+    value = None
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=3,
+            ).stdout.strip().splitlines()
+            if out:
+                name, util, used, total = [p.strip() for p in out[0].split(",")]
+                value = {"name": name, "util": num(util), "mem_used": num(used), "mem_total": num(total)}
+        except (subprocess.SubprocessError, ValueError, OSError):
+            value = None
+    _gpu_cache.update(t=time.time(), value=value)
+    return value
+
+
+def machine():
+    mem = {}
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, rest = line.split(":", 1)
+            if key in ("MemTotal", "MemAvailable"):
+                mem[key] = int(rest.split()[0]) / 1048576  # GiB
+    except OSError:
+        pass
+    return {
+        "cores": os.cpu_count(),
+        "load": os.getloadavg(),
+        "mem_total": mem.get("MemTotal"),
+        "mem_available": mem.get("MemAvailable"),
+        "gpu": gpu(),
+    }
+
+
+def processes(run_dir):
+    """Processes working on this run: Jaddle, the agent and its workers."""
+    rd = str(run_dir)
+    try:
+        out = subprocess.run(["ps", "-eo", "pid=,ppid=,etimes=,pcpu=,rss=,args="], capture_output=True, text=True, timeout=5).stdout
+    except (subprocess.SubprocessError, OSError):
+        return []
+    found = []
+    for line in out.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        pid, ppid, elapsed, cpu, rss, args = parts
+        if int(pid) == os.getpid():
+            continue
+        argv = args.split()
+        exe = os.path.basename(argv[0])
+        if exe in SKIP_EXES:
+            continue
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            cwd = ""
+        if not (cwd == rd or cwd.startswith(rd + "/") or rd in args):
+            continue
+        if "agent_driver.py" in args:
+            role = "driver"
+        elif exe == "claude":
+            role = "agent"
+        elif any(os.path.basename(a) == "run_jaddle.py" for a in argv[1:3]):
+            role = "jaddle"
+        else:
+            role = "worker"
+        found.append({
+            "pid": int(pid), "ppid": int(ppid), "elapsed": int(elapsed), "cpu": float(cpu),
+            "rss_gb": int(rss) / 1048576, "role": role, "args": args[:400],
+        })
+    order = {"jaddle": 0, "agent": 1, "driver": 2, "worker": 3}
+    found.sort(key=lambda p: (order[p["role"]], -p["cpu"]))
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Run folder: pool, nodes, inbox, logs
+# ---------------------------------------------------------------------------
+def pool_points(run_dir, minimise):
+    folder = run_dir / "pool"
+    points = []
+    if folder.is_dir():
+        for f in os.listdir(folder):
+            m = POOL_NAME.match(f)
+            if m:
+                points.append({"file": f, "objective": float(m.group(1)), "source": m.group(2), "t": int(m.group(3))})
+    points.sort(key=lambda p: p["objective"], reverse=not minimise)
+    return points
+
+
+_node_cache = {}
+
+
+def node_details(path):
+    key = (str(path), path.stat().st_mtime)
+    if key in _node_cache:
+        return _node_cache[key]
+    info = {}
+    if np is not None:
+        try:
+            with np.load(path, allow_pickle=False) as z:
+                for k in ("bound", "depth", "pushes"):
+                    if k in z.files:
+                        info[k] = finite(float(z[k]))
+        except Exception:  # a node file mid-write or of another shape
+            pass
+    _node_cache[key] = info
+    return info
+
+
+def open_nodes(run_dir, limit=40):
+    folder = run_dir / "nodes"
+    if not folder.is_dir():
+        return 0, []
+    entries = [e for e in os.scandir(folder) if e.name.endswith(".npz")]
+    entries.sort(key=lambda e: e.stat().st_mtime, reverse=True)
+    rows = []
+    for e in entries[:limit]:
+        row = {"id": e.name[:-4], "t": e.stat().st_mtime}
+        row.update(node_details(Path(e.path)))
+        rows.append(row)
+    return len(entries), rows
+
+
+def inbox_summary(run_dir):
+    base = run_dir / "inbox"
+    pending = {k: len(list((base / k).glob("*"))) if (base / k).is_dir() else 0 for k in ("inc", "set", "claims")}
+    recent = []
+    done = base / "done"
+    if done.is_dir():
+        entries = sorted(os.scandir(done), key=lambda e: e.stat().st_mtime, reverse=True)[:12]
+        for e in entries:
+            item = {"name": e.name, "t": e.stat().st_mtime}
+            if e.name.endswith(".json") and e.stat().st_size < 4096:
+                item["body"] = read_json(e.path)
+            recent.append(item)
+    return {"pending": pending, "recent": recent}
+
+
+def log_files(run_dir):
+    logs = [p for p in run_dir.glob("jaddle_run*.log")]
+    logs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return [p.name for p in logs]
+
+
+def pick_log(run_dir, name):
+    names = log_files(run_dir)
+    if name and name in names:
+        return run_dir / name
+    return run_dir / names[0] if names else None
+
+
+class LogSeries:
+    """Incremental parser of Jaddle's progress table; keeps one point per change."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cache = {}
+
+    def get(self, path):
+        with self.lock:
+            st = path.stat()
+            entry = self.cache.get(str(path))
+            if entry is None or st.st_size < entry["offset"] or st.st_ino != entry["ino"]:
+                entry = {"offset": 0, "ino": st.st_ino, "points": [], "events": [], "legend": {}, "last": None, "rest": b""}
+                self.cache[str(path)] = entry
+            if st.st_size > entry["offset"]:
+                with open(path, "rb") as fh:
+                    fh.seek(entry["offset"])
+                    data = entry["rest"] + fh.read(st.st_size - entry["offset"])
+                entry["offset"] = st.st_size
+                lines = data.split(b"\n")
+                entry["rest"] = lines.pop()
+                for raw in lines:
+                    self.parse(entry, raw.decode("utf-8", "replace"))
+            pts = entry["points"]
+            if entry["last"] is not None and (not pts or pts[-1] is not entry["last"]):
+                pts = pts + [entry["last"]]
+            return {"points": pts, "events": entry["events"], "legend": entry["legend"]}
+
+    @staticmethod
+    def parse(entry, line):
+        m = LOG_ROW.match(line)
+        if not m:
+            if line.startswith("Src:") or line.startswith("     ") and "=>" in line:
+                entry["legend"].update({k: v.strip() for k, v in SRC_LEGEND.findall(line)})
+            return
+        src = m.group(1).strip()
+        bound, inc, gap = num(m.group(6)), num(m.group(8)), num(m.group(9))
+        point = [
+            num(m.group(14)), finite(bound), finite(inc), finite(gap),
+            int(m.group(2)), int(m.group(3)), 1 if m.group(7) else 0,
+        ]  # t, bound, incumbent, gap %, nodes, open, bound from HiGHS
+        prev = entry["points"][-1] if entry["points"] else None
+        if prev is None or prev[1:4] != point[1:4] or prev[6] != point[6] or point[0] - prev[0] >= 60:
+            entry["points"].append(point)
+        entry["last"] = point
+        if src and point[2] is not None:
+            entry["events"].append([point[0], src, point[2]])
+
+
+SERIES = LogSeries()
+
+
+def log_tail(path, n=120):
+    """The last rows of the log, with runs of identical progress rows collapsed to their last."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 200_000))
+            lines = fh.read().decode("utf-8", "replace").splitlines()[1:]
+    except OSError:
+        return []
+    out, prev_key = [], None
+    for line in lines:
+        m = LOG_ROW.match(line)
+        key = m.groups()[:-1] if m else None
+        if key is not None and key == prev_key:
+            out[-1] = line
+        else:
+            out.append(line)
+        prev_key = key
+    return out[-n:]
+
+
+def alerts(status, status_age, procs, mach):
+    out = []
+    jaddle_alive = any(p["role"] == "jaddle" for p in procs)
+    if status:
+        phase = status.get("phase")
+        if jaddle_alive and status_age is not None and status_age > 30:
+            out.append(("warn", f"status.json is {status_age:.0f} s old while Jaddle runs: the bridge thread may be stuck."))
+        if not jaddle_alive and phase not in ("done", None):
+            out.append(("warn", f"No Jaddle process found, but the last status says phase '{phase}'."))
+        frozen = finite(status.get("bound_unchanged_seconds"))
+        holder = status.get("bound_holder") or {}
+        if jaddle_alive and frozen and frozen > 900:
+            who = holder.get("source", "?")
+            if holder.get("node") is not None:
+                who = f"node {holder.get('node')} (depth {holder.get('depth')}, pushes {holder.get('pushes')})"
+            out.append(("warn", f"Bound frozen for {frozen / 60:.0f} min, held by {who}: diagnose it, don't wait it out."))
+        share = finite((status.get("time") or {}).get("device_wait_share"))
+        util = (mach.get("gpu") or {}).get("util")
+        if jaddle_alive and share is not None and share < 0.05 and util is not None and util < 15:
+            out.append(("info", f"Device wait share {share:.1%} with the GPU at {util:.0f}%: the host is the bottleneck."))
+        if status.get("parked"):
+            out.append(("info", "The tree is parked: HiGHS's bound is ahead of its own."))
+        iq = status.get("incumbent_queue") or {}
+        if iq.get("rejected"):
+            out.append(("warn", f"{iq['rejected']} submitted incumbents were rejected."))
+        for item in status.get("settings_skipped") or []:
+            out.append(("warn", "Setting skipped: " + " ".join(map(str, item[1:]))))
+    load = mach["load"][0]
+    if mach["cores"] and load > mach["cores"]:
+        out.append(("warn", f"Load {load:.1f} is above the {mach['cores']} cores: Jaddle's own threads are starving."))
+    return [{"level": a, "text": b} for a, b in out]
+
+
+def state(run_dir):
+    if not run_dir.is_dir():
+        return {"exists": False, "dir": str(run_dir)}
+    status_path = run_dir / "status.json"
+    status = read_json(status_path)
+    status_age = time.time() - status_path.stat().st_mtime if status_path.exists() else None
+    final = read_json(run_dir / "final_result.json")
+    obj = finite((status or {}).get("objective"))
+    bound = finite((status or {}).get("bound"))
+    minimise = True
+    if obj is not None and bound is not None:
+        minimise = bound <= obj + 1e-9 * max(1.0, abs(obj))
+    procs = processes(run_dir)
+    mach = machine()
+    pool = pool_points(run_dir, minimise)
+    count, nodes = open_nodes(run_dir)
+    ckpt = run_dir / "checkpoint.npz"
+    return {
+        "exists": True,
+        "dir": str(run_dir),
+        "now": time.time(),
+        "status": status,
+        "status_age": status_age,
+        "minimise": minimise,
+        "final": final,
+        "pool": {"count": len(pool), "best": pool[:15]},
+        "nodes": {"count": count, "recent": nodes},
+        "inbox": inbox_summary(run_dir),
+        "processes": procs,
+        "machine": mach,
+        "logs": log_files(run_dir),
+        "alerts": alerts(status, status_age, procs, mach),
+        "seed": (run_dir / "run_jaddle.py").exists(),
+        "model_path": model_from_seed(run_dir),
+        "checkpoint": {"exists": ckpt.exists(), "t": ckpt.stat().st_mtime, "size": ckpt.stat().st_size} if ckpt.exists() else None,
+        "agent": agent_state(run_dir),
+    }
+
+
+# ---------------------------------------------------------------------------
+# The Claude agent
+# ---------------------------------------------------------------------------
+def agent_state(run_dir):
+    st = read_json(run_dir / "agent" / "state.json")
+    if not st:
+        return None
+    pid = st.get("driver_pid")
+    alive = pid_alive(pid) and any(b"agent_driver.py" in part for part in cmdline(pid))
+    st["alive"] = alive
+    if st.get("running") and not alive:
+        st["running"] = False
+        st["busy"] = False
+        st["crashed"] = True
+    return st
+
+
+def text_of(content, limit):
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        text = "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+    else:
+        text = ""
+    return text if len(text) <= limit else text[:limit] + f"\n… ({len(text) - limit} more characters)"
+
+
+def tool_summary(name, inp):
+    if not isinstance(inp, dict):
+        return name, ""
+    detail = ""
+    if name == "Bash":
+        head = inp.get("description") or (inp.get("command") or "").splitlines()[0:1]
+        head = head if isinstance(head, str) else (head[0] if head else "")
+        detail = inp.get("command", "")
+    elif "file_path" in inp:
+        head = inp["file_path"]
+        detail = inp.get("content") or inp.get("new_string") or ""
+    elif "pattern" in inp:
+        head = inp["pattern"]
+    elif "prompt" in inp:
+        head = inp.get("description") or inp["prompt"][:120]
+        detail = inp["prompt"]
+    else:
+        strings = [v for v in inp.values() if isinstance(v, str)]
+        head = strings[0][:160] if strings else ""
+        detail = json.dumps(inp, indent=1)[:2000]
+    detail = detail if len(detail) <= 2000 else detail[:2000] + " …"
+    return head, detail
+
+
+def agent_events(run_dir, since):
+    """Transcript events from stream.jsonl after byte offset ``since``."""
+    path = run_dir / "agent" / "stream.jsonl"
+    if not path.exists():
+        return [], 0
+    size = path.stat().st_size
+    if since > size:
+        since = 0
+    with open(path, "rb") as fh:
+        fh.seek(since)
+        data = fh.read()
+    end = data.rfind(b"\n") + 1
+    events = []
+    for raw in data[:end].splitlines():
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        kind = ev.get("type")
+        if kind == "cognito":
+            sub = ev.get("subtype")
+            if sub in ("prompt", "user", "checkin", "wrapup", "error", "stopping"):
+                events.append({"k": sub, "t": ev.get("t"), "text": text_of(ev.get("text", ""), 60000 if sub == "prompt" else 8000)})
+            elif sub == "launch":
+                events.append({"k": "launch", "t": ev.get("t"), "resume": ev.get("resume")})
+            elif sub == "exit":
+                events.append({"k": "exit", "t": ev.get("t"), "code": ev.get("code")})
+        elif kind == "system" and ev.get("subtype") == "init":
+            events.append({"k": "init", "model": ev.get("model"), "session": ev.get("session_id"), "mode": ev.get("permissionMode")})
+        elif kind == "assistant":
+            if ev.get("parent_tool_use_id"):
+                continue
+            for block in (ev.get("message") or {}).get("content") or []:
+                if block.get("type") == "text" and block.get("text", "").strip():
+                    events.append({"k": "text", "text": block["text"]})
+                elif block.get("type") == "tool_use":
+                    head, detail = tool_summary(block.get("name", ""), block.get("input"))
+                    events.append({"k": "tool", "id": block.get("id"), "name": block.get("name"), "head": head, "detail": detail})
+        elif kind == "user":
+            if ev.get("parent_tool_use_id"):
+                continue
+            content = (ev.get("message") or {}).get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_result":
+                        events.append({
+                            "k": "tool_result", "id": block.get("tool_use_id"),
+                            "error": bool(block.get("is_error")), "text": text_of(block.get("content"), 1500),
+                        })
+        elif kind == "result":
+            events.append({
+                "k": "result", "subtype": ev.get("subtype"), "error": ev.get("is_error"),
+                "cost": ev.get("total_cost_usd"), "duration": ev.get("duration_ms"), "turns": ev.get("num_turns"),
+            })
+    return events, since + end
+
+
+def spawn_driver(run_dir, extra_args):
+    agent_dir = run_dir / "agent"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    claude = shutil.which("claude") or "claude"
+    cmd = [sys.executable, "-u", str(HERE / "agent_driver.py"), "--run-dir", str(run_dir), "--repo", str(REPO), "--claude", claude, *extra_args]
+    with open(agent_dir / "driver.log", "ab") as log:
+        subprocess.Popen(cmd, cwd=str(REPO), stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def agent_start(body):
+    run_dir = run_dir_from(body.get("dir"))
+    current = agent_state(run_dir) if run_dir.is_dir() else None
+    if current and current.get("alive"):
+        raise ValueError("an agent session is already running for this run folder")
+    model_path = (body.get("model_path") or "").strip()
+    if not model_path:
+        raise ValueError("give the model path")
+    if not Path(model_path).expanduser().exists():
+        raise ValueError(f"model file not found: {model_path}")
+    minutes = float(body.get("budget_minutes") or 0)
+    cadence = float(body.get("cadence") or 15)
+    if minutes <= 0 or cadence <= 0:
+        raise ValueError("the time budget and the cadence must be positive")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    prompt, missing = fill_template({
+        "MODEL_PATH": str(Path(model_path).expanduser()),
+        "TIME_BUDGET": human_minutes(minutes),
+        "CADENCE": f"{cadence:g}",
+        "LOG_DIR": str(run_dir),
+    })
+    if missing:
+        raise ValueError("unfilled template fields: " + ", ".join(missing))
+    guidance = (body.get("guidance") or "").strip()
+    if guidance:
+        prompt += "\n\n## Additional guidance from the operator\n" + guidance + "\n"
+    agent_dir = run_dir / "agent"
+    agent_dir.mkdir(exist_ok=True)
+    if (agent_dir / "stream.jsonl").exists():  # keep earlier sessions' transcripts
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for name in ("stream.jsonl", "state.json", "inbox.jsonl"):
+            if (agent_dir / name).exists():
+                os.replace(agent_dir / name, agent_dir / f"{stamp}-{name}")
+    (agent_dir / "prompt.md").write_text(prompt, encoding="utf-8")
+    args = [
+        "--prompt-file", str(agent_dir / "prompt.md"),
+        "--deadline", str(time.time() + minutes * 60),
+        "--budget-minutes", f"{minutes:g}",
+        "--cadence", f"{cadence:g}",
+        "--model", body.get("model") or "opus",
+        "--effort", body.get("effort") or "high",
+        "--permission-mode", body.get("permission_mode") or "auto",
+        "--model-path", model_path,
+    ]
+    if body.get("max_budget_usd"):
+        args += ["--max-budget-usd", str(float(body["max_budget_usd"]))]
+    if not body.get("nudge", True):
+        args.append("--no-nudge")
+    spawn_driver(run_dir, args)
+    return {"ok": True}
+
+
+def agent_resume(body):
+    run_dir = run_dir_from(body.get("dir"))
+    st = agent_state(run_dir)
+    if not st or not st.get("session_id"):
+        raise ValueError("no earlier session to resume in this run folder")
+    if st.get("alive"):
+        raise ValueError("the session is still running")
+    args = [
+        "--resume", st["session_id"],
+        "--deadline", str(st["deadline"]),
+        "--budget-minutes", f"{st['budget_seconds'] / 60:g}",
+        "--cadence", f"{st.get('cadence_minutes', 15):g}",
+        "--model", st.get("model") or "opus",
+        "--effort", st.get("effort") or "high",
+        "--permission-mode", st.get("permission_mode") or "auto",
+        "--model-path", st.get("model_path") or "",
+    ]
+    if not st.get("nudge", True):
+        args.append("--no-nudge")
+    spawn_driver(run_dir, args)
+    text = (body.get("text") or "").strip()
+    if text:
+        append_inbox(run_dir, text)
+    return {"ok": True}
+
+
+def append_inbox(run_dir, text):
+    with open(run_dir / "agent" / "inbox.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"text": text, "t": time.time()}) + "\n")
+
+
+def agent_message(body):
+    run_dir = run_dir_from(body.get("dir"))
+    text = (body.get("text") or "").strip()
+    if not text:
+        raise ValueError("empty message")
+    st = agent_state(run_dir)
+    if not st or not st.get("alive"):
+        raise ValueError("the agent is not running: resume the session first")
+    append_inbox(run_dir, text)
+    return {"ok": True}
+
+
+def agent_stop(body):
+    run_dir = run_dir_from(body.get("dir"))
+    st = agent_state(run_dir)
+    if not st or not st.get("alive"):
+        raise ValueError("the agent is not running")
+    os.kill(int(st["driver_pid"]), signal.SIGTERM)
+    return {"ok": True}
+
+
+def agent_preview(body):
+    run_dir = run_dir_from(body.get("dir"))
+    prompt, missing = fill_template({
+        "MODEL_PATH": (body.get("model_path") or "").strip() or None,
+        "TIME_BUDGET": human_minutes(body["budget_minutes"]) if body.get("budget_minutes") else None,
+        "CADENCE": f"{float(body['cadence']):g}" if body.get("cadence") else None,
+        "LOG_DIR": str(run_dir),
+    })
+    guidance = (body.get("guidance") or "").strip()
+    if guidance:
+        prompt += "\n\n## Additional guidance from the operator\n" + guidance + "\n"
+    return {"prompt": prompt, "missing": missing}
+
+
+# ---------------------------------------------------------------------------
+# Steering Jaddle through the inbox, starting and stopping it
+# ---------------------------------------------------------------------------
+def coerce_setting(name, value):
+    spec = LIVE.get(name)
+    if spec is None:
+        raise ValueError(f"'{name}' is not a live setting")
+    if value is None or value == "":
+        if spec["nullable"]:
+            return None
+        raise ValueError(f"'{name}' needs a value")
+    kind = spec["type"]
+    if kind == "bool":
+        if isinstance(value, bool):
+            return value
+        if str(value).lower() in ("true", "1", "on", "yes"):
+            return True
+        if str(value).lower() in ("false", "0", "off", "no"):
+            return False
+        raise ValueError(f"'{name}' takes true or false")
+    try:
+        cast = int(value) if kind == "int" else float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{name}' takes a{'n integer' if kind == 'int' else ' number'}") from None
+    if spec["min"] is not None and cast < spec["min"]:
+        raise ValueError(f"'{name}' must be at least {spec['min']}")
+    return cast
+
+
+def inbox_write(run_dir, sub, name, payload):
+    folder = run_dir / "inbox" / sub
+    if not folder.is_dir():
+        raise ValueError(f"{folder} does not exist: is this a run folder of the seed script?")
+    stamp = f"{time.time():.3f}"
+    path = folder / f"{stamp}_{name}.json"
+    tmp = folder / f".{stamp}_{name}.tmp"
+    tmp.write_text(json.dumps(payload))
+    os.replace(tmp, path)
+    return path.name
+
+
+def post_setting(body):
+    run_dir = run_dir_from(body.get("dir"))
+    name = body.get("name", "")
+    value = coerce_setting(name, body.get("value"))
+    return {"ok": True, "file": inbox_write(run_dir, "set", f"console_{name}", {name: value})}
+
+
+def post_claim(body):
+    run_dir = run_dir_from(body.get("dir"))
+    try:
+        node = int(body.get("id"))
+    except (TypeError, ValueError):
+        raise ValueError("the node id must be an integer") from None
+    if body.get("close"):
+        payload = {"id": node, "close": True}
+    else:
+        bound = num(str(body.get("bound")))
+        if bound is None:
+            raise ValueError("give a proven bound or close the node")
+        payload = {"id": node, "bound": bound}
+    return {"ok": True, "file": inbox_write(run_dir, "claims", f"console_{node}", payload)}
+
+
+def post_resend(body):
+    run_dir = run_dir_from(body.get("dir"))
+    name = os.path.basename(body.get("file", ""))
+    src = run_dir / "pool" / name
+    if not POOL_NAME.match(name) or not src.is_file():
+        raise ValueError("no such pool point")
+    dest = run_dir / "inbox" / "inc"
+    if not dest.is_dir():
+        raise ValueError("the run folder has no inbox/inc")
+    tmp = dest / f".{name}.tmp"
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dest / f"console_{name}")
+    return {"ok": True}
+
+
+def jaddle_python():
+    venv = REPO / "venv" / "bin" / "python"
+    return str(venv) if venv.exists() else sys.executable
+
+
+def jaddle_start(body):
+    run_dir = run_dir_from(body.get("dir"))
+    if any(p["role"] == "jaddle" for p in processes(run_dir)):
+        raise ValueError("Jaddle is already running in this folder")
+    seed = run_dir / "run_jaddle.py"
+    if not seed.exists():
+        model_path = (body.get("model_path") or "").strip()
+        if not model_path or not Path(model_path).expanduser().exists():
+            raise ValueError("there is no run_jaddle.py yet: give an existing model path to write it")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        seed.write_text(seed_script(str(Path(model_path).expanduser()), run_dir))
+    extra = body.get("extra") or ""
+    if extra:
+        try:
+            json.loads(extra)
+        except ValueError as exc:
+            raise ValueError(f"extra settings are not valid JSON: {exc}") from None
+    resume = "checkpoint.npz" if body.get("resume") and (run_dir / "checkpoint.npz").exists() else "-"
+    args = [jaddle_python(), "-u", "run_jaddle.py", resume] + ([extra] if extra else [])
+    n = 1
+    while (run_dir / f"jaddle_run{n}.log").exists():
+        n += 1
+    log = run_dir / f"jaddle_run{n}.log"
+    with open(log, "ab") as fh:
+        subprocess.Popen(args, cwd=str(run_dir), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    return {"ok": True, "log": log.name}
+
+
+def signal_process(body, roles=None):
+    run_dir = run_dir_from(body.get("dir"))
+    sig = {"INT": signal.SIGINT, "TERM": signal.SIGTERM}.get(body.get("sig", "INT"))
+    if sig is None:
+        raise ValueError("signal must be INT or TERM")
+    procs = processes(run_dir)
+    if roles:
+        targets = [p for p in procs if p["role"] in roles]
+    else:
+        targets = [p for p in procs if p["pid"] == body.get("pid") and p["role"] in ("worker", "jaddle")]
+    if not targets:
+        raise ValueError("no matching process of this run")
+    for p in targets:
+        os.kill(p["pid"], sig)
+    return {"ok": True, "pids": [p["pid"] for p in targets]}
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+POSTS = {
+    "/api/settings": post_setting,
+    "/api/claim": post_claim,
+    "/api/resend": post_resend,
+    "/api/jaddle/start": jaddle_start,
+    "/api/jaddle/stop": lambda b: signal_process({**b, "sig": "INT"}, roles=("jaddle",)),
+    "/api/process/signal": signal_process,
+    "/api/agent/start": agent_start,
+    "/api/agent/resume": agent_resume,
+    "/api/agent/message": agent_message,
+    "/api/agent/stop": agent_stop,
+    "/api/agent/preview": agent_preview,
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "COGNITO"
+    default_dir = None
+
+    def log_message(self, fmt, *args):  # quiet: one line per error only
+        if args and str(args[1]).startswith(("4", "5")):
+            super().log_message(fmt, *args)
+
+    # Only same-origin requests to a loopback host: a page elsewhere must not drive the agent.
+    def trusted(self, post=False):
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+        if host not in ("127.0.0.1", "localhost", "[::1]"):
+            return False
+        if post:
+            origin = self.headers.get("Origin")
+            if origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost", "::1"):
+                return False
+            if self.headers.get("X-Cognito") != "1":
+                return False
+        return True
+
+    def send_json(self, payload, code=200):
+        data = json.dumps(payload, default=str, allow_nan=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if not self.trusted():
+            return self.send_error(HTTPStatus.FORBIDDEN)
+        url = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        try:
+            if url.path == "/api/config":
+                return self.send_json({
+                    "repo": str(REPO),
+                    "default_dir": self.default_dir,
+                    "live": list(LIVE.values()),
+                    "claude": shutil.which("claude"),
+                    "numpy": np is not None,
+                })
+            if url.path == "/api/state":
+                return self.send_json(clean(state(run_dir_from(q.get("dir")))))
+            if url.path == "/api/series":
+                run_dir = run_dir_from(q.get("dir"))
+                log = pick_log(run_dir, q.get("log"))
+                if log is None:
+                    return self.send_json({"log": None, "points": [], "events": [], "legend": {}})
+                return self.send_json({"log": log.name, **SERIES.get(log)})
+            if url.path == "/api/logtail":
+                run_dir = run_dir_from(q.get("dir"))
+                log = pick_log(run_dir, q.get("log"))
+                return self.send_json({"log": log.name if log else None, "lines": log_tail(log) if log else []})
+            if url.path == "/api/agent":
+                run_dir = run_dir_from(q.get("dir"))
+                events, offset = agent_events(run_dir, int(q.get("since") or 0))
+                return self.send_json(clean({"state": agent_state(run_dir), "events": events, "offset": offset}))
+            return self.static(url.path)
+        except ValueError as exc:
+            return self.send_json({"error": str(exc)}, 400)
+
+    def static(self, path):
+        name = "index.html" if path in ("/", "") else path.lstrip("/")
+        target = (STATIC / name).resolve()
+        if STATIC not in target.parents or not target.is_file():
+            return self.send_error(HTTPStatus.NOT_FOUND)
+        data = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        if not self.trusted(post=True):
+            return self.send_error(HTTPStatus.FORBIDDEN)
+        handler = POSTS.get(urlparse(self.path).path)
+        if handler is None:
+            return self.send_error(HTTPStatus.NOT_FOUND)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            return self.send_json(clean(handler(body)))
+        except (ValueError, KeyError, OSError) as exc:
+            return self.send_json({"error": str(exc)}, 400)
+
+
+def clean(obj):
+    """JSON-safe: NaN and infinities become None."""
+    if isinstance(obj, float):
+        return finite(obj)
+    if isinstance(obj, dict):
+        return {k: clean(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [clean(v) for v in obj]
+    return obj
+
+
+def console_running(host: str, port: int) -> bool:
+    """True if a COGNITO console already answers on host:port."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/config", timeout=2) as resp:
+            return "live" in json.loads(resp.read())
+    except (OSError, ValueError):
+        return False
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--run-dir", help="run folder to open first")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--open", action="store_true", help="open the console in a web browser")
+    args = p.parse_args()
+    Handler.default_dir = str(Path(args.run_dir).expanduser().resolve()) if args.run_dir else None
+    browse_host = "127.0.0.1" if args.host in ("", "0.0.0.0", "::") else args.host
+    url = f"http://{browse_host}:{args.port}/"
+    if Handler.default_dir:
+        url += "?dir=" + quote(Handler.default_dir)
+    try:
+        httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    except OSError as exc:
+        if args.open and console_running(browse_host, args.port):
+            print(f"COGNITO console already running on http://{browse_host}:{args.port}; opening it", flush=True)
+            webbrowser.open(url)
+            return
+        sys.exit(f"cannot listen on {args.host}:{args.port}: {exc.strerror or exc} (try --port)")
+    httpd.daemon_threads = True
+    print(f"COGNITO console on http://{args.host}:{args.port}  (repository {REPO})", flush=True)
+    if args.open:
+        threading.Timer(0.3, webbrowser.open, (url,)).start()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
