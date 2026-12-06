@@ -109,8 +109,8 @@ def run_dir_from(value):
 MODEL_FILE = re.compile(r"\.(mps|lp|mof\.json)(\.(gz|bz2|xz|zst))?$", re.I)
 
 
-def complete_path(text, limit=200):
-    """Completions for a path being typed: folders, and the model files among the files."""
+def complete_path(text, dirs_only=False, limit=200):
+    """Completions for a path being typed: folders, and (unless dirs_only) the model files among the files."""
     text = os.path.expanduser(text or "")
     if not text.startswith("/"):
         return {"base": None, "entries": []}
@@ -127,7 +127,7 @@ def complete_path(text, limit=200):
                     is_dir = entry.is_dir()
                 except OSError:
                     continue
-                if is_dir or MODEL_FILE.search(name):
+                if is_dir or (not dirs_only and MODEL_FILE.search(name)):
                     found.append((not is_dir, name.lower(), name, is_dir))
     except OSError:
         return {"base": base, "entries": []}
@@ -1049,7 +1049,7 @@ class Handler(BaseHTTPRequestHandler):
                 log = pick_log(run_dir, q.get("log"))
                 return self.send_json({"log": log.name if log else None, "lines": log_tail(log) if log else []})
             if url.path == "/api/complete":
-                return self.send_json(complete_path(q.get("path", "")))
+                return self.send_json(complete_path(q.get("path", ""), dirs_only=q.get("dirs") == "1"))
             if url.path == "/api/agent":
                 run_dir = run_dir_from(q.get("dir"))
                 events, offset = agent_events(run_dir, int(q.get("since") or 0))

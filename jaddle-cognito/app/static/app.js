@@ -56,14 +56,13 @@ function setConn(ok, text) { $("conn-dot").className = "dot " + (ok ? "ok" : "ba
 // ---------- run folder ----------
 function recentDirs() { try { return JSON.parse(localStorage.getItem("cognito.dirs") || "[]"); } catch { return []; } }
 function openDir(dir) {
-  dir = dir.trim(); if (!dir) return;
+  dir = dir.trim(); if (dir.length > 1) dir = dir.replace(/\/+$/, ""); if (!dir) return;
   S.dir = dir; S.log = ""; S.live = null; S.agentOffset = 0; S.agentDir = ""; S.tools.clear();
   $("transcript").replaceChildren(); $("dir-input").value = dir;
   if (dir !== S.lastDir) $("model-path").value = "";
   S.lastDir = dir;
   const dirs = [dir, ...recentDirs().filter((d) => d !== dir)].slice(0, 12);
   localStorage.setItem("cognito.dirs", JSON.stringify(dirs));
-  $("dir-recent").replaceChildren(...dirs.map((d) => el("option", { value: d })));
   history.replaceState(null, "", "?dir=" + encodeURIComponent(dir));
   refreshAll();
 }
@@ -620,11 +619,12 @@ function setAgentHidden(hidden) {
   drawCharts();
 }
 
-// ---------- path completion (the model field) ----------
-// Lists folders and model files under what is typed. Tab completes the common
-// prefix (or takes the highlighted entry), arrows move, Enter takes, Esc closes;
-// taking a folder lists its contents.
-function pathComplete(input, list) {
+// ---------- path completion (the run folder and model fields) ----------
+// Lists folders (and, unless dirs, model files) under what is typed. Tab completes
+// the common prefix (or takes the highlighted entry), arrows move, Enter takes, Esc
+// closes; taking a folder lists its contents. With recent, an empty field lists
+// those paths, and taking one calls onPick.
+function pathComplete(input, list, { dirs = false, recent = null, onPick = null } = {}) {
   let items = [], on = -1, seq = 0, timer = 0;
   const folder = '<svg viewBox="0 0 16 16"><path d="M1.5 4.5v8h13v-6.5h-7l-1.5-1.5z"/></svg>';
   const file = '<svg viewBox="0 0 16 16"><path d="M3.5 1.5h6l3 3v10h-9z M9.5 1.5v3h3"/></svg>';
@@ -639,24 +639,29 @@ function pathComplete(input, list) {
     list.replaceChildren(...items.map((e, k) => {
       const n = el("div", { class: "ac-item" + (e.dir ? " dir" : ""), role: "option" });
       n.innerHTML = e.dir ? folder : file;
-      n.append(el("span", { class: "ac-name", text: e.name + (e.dir ? "/" : "") }));
+      n.append(el("span", { class: "ac-name", text: e.name + (e.dir && !e.final ? "/" : "") }));
       n.addEventListener("mousedown", (ev) => { ev.preventDefault(); take(k); });
       return n;
     }));
+    if (r.title) list.prepend(el("div", { class: "ac-note", text: r.title }));
     if (r.more) list.append(el("div", { class: "ac-note", text: `and ${r.more} more: type to narrow` }));
-    if (!items.length && r.base) list.append(el("div", { class: "ac-note", text: "no folders or model files here" }));
+    if (!items.length && r.base) list.append(el("div", { class: "ac-note", text: dirs ? "no folders here" : "no folders or model files here" }));
     show(document.activeElement === input && (items.length > 0 || !!r.base));
   };
   const fetchNow = async () => {
     const mine = ++seq, value = input.value;
+    if (!value.trim() && recent) {
+      const paths = recent();
+      return render({ title: paths.length ? "Recent" : "", entries: paths.map((d) => ({ path: d, name: d, dir: true, final: true })) });
+    }
     if (!/^[\/~]/.test(value)) { items = []; show(false); return; }
-    try { const r = await get("/api/complete", { path: value }); if (mine === seq) render(r); } catch { /* server away */ }
+    try { const r = await get("/api/complete", { path: value, dirs: dirs ? 1 : 0 }); if (mine === seq) render(r); } catch { /* server away */ }
   };
   const refresh = () => { clearTimeout(timer); timer = setTimeout(fetchNow, 120); };
   const take = (k) => {
     const e = items[k]; if (!e) return;
     input.value = e.path; input.dispatchEvent(new Event("change"));
-    if (e.dir) fetchNow(); else { items = []; show(false); }
+    if (e.dir && !e.final) fetchNow(); else { items = []; show(false); if (onPick) onPick(e.path); }
   };
   const common = () => {
     let p = items[0].path;
@@ -665,6 +670,7 @@ function pathComplete(input, list) {
   };
   input.addEventListener("input", refresh);
   input.addEventListener("focus", refresh);
+  if (input.form) input.form.addEventListener("submit", () => { clearTimeout(timer); seq++; items = []; show(false); });
   input.addEventListener("blur", () => { clearTimeout(timer); seq++; show(false); });
   input.addEventListener("keydown", (ev) => {
     const open = !list.hidden && items.length > 0;
@@ -693,6 +699,7 @@ async function main() {
   if (!S.config.claude) { $("a-start").disabled = $("a-join").disabled = true; $("a-hint").textContent = "The claude CLI was not found on the server's PATH."; }
   setupSettings(); setupAgent();
   pathComplete($("model-path"), $("model-ac"));
+  pathComplete($("dir-input"), $("dir-ac"), { dirs: true, recent: recentDirs, onPick: openDir });
   $("agent-hide").addEventListener("click", () => setAgentHidden(true));
   $("agent-show").addEventListener("click", () => setAgentHidden(false));
   if (localStorage.getItem("cognito.agentHidden")) setAgentHidden(true);
@@ -703,7 +710,6 @@ async function main() {
   $("table-toggle").addEventListener("click", () => { const h = $("series-table"); h.hidden = !h.hidden; $("table-toggle").textContent = h.hidden ? "Table" : "Hide table"; drawCharts(); });
   $("dir-form").addEventListener("submit", (e) => { e.preventDefault(); openDir($("dir-input").value); });
   window.addEventListener("resize", () => { clearTimeout(main.r); main.r = setTimeout(drawCharts, 150); });
-  $("dir-recent").replaceChildren(...recentDirs().map((d) => el("option", { value: d })));
   const fromUrl = new URLSearchParams(location.search).get("dir");
   const start = fromUrl || S.config.default_dir || recentDirs()[0];
   if (start) openDir(start); else { $("empty").hidden = false; setConn(true, "no run folder open"); }

@@ -15,8 +15,12 @@
   </a>
   <form id="dir-form" class="dir-form">
     <label for="dir-input">Run folder</label>
-    <input id="dir-input" list="dir-recent" spellcheck="false" placeholder="/absolute/path/to/run folder ({LOG_DIR})">
-    <datalist id="dir-recent"></datalist>
+    <span class="ac-wrap">
+      <input id="dir-input" spellcheck="false" autocomplete="off" placeholder="/absolute/path/to/run folder ({LOG_DIR})"
+             role="combobox" aria-autocomplete="list" aria-controls="dir-ac" aria-expanded="false"
+             title="The run folder. Empty: recent folders; typing a path lists its folders, and Tab completes.">
+      <div id="dir-ac" class="ac" role="listbox" hidden></div>
+    </span>
     <button type="submit" class="btn">Open</button>
   </form>
   <div class="spec-form">
