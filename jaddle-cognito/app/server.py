@@ -173,16 +173,43 @@ def fill_template(values):
 # goes idle and the driver never sends a check-in.
 PACING = """## Pacing: the COGNITO console keeps the time
 This session runs headless under the COGNITO console. Ending your turn does not end the job:
-- Start Jaddle and every worker detached (`nohup ... &`), so they keep running between your turns.
+- Start every process you launch (Jaddle, workers) detached (`nohup ... &`), so they keep running between your turns.
 - When everything is started and you have reported, **end your turn**. Don't wait inside it: no `sleep` longer than about 30 s, no `until`/`while` polling loops, no waiting on background tasks.
 - After {CADENCE} minutes of idleness the console sends you a check-in; do the check from the top of these instructions then, and end your turn again.
 - Operator messages reach you as they arrive, and when the budget is spent the console tells you to finish (section 5).
 """
 
 
-def console_prompt(body, values):
-    """Fill the template for a console-driven session, with the pacing and operator sections."""
+# Put before the prompt by "Jump in": the agent joins a Jaddle run already in progress.
+JOIN = """# You are joining a solve already in progress
+Jaddle is already running in `{LOG_DIR}`: python pid {PID}, up for {UP}, logging to `{LOG}`. The instructions below were written for a fresh solve; read them with these changes:
+- **Don't start another Jaddle**, and don't overwrite `run_jaddle.py`, `status.json`, `pool/` or the checkpoint. Section 2's bridge is already live: use it as described.
+- Before anything else, take stock: read `run_jaddle.py` (the settings in force), `status.json`, the best points in `pool/`, the end of `{LOG}`, and any scripts, logs and notes an earlier session left in the folder. Check which other processes already work on this run (`ps -eo pid,etimes,args`) and keep the useful ones.
+- Then report where the solve stands (incumbent, proven bound, gap, what is running) and carry on with sections 1, 3 and 4. Restart Jaddle from its checkpoint only when a setting that isn't live needs it, as section 4 describes.
+- Your time budget counts from now; the solve's earlier time doesn't use it up.
+
+---
+
+"""
+
+
+def jaddle_process(run_dir):
+    return next((p for p in processes(run_dir) if p["role"] == "jaddle"), None)
+
+
+def console_prompt(body, values, run_dir=None):
+    """Fill the template for a console-driven session, with the join, pacing and operator sections."""
     prompt, missing = fill_template(values)
+    if body.get("join") and run_dir is not None:
+        proc = jaddle_process(run_dir)
+        if proc is None:
+            raise ValueError("Jaddle is not running in this run folder: nothing to jump into")
+        logs = log_files(run_dir)
+        intro = JOIN
+        for key, value in (("LOG_DIR", str(run_dir)), ("PID", str(proc["pid"])),
+                           ("UP", "%d h %02d min" % divmod(proc["elapsed"] // 60, 60)), ("LOG", logs[0] if logs else "jaddle_run*.log")):
+            intro = intro.replace("{" + key + "}", value)
+        prompt = intro + prompt
     if body.get("nudge", True) and values.get("CADENCE"):
         prompt += "\n\n" + PACING.replace("{CADENCE}", values["CADENCE"])
     guidance = (body.get("guidance") or "").strip()
@@ -669,6 +696,8 @@ def agent_start(body):
     if current and current.get("alive"):
         raise ValueError("an agent session is already running for this run folder")
     model_path = (body.get("model_path") or "").strip()
+    if not model_path and body.get("join") and run_dir.is_dir():
+        model_path = model_from_seed(run_dir) or ""
     if not model_path:
         raise ValueError("give the model path")
     if not Path(model_path).expanduser().exists():
@@ -683,7 +712,7 @@ def agent_start(body):
         "TIME_BUDGET": human_minutes(minutes),
         "CADENCE": f"{cadence:g}",
         "LOG_DIR": str(run_dir),
-    })
+    }, run_dir)
     if missing:
         raise ValueError("unfilled template fields: " + ", ".join(missing))
     agent_dir = run_dir / "agent"
@@ -767,11 +796,11 @@ def agent_stop(body):
 def agent_preview(body):
     run_dir = run_dir_from(body.get("dir"))
     prompt, missing = console_prompt(body, {
-        "MODEL_PATH": (body.get("model_path") or "").strip() or None,
+        "MODEL_PATH": (body.get("model_path") or "").strip() or (model_from_seed(run_dir) if run_dir.is_dir() else None),
         "TIME_BUDGET": human_minutes(body["budget_minutes"]) if body.get("budget_minutes") else None,
         "CADENCE": f"{float(body['cadence']):g}" if body.get("cadence") else None,
         "LOG_DIR": str(run_dir),
-    })
+    }, run_dir if body.get("join") else None)
     return {"prompt": prompt, "missing": missing}
 
 

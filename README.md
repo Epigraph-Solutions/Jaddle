@@ -969,8 +969,10 @@ count. From the console you can send live settings, node claims and
 incumbents through the inbox, and start Jaddle from the seed script or stop
 it with SIGINT.
 
-**Orchestrate with Claude** fills `prompt_template.md` and runs Claude Code
-headless (`claude -p`) in the repository, with the run folder added.
+**Orchestrate** fills `prompt_template.md` and runs Claude Code headless
+(`claude -p`) in the repository, with the run folder added. **Jump in** does
+the same for a Jaddle run already going in the folder: the prompt tells the
+agent to take stock of the run and assist it instead of starting a new one.
 `agent_driver.py` keeps the session running in the background, so it
 survives restarts of the console. It forwards the messages you type to the
 agent, sends a check-in at each cadence interval when the agent goes idle,

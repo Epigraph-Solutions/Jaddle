@@ -448,6 +448,14 @@ function loadAgentPrefs() {
 
 function renderAgentForm(st) {
   if (!$("model-path").value) $("model-path").value = st.model_path || S.lastModelPath || "";
+  updateJoin();
+}
+const jaddleAlive = () => !!(S.state && S.state.processes && S.state.processes.some((p) => p.role === "jaddle"));
+function updateJoin() {
+  const ok = S.config && S.config.claude, alive = jaddleAlive();
+  $("a-join").disabled = !ok || !alive;
+  $("a-join").title = !ok ? "The claude CLI was not found on the server's PATH"
+    : alive ? "Start a Claude session that picks up the Jaddle run already going in this folder" : "Jaddle is not running in this run folder";
 }
 
 async function pollAgent() {
@@ -556,24 +564,29 @@ function markdown(src) {
 
 function setupAgent() {
   loadAgentPrefs();
-  $("agent-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const v = agentValues();
+  // join: pick up the Jaddle run already going in this folder instead of starting one.
+  const startAgent = async (join) => {
+    const v = { ...agentValues(), join };
     if (!S.dir) { toast("Open a run folder first", true); $("dir-input").focus(); return; }
-    if (!v.model_path) { toast("Give the model path in the top bar", true); $("model-path").focus(); return; }
+    if (!$("agent-form").reportValidity()) return;
+    if (join && !jaddleAlive()) { toast("Jaddle is not running in this run folder: use Run or Orchestrate", true); return; }
+    if (!v.model_path && !join) { toast("Give the model path in the top bar", true); $("model-path").focus(); return; }
     if (v.permission_mode === "bypassPermissions" && !confirm("Bypass mode runs every command without any check. Continue?")) return;
-    if (!confirm(`Start a Claude session on ${v.model_path} for ${v.budget_minutes} min?\nIt runs Claude Code headless (billed to your Claude account) until the budget is spent or you end it.`)) return;
-    saveAgentPrefs(); $("a-start").disabled = true;
+    const what = join ? "join the running Jaddle solve" : `solve ${v.model_path}`;
+    if (!confirm(`Start a Claude session to ${what} for ${v.budget_minutes} min?\nIt runs Claude Code headless (billed to your Claude account) until the budget is spent or you end it.`)) return;
+    saveAgentPrefs(); $("a-start").disabled = $("a-join").disabled = true;
     try {
       await post("/api/agent/start", v);
-      delete $("a-new").dataset.wantNew; toast("Claude is starting…");
+      delete $("a-new").dataset.wantNew; toast(join ? "Claude is jumping in…" : "Claude is starting…");
       S.agentOffset = 0; S.tools.clear(); $("transcript").replaceChildren();
       setTimeout(refreshAll, 1200);
-    } catch (x) { toast(x.message, true); } finally { $("a-start").disabled = false; }
-  });
+    } catch (x) { toast(x.message, true); } finally { $("a-start").disabled = !S.config.claude; updateJoin(); }
+  };
+  $("agent-form").addEventListener("submit", (e) => { e.preventDefault(); startAgent(false); });
+  $("a-join").addEventListener("click", () => startAgent(true));
   $("a-preview").addEventListener("click", async () => {
     try {
-      const r = await post("/api/agent/preview", agentValues());
+      const r = await post("/api/agent/preview", { ...agentValues(), join: jaddleAlive() });
       $("prompt-text").textContent = r.prompt;
       $("prompt-missing").textContent = r.missing.length ? "unfilled: " + r.missing.join(", ") : "";
       $("prompt-dialog").showModal();
@@ -610,7 +623,7 @@ function setAgentHidden(hidden) {
 // ---------- start ----------
 async function main() {
   try { S.config = await get("/api/config"); } catch (e) { setConn(false, "server unreachable"); return; }
-  if (!S.config.claude) { $("a-start").disabled = true; $("a-hint").textContent = "The claude CLI was not found on the server's PATH."; }
+  if (!S.config.claude) { $("a-start").disabled = $("a-join").disabled = true; $("a-hint").textContent = "The claude CLI was not found on the server's PATH."; }
   setupSettings(); setupAgent();
   $("agent-hide").addEventListener("click", () => setAgentHidden(true));
   $("agent-show").addEventListener("click", () => setAgentHidden(false));
