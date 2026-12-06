@@ -7,7 +7,7 @@
 <link rel="icon" href="favicon.png">
 <link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body class="agent-hidden">
 <header class="top">
   <a class="brand" href="#" title="Jaddle COGNITO: Cognition Guided Integer Optimisation">
     <img src="mark.png" alt="" class="brand-mark">
@@ -36,7 +36,7 @@
     <button type="button" class="btn btn-solid btn-run" id="run-jaddle" title="Start Jaddle in this run folder (resume and extra settings: Steer › Jaddle)">Run</button>
   </div>
   <div class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text">connecting…</span></div>
-  <button type="button" class="btn agent-show" id="agent-show" title="Show the Claude panel" hidden>
+  <button type="button" class="btn agent-show" id="agent-show" title="Show the Claude panel">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.2 6.6L21 11l-6.8 2.4L12 20l-2.2-6.6L3 11l6.8-2.4z"/></svg>
     Claude<span class="agent-show-dot" id="agent-show-dot"></span>
   </button>
