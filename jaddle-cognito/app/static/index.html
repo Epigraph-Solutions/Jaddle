@@ -19,6 +19,18 @@
     <datalist id="dir-recent"></datalist>
     <button type="submit" class="btn">Open</button>
   </form>
+  <div class="spec-form">
+    <label for="model-path">Model</label>
+    <input id="model-path" spellcheck="false" placeholder="/path/to/model.mps.gz ({MODEL_PATH})"
+           title="The MIP to solve. Jaddle uses it to write run_jaddle.py if the run folder has none; Claude gets it in the prompt.">
+  </div>
+  <div class="run-btns">
+    <button type="button" class="btn btn-solid btn-run" id="run-jaddle" title="Start Jaddle in this run folder (resume and extra settings: Steer › Jaddle)">jaddle</button>
+    <button type="button" class="btn btn-claude btn-run" id="run-claude" title="Start a Claude session orchestrating the solve (options in the Claude panel)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.2 6.6L21 11l-6.8 2.4L12 20l-2.2-6.6L3 11l6.8-2.4z"/></svg>
+      claude
+    </button>
+  </div>
   <div class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text">connecting…</span></div>
   <button type="button" class="btn agent-show" id="agent-show" title="Show the Claude panel" hidden>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.2 6.6L21 11l-6.8 2.4L12 20l-2.2-6.6L3 11l6.8-2.4z"/></svg>
@@ -106,7 +118,6 @@
           <button class="btn btn-solid" type="submit">Submit to NodeQueue</button>
         </form>
         <form id="f-jaddle" class="tab-pane form" hidden>
-          <label>Model path <input id="j-model" spellcheck="false" placeholder="used only to write run_jaddle.py if it is missing"></label>
           <label class="check"><input type="checkbox" id="j-resume"> Resume from <code>checkpoint.npz</code></label>
           <label>Extra settings (JSON) <input id="j-extra" spellcheck="false" placeholder='{"cuts": false}'></label>
           <div class="btn-row">
@@ -162,7 +173,6 @@
     </div>
 
     <form id="agent-form" class="form agent-form">
-      <label>Model path <input id="a-model-path" spellcheck="false" placeholder="/path/to/model.mps.gz" required></label>
       <div class="row2">
         <label>Time budget, min <input id="a-budget" type="number" min="1" step="1" value="240" required></label>
         <label>Report every, min <input id="a-cadence" type="number" min="1" step="1" value="15" required></label>
@@ -194,7 +204,7 @@
         <label class="check check-inline"><input type="checkbox" id="a-nudge" checked> Check in when idle</label>
       </div>
       <label>Extra guidance <textarea id="a-guidance" rows="2" placeholder="Optional: appended to the prompt"></textarea></label>
-      <p class="hint" id="a-hint">Runs <code>claude -p</code> headless in the repository, with this run folder added. The agent starts Jaddle itself from the seed script.</p>
+      <p class="hint" id="a-hint">Runs <code>claude -p</code> headless in the repository, with this run folder added. The agent starts Jaddle itself from the seed script, on the model given in the top bar.</p>
       <div class="btn-row">
         <button type="submit" class="btn btn-claude" id="a-start">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.2 6.6L21 11l-6.8 2.4L12 20l-2.2-6.6L3 11l6.8-2.4z"/></svg>

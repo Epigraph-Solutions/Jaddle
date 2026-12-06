@@ -59,6 +59,8 @@ function openDir(dir) {
   dir = dir.trim(); if (!dir) return;
   S.dir = dir; S.log = ""; S.live = null; S.agentOffset = 0; S.agentDir = ""; S.tools.clear();
   $("transcript").replaceChildren(); $("dir-input").value = dir;
+  if (dir !== S.lastDir) $("model-path").value = "";
+  S.lastDir = dir;
   const dirs = [dir, ...recentDirs().filter((d) => d !== dir)].slice(0, 12);
   localStorage.setItem("cognito.dirs", JSON.stringify(dirs));
   $("dir-recent").replaceChildren(...dirs.map((d) => el("option", { value: d })));
@@ -141,8 +143,9 @@ function renderState(st) {
   }
   $("j-resume").disabled = !st.checkpoint;
   $("j-resume").parentElement.title = st.checkpoint ? `checkpoint.npz, ${ago(st.checkpoint.t)}` : "no checkpoint.npz yet";
-  if (st.model_path && !$("j-model").value) $("j-model").value = st.model_path;
   $("j-start").disabled = alive; $("j-stop").disabled = !alive;
+  $("run-jaddle").disabled = alive;
+  $("run-jaddle").title = alive ? "Jaddle is running in this run folder" : "Start Jaddle in this run folder (resume and extra settings: Steer › Jaddle)";
   renderAgentForm(st);
 }
 
@@ -413,11 +416,13 @@ function setupSettings() {
       .then(() => { toast("Claim submitted to the NodeQueue"); pollState(); }).catch((x) => toast(x.message, true));
   });
   $("claim-close").addEventListener("change", (e) => ($("claim-bound").disabled = e.target.checked));
-  $("f-jaddle").addEventListener("submit", (e) => {
-    e.preventDefault();
-    post("/api/jaddle/start", { model_path: $("j-model").value, resume: $("j-resume").checked, extra: $("j-extra").value.trim() })
+  const startJaddle = () => {
+    if (!S.dir) { toast("Open a run folder first", true); $("dir-input").focus(); return; }
+    post("/api/jaddle/start", { model_path: $("model-path").value.trim(), resume: $("j-resume").checked, extra: $("j-extra").value.trim() })
       .then((r) => { toast(`Jaddle started, logging to ${r.log}`); S.log = ""; setTimeout(refreshAll, 1500); }).catch((x) => toast(x.message, true));
-  });
+  };
+  $("f-jaddle").addEventListener("submit", (e) => { e.preventDefault(); startJaddle(); });
+  $("run-jaddle").addEventListener("click", startJaddle);
   $("j-stop").addEventListener("click", () => {
     if (!confirm("Send SIGINT to Jaddle? It writes its checkpoint and stops.")) return;
     post("/api/jaddle/stop", {}).then(() => toast("SIGINT sent: wait for DONE in the log")).catch((x) => toast(x.message, true));
@@ -426,7 +431,7 @@ function setupSettings() {
 
 // ---------- the agent ----------
 function agentValues() {
-  return { model_path: $("a-model-path").value.trim(), budget_minutes: +$("a-budget").value, cadence: +$("a-cadence").value,
+  return { model_path: $("model-path").value.trim(), budget_minutes: +$("a-budget").value, cadence: +$("a-cadence").value,
            model: $("a-model").value, effort: $("a-effort").value, permission_mode: $("a-perm").value,
            max_budget_usd: $("a-cap").value ? +$("a-cap").value : null, nudge: $("a-nudge").checked, guidance: $("a-guidance").value };
 }
@@ -442,7 +447,7 @@ function loadAgentPrefs() {
 }
 
 function renderAgentForm(st) {
-  if (!$("a-model-path").value) $("a-model-path").value = st.model_path || S.lastModelPath || "";
+  if (!$("model-path").value) $("model-path").value = st.model_path || S.lastModelPath || "";
 }
 
 async function pollAgent() {
@@ -461,6 +466,9 @@ async function pollAgent() {
 function renderAgentState(a) {
   const pill = $("agent-pill"), run = $("agent-run"), composer = $("composer");
   const show = $("agent-show");
+  $("run-claude").disabled = !S.config.claude || !!(a && a.alive);
+  $("run-claude").title = !S.config.claude ? "The claude CLI was not found on the server's PATH"
+    : a && a.alive ? "A Claude session is already running for this run folder" : "Start a Claude session orchestrating the solve (options in the Claude panel)";
   if (!a) { show.dataset.status = ""; show.title = "Show the Claude panel"; pill.hidden = true; run.hidden = true; composer.hidden = true; $("agent-form").hidden = false; $("agent-sub").replaceChildren("Orchestrates the solve from ", el("code", { text: "prompt_template.md" })); return; }
   const status = a.alive ? (a.busy ? "working" : "idle") : (a.crashed ? "crashed" : "ended");
   pill.hidden = false; pill.className = "pill " + status;
@@ -554,6 +562,8 @@ function setupAgent() {
   $("agent-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const v = agentValues();
+    if (!S.dir) { toast("Open a run folder first", true); $("dir-input").focus(); return; }
+    if (!v.model_path) { toast("Give the model path in the top bar", true); $("model-path").focus(); return; }
     if (v.permission_mode === "bypassPermissions" && !confirm("Bypass mode runs every command without any check. Continue?")) return;
     if (!confirm(`Start a Claude session on ${v.model_path} for ${v.budget_minutes} min?\nIt runs Claude Code headless (billed to your Claude account) until the budget is spent or you end it.`)) return;
     saveAgentPrefs(); $("a-start").disabled = true;
@@ -572,12 +582,13 @@ function setupAgent() {
       $("prompt-dialog").showModal();
     } catch (x) { toast(x.message, true); }
   });
+  $("run-claude").addEventListener("click", () => $("agent-form").requestSubmit());
   $("prompt-close").addEventListener("click", () => $("prompt-dialog").close());
   $("a-stop").addEventListener("click", () => {
     if (!confirm("End the Claude session? The Jaddle run and any workers it started keep running.")) return;
     post("/api/agent/stop", {}).then(() => toast("Ending the session…")).catch((x) => toast(x.message, true));
   });
-  $("a-new").addEventListener("click", () => { $("a-new").dataset.wantNew = "1"; $("agent-form").hidden = false; $("a-model-path").focus(); });
+  $("a-new").addEventListener("click", () => { $("a-new").dataset.wantNew = "1"; $("agent-form").hidden = false; $("model-path").focus(); });
   const send = async (text) => {
     text = text.trim(); if (!text) return;
     try {
