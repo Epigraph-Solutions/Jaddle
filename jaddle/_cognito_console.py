@@ -1,9 +1,10 @@
-"""The ``jaddle-cognito`` command: open the COGNITO console in a web browser.
+"""The ``jaddle-cognito`` command: open the COGNITO console in a browser window.
 
 The console lives in the repository's ``jaddle-cognito/app/`` folder, not in the
 package, so the command works from a source checkout (``pip install -e .``).
-It starts the console's server with ``--open``, which only opens a browser tab
-if the console is already running on that port.
+It starts the console's server with ``--open``, which opens the console in a
+browser window in app mode (no tabs or address bar; see server.py). If the
+console is already running on that port, it only opens the window.
 
     jaddle-cognito [--run-dir DIR] [--port 8765] [--host 127.0.0.1]
 

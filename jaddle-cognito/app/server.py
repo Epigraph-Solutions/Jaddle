@@ -11,7 +11,10 @@ Standard library only (numpy, when importable, adds node bounds and depths).
 Usage:
     python jaddle-cognito/app/server.py [--run-dir DIR] [--port 8765] [--open]
 then open http://127.0.0.1:8765 (--open does that for you, and only opens the
-browser if the console is already running on that port).
+browser if the console is already running on that port). --open uses a
+Chromium-family browser's app mode (a window with no tabs or address bar) when
+one is installed, else a normal browser tab; set COGNITO_BROWSER to the browser
+command to choose one.
 """
 
 import argparse
@@ -1361,12 +1364,35 @@ def console_running(host: str, port: int) -> bool:
         return False
 
 
+APP_BROWSERS = (
+    "chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "brave-browser",
+    "microsoft-edge", "microsoft-edge-stable", "vivaldi", "chrome", "msedge",
+)
+
+
+def open_console(url: str) -> None:
+    """Open url in a browser's app mode (no tabs or address bar), else a normal tab."""
+    choice = os.environ.get("COGNITO_BROWSER")
+    exe = shutil.which(choice) if choice else next(filter(None, map(shutil.which, APP_BROWSERS)), None)
+    if exe:
+        try:
+            subprocess.Popen(
+                [exe, f"--app={url}"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+        except OSError:
+            pass
+    webbrowser.open(url)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--run-dir", help="run folder to open first")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
-    p.add_argument("--open", action="store_true", help="open the console in a web browser")
+    p.add_argument("--open", action="store_true", help="open the console in a browser window (app mode when possible)")
     args = p.parse_args()
     Handler.default_dir = str(Path(args.run_dir).expanduser().resolve()) if args.run_dir else None
     browse_host = "127.0.0.1" if args.host in ("", "0.0.0.0", "::") else args.host
@@ -1378,13 +1404,13 @@ def main():
     except OSError as exc:
         if args.open and console_running(browse_host, args.port):
             print(f"COGNITO console already running on http://{browse_host}:{args.port}; opening it", flush=True)
-            webbrowser.open(url)
+            open_console(url)
             return
         sys.exit(f"cannot listen on {args.host}:{args.port}: {exc.strerror or exc} (try --port)")
     httpd.daemon_threads = True
     print(f"COGNITO console on http://{args.host}:{args.port}  (repository {REPO})", flush=True)
     if args.open:
-        threading.Timer(0.3, webbrowser.open, (url,)).start()
+        threading.Timer(0.3, open_console, (url,)).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
