@@ -34,7 +34,8 @@ from pathlib import Path
 CHECK_IN = (
     "Cadence check-in from the COGNITO console: {elapsed} of the {budget} budget used, "
     "{remaining} left. Check every worker, reassess the strategy, and report progress: "
-    "incumbent, proven bound, gap, what changed and why. Then keep working."
+    "incumbent, proven bound, gap, what changed and why. Leave the workers running and "
+    "end your turn; the next check-in comes after {cadence} min of idleness."
 )
 WRAP_UP = (
     "The {budget} time budget is spent. Finish now as in section 5 of your instructions: "
@@ -166,6 +167,9 @@ class Driver:
                     self.state["cost_usd"] = self.cost_base + event["total_cost_usd"]
                 self.state["turns"] += event.get("num_turns", 0) or 0
             elif kind == "assistant":
+                # Also covers turns Claude Code starts by itself, such as when a
+                # background task finishes: no check-in may land in the middle of one.
+                self.state["busy"] = True
                 self.state["last_activity"] = time.time()
             self.save()
 
@@ -222,6 +226,7 @@ class Driver:
                     elapsed=human(now - st["started"]),
                     budget=budget,
                     remaining=human(st["deadline"] - now),
+                    cadence=f"{self.args.cadence:g}",
                 ),
                 "checkin",
             )

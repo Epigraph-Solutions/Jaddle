@@ -168,6 +168,29 @@ def fill_template(values):
     return FIELD.sub(substitute, template), sorted(missing)
 
 
+# Sent with the prompt when the console drives the session. Without it the agent
+# paces itself with sleeps and polling loops inside one endless turn, so it never
+# goes idle and the driver never sends a check-in.
+PACING = """## Pacing: the COGNITO console keeps the time
+This session runs headless under the COGNITO console. Ending your turn does not end the job:
+- Start Jaddle and every worker detached (`nohup ... &`), so they keep running between your turns.
+- When everything is started and you have reported, **end your turn**. Don't wait inside it: no `sleep` longer than about 30 s, no `until`/`while` polling loops, no waiting on background tasks.
+- After {CADENCE} minutes of idleness the console sends you a check-in; do the check from the top of these instructions then, and end your turn again.
+- Operator messages reach you as they arrive, and when the budget is spent the console tells you to finish (section 5).
+"""
+
+
+def console_prompt(body, values):
+    """Fill the template for a console-driven session, with the pacing and operator sections."""
+    prompt, missing = fill_template(values)
+    if body.get("nudge", True) and values.get("CADENCE"):
+        prompt += "\n\n" + PACING.replace("{CADENCE}", values["CADENCE"])
+    guidance = (body.get("guidance") or "").strip()
+    if guidance:
+        prompt += "\n\n## Additional guidance from the operator\n" + guidance + "\n"
+    return prompt, missing
+
+
 def seed_script(model_path, run_dir):
     filled, _ = fill_template({"MODEL_PATH": model_path, "LOG_DIR": str(run_dir), "TIME_BUDGET": "", "CADENCE": ""})
     match = re.search(r"## Seed:.*?```python\n(.*?)```", filled, re.S)
@@ -655,7 +678,7 @@ def agent_start(body):
     if minutes <= 0 or cadence <= 0:
         raise ValueError("the time budget and the cadence must be positive")
     run_dir.mkdir(parents=True, exist_ok=True)
-    prompt, missing = fill_template({
+    prompt, missing = console_prompt(body, {
         "MODEL_PATH": str(Path(model_path).expanduser()),
         "TIME_BUDGET": human_minutes(minutes),
         "CADENCE": f"{cadence:g}",
@@ -663,9 +686,6 @@ def agent_start(body):
     })
     if missing:
         raise ValueError("unfilled template fields: " + ", ".join(missing))
-    guidance = (body.get("guidance") or "").strip()
-    if guidance:
-        prompt += "\n\n## Additional guidance from the operator\n" + guidance + "\n"
     agent_dir = run_dir / "agent"
     agent_dir.mkdir(exist_ok=True)
     if (agent_dir / "stream.jsonl").exists():  # keep earlier sessions' transcripts
@@ -746,15 +766,12 @@ def agent_stop(body):
 
 def agent_preview(body):
     run_dir = run_dir_from(body.get("dir"))
-    prompt, missing = fill_template({
+    prompt, missing = console_prompt(body, {
         "MODEL_PATH": (body.get("model_path") or "").strip() or None,
         "TIME_BUDGET": human_minutes(body["budget_minutes"]) if body.get("budget_minutes") else None,
         "CADENCE": f"{float(body['cadence']):g}" if body.get("cadence") else None,
         "LOG_DIR": str(run_dir),
     })
-    guidance = (body.get("guidance") or "").strip()
-    if guidance:
-        prompt += "\n\n## Additional guidance from the operator\n" + guidance + "\n"
     return {"prompt": prompt, "missing": missing}
 
 
