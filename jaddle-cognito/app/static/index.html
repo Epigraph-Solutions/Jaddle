@@ -21,8 +21,12 @@
   </form>
   <div class="spec-form">
     <label for="model-path">Model</label>
-    <input id="model-path" spellcheck="false" placeholder="/path/to/model.mps.gz ({MODEL_PATH})"
-           title="The MIP to solve. Jaddle uses it to write run_jaddle.py if the run folder has none; Claude gets it in the prompt.">
+    <span class="ac-wrap">
+      <input id="model-path" spellcheck="false" autocomplete="off" placeholder="/path/to/model.mps.gz ({MODEL_PATH})"
+             role="combobox" aria-autocomplete="list" aria-controls="model-ac" aria-expanded="false"
+             title="The MIP to solve. Jaddle uses it to write run_jaddle.py if the run folder has none; Claude gets it in the prompt. Tab completes folders and model files.">
+      <div id="model-ac" class="ac" role="listbox" hidden></div>
+    </span>
   </div>
   <div class="run-btns">
     <button type="button" class="btn btn-solid btn-run" id="run-jaddle" title="Start Jaddle in this run folder (resume and extra settings: Steer › Jaddle)">Run</button>

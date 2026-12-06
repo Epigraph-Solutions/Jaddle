@@ -106,6 +106,41 @@ def run_dir_from(value):
     return path.resolve()
 
 
+MODEL_FILE = re.compile(r"\.(mps|lp|mof\.json)(\.(gz|bz2|xz|zst))?$", re.I)
+
+
+def complete_path(text, limit=200):
+    """Completions for a path being typed: folders, and the model files among the files."""
+    text = os.path.expanduser(text or "")
+    if not text.startswith("/"):
+        return {"base": None, "entries": []}
+    base, _, stem = text.rpartition("/")
+    base = base or "/"
+    try:
+        with os.scandir(base) as it:
+            found = []
+            for entry in it:
+                name = entry.name
+                if not name.startswith(stem) or (name.startswith(".") and not stem.startswith(".")):
+                    continue
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    continue
+                if is_dir or MODEL_FILE.search(name):
+                    found.append((not is_dir, name.lower(), name, is_dir))
+    except OSError:
+        return {"base": base, "entries": []}
+    found.sort()
+    prefix = base.rstrip("/") + "/"
+    return {
+        "base": prefix,
+        "entries": [{"path": prefix + name + ("/" if is_dir else ""), "name": name, "dir": is_dir}
+                    for _, _, name, is_dir in found[:limit]],
+        "more": max(0, len(found) - limit),
+    }
+
+
 def pid_alive(pid):
     if not pid:
         return False
@@ -1013,6 +1048,8 @@ class Handler(BaseHTTPRequestHandler):
                 run_dir = run_dir_from(q.get("dir"))
                 log = pick_log(run_dir, q.get("log"))
                 return self.send_json({"log": log.name if log else None, "lines": log_tail(log) if log else []})
+            if url.path == "/api/complete":
+                return self.send_json(complete_path(q.get("path", "")))
             if url.path == "/api/agent":
                 run_dir = run_dir_from(q.get("dir"))
                 events, offset = agent_events(run_dir, int(q.get("since") or 0))

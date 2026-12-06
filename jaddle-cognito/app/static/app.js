@@ -620,11 +620,79 @@ function setAgentHidden(hidden) {
   drawCharts();
 }
 
+// ---------- path completion (the model field) ----------
+// Lists folders and model files under what is typed. Tab completes the common
+// prefix (or takes the highlighted entry), arrows move, Enter takes, Esc closes;
+// taking a folder lists its contents.
+function pathComplete(input, list) {
+  let items = [], on = -1, seq = 0, timer = 0;
+  const folder = '<svg viewBox="0 0 16 16"><path d="M1.5 4.5v8h13v-6.5h-7l-1.5-1.5z"/></svg>';
+  const file = '<svg viewBox="0 0 16 16"><path d="M3.5 1.5h6l3 3v10h-9z M9.5 1.5v3h3"/></svg>';
+  const show = (open) => { list.hidden = !open; input.setAttribute("aria-expanded", open ? "true" : "false"); };
+  const highlight = (i) => {
+    on = i;
+    [...list.querySelectorAll(".ac-item")].forEach((n, k) => n.classList.toggle("on", k === on));
+    const n = list.querySelectorAll(".ac-item")[on]; if (n) n.scrollIntoView({ block: "nearest" });
+  };
+  const render = (r) => {
+    items = r.entries || []; on = -1;
+    list.replaceChildren(...items.map((e, k) => {
+      const n = el("div", { class: "ac-item" + (e.dir ? " dir" : ""), role: "option" });
+      n.innerHTML = e.dir ? folder : file;
+      n.append(el("span", { class: "ac-name", text: e.name + (e.dir ? "/" : "") }));
+      n.addEventListener("mousedown", (ev) => { ev.preventDefault(); take(k); });
+      return n;
+    }));
+    if (r.more) list.append(el("div", { class: "ac-note", text: `and ${r.more} more: type to narrow` }));
+    if (!items.length && r.base) list.append(el("div", { class: "ac-note", text: "no folders or model files here" }));
+    show(document.activeElement === input && (items.length > 0 || !!r.base));
+  };
+  const fetchNow = async () => {
+    const mine = ++seq, value = input.value;
+    if (!/^[\/~]/.test(value)) { items = []; show(false); return; }
+    try { const r = await get("/api/complete", { path: value }); if (mine === seq) render(r); } catch { /* server away */ }
+  };
+  const refresh = () => { clearTimeout(timer); timer = setTimeout(fetchNow, 120); };
+  const take = (k) => {
+    const e = items[k]; if (!e) return;
+    input.value = e.path; input.dispatchEvent(new Event("change"));
+    if (e.dir) fetchNow(); else { items = []; show(false); }
+  };
+  const common = () => {
+    let p = items[0].path;
+    for (const e of items) while (!e.path.startsWith(p)) p = p.slice(0, -1);
+    return p;
+  };
+  input.addEventListener("input", refresh);
+  input.addEventListener("focus", refresh);
+  input.addEventListener("blur", () => { clearTimeout(timer); seq++; show(false); });
+  input.addEventListener("keydown", (ev) => {
+    const open = !list.hidden && items.length > 0;
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      if (!open) { if (ev.key === "ArrowDown") { ev.preventDefault(); fetchNow(); } return; }
+      ev.preventDefault();
+      const d = ev.key === "ArrowDown" ? 1 : -1;
+      highlight((on + d + items.length) % items.length);
+    } else if (ev.key === "Tab" && !ev.shiftKey && open) {
+      ev.preventDefault();
+      if (on >= 0) return take(on);
+      if (items.length === 1) return take(0);
+      const p = common();
+      if (p.length > input.value.length) { input.value = p; fetchNow(); } else highlight(0);
+    } else if (ev.key === "Enter" && open && on >= 0) {
+      ev.preventDefault(); take(on);
+    } else if (ev.key === "Escape" && !list.hidden) {
+      ev.preventDefault(); show(false);
+    }
+  });
+}
+
 // ---------- start ----------
 async function main() {
   try { S.config = await get("/api/config"); } catch (e) { setConn(false, "server unreachable"); return; }
   if (!S.config.claude) { $("a-start").disabled = $("a-join").disabled = true; $("a-hint").textContent = "The claude CLI was not found on the server's PATH."; }
   setupSettings(); setupAgent();
+  pathComplete($("model-path"), $("model-ac"));
   $("agent-hide").addEventListener("click", () => setAgentHidden(true));
   $("agent-show").addEventListener("click", () => setAgentHidden(false));
   if (localStorage.getItem("cognito.agentHidden")) setAgentHidden(true);
