@@ -11481,6 +11481,27 @@ def test_search_status_snapshots_from_another_thread():
         assert key in last
 
 
+def test_search_status_publishes_live_settings():
+    mip = _tree_mip()
+    status = jm.SearchStatus(every=0.01)
+    queue = jm.SettingsQueue()
+    queue.put(mip_rel_gap=0.0, rins=False, max_nodes=500)
+    result = solve(mip, status=status, settings_queue=queue, heuristic_effort=0, tree_cuts=False)
+    assert_solved(result, mip, reference(mip))
+    last = status.snapshot()
+    settings = last["settings"]
+    assert set(settings) == set(jm.SettingsQueue.LIVE)
+    assert settings["mip_rel_gap"] == 0.0 and settings["max_nodes"] == 500
+    assert settings["rins"] is False and settings["max_seconds"] is None
+    assert settings["heuristic_effort"] == 0.0
+    # Off at the start: tree cuts cannot come on, and the reason is the queue's.
+    assert last["settings_locked"]["tree_cuts"] == "tree cuts were off at the start"
+    assert "rins" not in last["settings_locked"]  # switched off here: it can come back
+    assert last["settings_limits"]["strong_candidates"] >= settings["strong_candidates"]
+    for name, value in settings.items():
+        assert value is None or isinstance(value, (bool, int, float)), name
+
+
 def test_search_status_checks_every():
     with pytest.raises(ValueError, match="every"):
         jm.SearchStatus(every=0)

@@ -34,6 +34,10 @@
   </div>
   <div class="run-btns">
     <button type="button" class="btn btn-solid btn-run" id="run-jaddle" title="Start Jaddle in this run folder (resume and extra settings: Steer › Jaddle)">Run</button>
+    <button type="button" class="btn btn-run btn-settings" id="ss-open" title="jm.solve's settings for the next Run or Orchestrate">
+      <svg viewBox="0 0 24 24" aria-hidden="true" class="sb-icon"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+      Settings<span class="count-badge" id="ss-count" hidden></span>
+    </button>
   </div>
   <div class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text">connecting…</span></div>
   <button type="button" class="btn agent-show" id="agent-show" title="Show the Claude panel">
@@ -101,17 +105,21 @@
           <h2>Steer</h2>
           <div class="spacer"></div>
           <div class="tabs" role="tablist">
-            <button type="button" class="tab on" data-tab="setting">Live setting</button>
+            <button type="button" class="tab on" data-tab="setting">Settings</button>
             <button type="button" class="tab" data-tab="claim">Node claim</button>
             <button type="button" class="tab" data-tab="jaddle">Jaddle</button>
           </div>
         </div>
-        <form id="f-setting" autocomplete="off" class="tab-pane form">
-          <label>Setting <select id="set-name"></select></label>
-          <label id="set-value-wrap">Value <input id="set-value" autocomplete="off"></label>
-          <p class="hint" id="set-hint"></p>
-          <button class="btn btn-solid" type="submit">Send to SettingsQueue</button>
-        </form>
+        <div id="f-setting" class="tab-pane form">
+          <p class="hint">Jaddle's live settings at their current values. Change any of them in the switchboard and send them together; Jaddle applies them between batches. A setting that isn't live needs a restart from the checkpoint.</p>
+          <div class="btn-row">
+            <button type="button" class="btn btn-solid" id="sb-open">
+              <svg viewBox="0 0 24 24" aria-hidden="true" class="sb-icon"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+              Open switchboard
+            </button>
+            <span class="muted small" id="sb-summary"></span>
+          </div>
+        </div>
         <form id="f-claim" autocomplete="off" class="tab-pane form" hidden>
           <div class="row2">
             <label>Node id <input id="claim-id" inputmode="numeric" autocomplete="off"></label>
@@ -252,6 +260,42 @@
 <dialog id="prompt-dialog">
   <div class="dialog-head"><h2>Prompt</h2><span class="muted small" id="prompt-missing"></span><div class="spacer"></div><button class="btn" id="prompt-close">Close</button></div>
   <pre id="prompt-text"></pre>
+</dialog>
+<dialog id="switchboard" class="sb-dialog">
+  <div class="dialog-head">
+    <h2>Switchboard</h2><span class="muted small" id="sb-asof"></span>
+    <div class="spacer"></div>
+    <span class="sb-legend"><i class="sb-key on"></i>on or set now <i class="sb-key changed"></i>changed</span>
+    <button type="button" class="btn" id="sb-close">Close</button>
+  </div>
+  <div class="sb-body" id="sb-body"></div>
+  <div class="sb-foot">
+    <span id="sb-count" class="sb-count"></span>
+    <span id="sb-note" class="hint"></span>
+    <div class="spacer"></div>
+    <button type="button" class="btn" id="sb-reset">Reset</button>
+    <button type="button" class="btn btn-solid" id="sb-send">Send to Jaddle</button>
+  </div>
+</dialog>
+<dialog id="solve-dialog" class="sb-dialog">
+  <div class="dialog-head">
+    <h2>Solve settings</h2><span class="muted small" id="ss-source"></span>
+    <div class="spacer"></div>
+    <span class="sb-legend"><i class="sb-key on"></i>on, or set by the seed <i class="sb-key changed"></i>changed</span>
+    <button type="button" class="btn" id="ss-close">Close</button>
+  </div>
+  <div class="ss-tools">
+    <input id="ss-search" type="search" placeholder="Filter by name or description…" spellcheck="false" autocomplete="off">
+    <label class="check small"><input type="checkbox" id="ss-only"> Only those not at jm.solve's default</label>
+  </div>
+  <div class="sb-body" id="ss-body"></div>
+  <div class="sb-foot">
+    <span id="ss-total" class="sb-count"></span>
+    <span id="ss-note" class="hint"></span>
+    <div class="spacer"></div>
+    <button type="button" class="btn" id="ss-reset">Reset</button>
+    <button type="button" class="btn btn-solid" id="ss-done">Done</button>
+  </div>
 </dialog>
 <div id="toast" class="toast" hidden></div>
 <script src="app.js"></script>

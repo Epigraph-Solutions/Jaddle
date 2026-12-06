@@ -291,3 +291,52 @@ dialog::backdrop { background: rgba(21, 24, 29, 0.35); }
 dialog pre { margin: 0; padding: 16px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; overflow: auto; max-height: calc(86vh - 60px); }
 .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 9px 16px; border-radius: 8px; font-size: 13px; z-index: 50; box-shadow: 0 8px 24px rgba(0,0,0,0.2); max-width: 80vw; }
 .toast.err { background: var(--bad); }
+
+/* Switchboard: every live setting at its current value; changes are sent together. */
+.sb-icon { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.sb-icon circle { fill: #fff; }
+.sb-dialog { width: min(1180px, 95vw); }
+.sb-body { padding: 4px 18px 16px; overflow: auto; max-height: calc(86vh - 130px); }
+.sb-group h3 { margin: 16px 0 8px; }
+.sb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; }
+.sb-legend { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-3); margin-right: 8px; }
+.sb-key { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-left: 6px; }
+.sb-key.on { background: var(--jay); }
+.sb-key.changed { background: var(--orange); }
+.sw {
+  font: inherit; text-align: left; cursor: pointer; display: flex; align-items: center; gap: 10px;
+  border: 1px solid var(--line); background: #fff; border-radius: 9px; padding: 9px 11px; min-width: 0;
+}
+.sw:hover:not(:disabled) { border-color: #cfd4de; }
+.sw:disabled { cursor: not-allowed; opacity: 0.5; background: var(--line-2); }
+.sw-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.sw-name, .sb-num .sb-name { font-family: var(--mono); font-size: 12px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sw-sub, .sb-num .sb-sub { font-size: 11px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sw-toggle { flex: none; width: 34px; height: 20px; border-radius: 10px; background: #d5d9e2; position: relative; transition: background 0.15s; }
+.sw-toggle::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,0.2); transition: left 0.15s; }
+.sw.on { background: #eef4ff; border-color: #b9cff5; }
+.sw.on .sw-toggle { background: var(--jay); }
+.sw.on .sw-toggle::after { left: 16px; }
+.sw.unknown .sw-toggle { background: repeating-linear-gradient(45deg, #e3e6ec 0 4px, #f2f3f6 4px 8px); }
+.sw.changed, .sb-num.changed { box-shadow: 0 0 0 2px var(--orange); border-color: var(--orange); }
+.sw.changed.on .sw-toggle { background: var(--orange); }
+.sw.master { grid-column: 1 / -1; }
+.sb-num { border: 1px solid var(--line); background: #fff; border-radius: 9px; padding: 8px 11px; display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.sb-num.set { background: #eef4ff; border-color: #b9cff5; }
+.sb-num.locked { opacity: 0.5; background: var(--line-2); }
+.sb-num input { font-family: var(--mono); font-size: 12.5px; padding: 4px 7px; }
+.sb-num.bad input { border-color: var(--bad); outline-color: rgba(180, 35, 24, 0.25); }
+.sb-foot { display: flex; align-items: center; gap: 12px; padding: 12px 18px; border-top: 1px solid var(--line); background: #fff; }
+.sb-count { font-weight: 600; font-size: 13px; }
+
+/* Solve settings: jm.solve's settings for Run and Orchestrate, on the switchboard's tiles. */
+.btn-settings { background: #fff; color: var(--jay-deep); border: 1px solid #b9cff5; }
+.btn-settings .sb-icon circle { fill: var(--jay); }
+.btn-settings:hover { background: #eef4ff; }
+.count-badge { min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--orange); color: #fff; font-size: 11px; font-weight: 700; display: inline-grid; place-items: center; }
+.ss-tools { display: flex; align-items: center; gap: 16px; padding: 10px 18px 0; }
+.ss-tools input[type="search"] { max-width: 420px; }
+.ss-tools label { white-space: nowrap; }
+.sb-group .sb-group-count { font-weight: 500; color: var(--ink-3); text-transform: none; letter-spacing: 0; margin-left: 6px; }
+#solve-dialog { overflow: hidden; }
+#solve-dialog .sb-body { max-height: calc(86vh - 185px); }

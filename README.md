@@ -965,11 +965,18 @@ progress rows. It also shows the `status.json` diagnostics (bound holder,
 tree-loop timings, queue counters), the pool, the published nodes, the
 processes working on the run and the machine's load, with warnings for the
 cases the prompt flags, such as a long-frozen bound or a load above the core
-count. From the console you can send live settings, node claims and
-incumbents through the inbox, and start Jaddle from the seed script, stop
+count. From the console you can change live settings on a switchboard
+(every setting at its current value, as Jaddle's `status.json` reports it,
+with the changes sent together), send node claims and incumbents through
+the inbox, and start Jaddle from the seed script, stop
 it with SIGINT, or kill it from the process table. The console remembers
 nothing between visits: each time it opens it starts blank, with only the
 `--run-dir` folder, if given, opened.
+
+**Settings**, next to Run, opens a switchboard of every `jm.solve` setting
+at the run folder's seed values, grouped as the `solve` docstring describes
+them. The changes made there go to the next Run (as the seed script's extra
+settings) and Orchestrate (written into the seed script in the prompt).
 
 **Orchestrate** fills `prompt_template.md` and runs Claude Code headless
 (`claude -p`) in the repository, with the run folder added. **Jump in** does

@@ -7497,6 +7497,14 @@ def _stop_on(highs, stop):
 # (a numba separation round, a single time-limited LP) ends within its own
 # limit, normally well inside this.
 _SHUTDOWN_WAIT = 30.0
+# The same wait when the user stopped the search (SIGINT, ``request_interrupt``):
+# a job still running after it is left to end on its own. HiGHS checks its
+# interrupt callbacks between MIP nodes only, not in presolve or in the LPs its
+# MIP solver runs (in 1.16 neither the MIP nor the simplex callback stopped a
+# root LP of fastxgemm-n3r21s3t6, 154,535 rows, within 95 s), so a HiGHS job
+# there runs to its time limit. On that model ``solve`` took 31 s to return
+# after SIGINT, 10 s of them on ``feed_highs`` and 8 to 20 on the sub-MIP lane.
+_INTERRUPT_WAIT = 1.0
 
 
 def _wait_stopped(futures, name, timeout=_SHUTDOWN_WAIT):
@@ -7771,7 +7779,12 @@ class SearchStatus:
       ``"bound_unchanged_seconds"``, how long ``"bound"`` has not risen;
     * ``"time"``: where the search's time went (``time_accounting``);
     * ``"parked"``: whether the tree is parked (``park_tree``), and
-      ``"parked_seconds"``, for how long in all.
+      ``"parked_seconds"``, for how long in all;
+    * ``"settings"``: every live setting (``SettingsQueue.LIVE``) at its
+      current value (a heuristic switch: whether it runs), with
+      ``"settings_locked"``, those this run cannot turn on or change and
+      why, and ``"settings_limits"``, upper bounds on values
+      (``strong_candidates``).
 
     Reading costs the search nothing; publishing walks the open nodes once
     a snapshot."""
@@ -9748,12 +9761,12 @@ class _SubMipLane:
             x, empty, seconds = None, False, 0.0
         return kind, x, empty, seconds
 
-    def shutdown(self):
+    def shutdown(self, timeout=_SHUTDOWN_WAIT):
         """Stop: a running HiGHS search is interrupted (``_stop_on``) and
-        waited for, a queued one dropped."""
+        waited for up to ``timeout`` seconds, a queued one dropped."""
         self.stop.set()
         job, self.job = self.job, None
-        _wait_stopped([None if job is None else job[0]], "sub-MIP")
+        _wait_stopped([None if job is None else job[0]], "sub-MIP", timeout)
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -9916,9 +9929,9 @@ class _LevelLane:
             else:
                 self.tries[i] += 1
 
-    def shutdown(self):
+    def shutdown(self, timeout=_SHUTDOWN_WAIT):
         """Stop the thread: a running HiGHS search is interrupted
-        (``_stop_on``) and the thread waited for."""
+        (``_stop_on``) and the thread waited for up to ``timeout`` seconds."""
         self.stop.set()
         if self.highs is not None:
             try:
@@ -9926,9 +9939,9 @@ class _LevelLane:
             except Exception:
                 pass
         if self.thread is not None:
-            self.thread.join(timeout=_SHUTDOWN_WAIT)
+            self.thread.join(timeout=timeout)
             if self.thread.is_alive():
-                print(f"jaddle: the objective level thread still running {_SHUTDOWN_WAIT:.0f}s after the search ended")
+                print(f"jaddle: the objective level thread still running {timeout:.0f}s after the search ended")
 
 
 def exact_lane_bounds(mip, terms, box, out, children):
@@ -10257,13 +10270,13 @@ class _ExactLane:
         self.jobs = []
         return nodes
 
-    def shutdown(self):
+    def shutdown(self, timeout=_SHUTDOWN_WAIT):
         """Stop: queued jobs are dropped, running ones return at their next
-        step and are waited for (``_wait_stopped``)."""
+        step and are waited for (``_wait_stopped``, up to ``timeout``)."""
         self.stop.set()
         self.drop()
         running, self.abandoned = self.abandoned, []
-        _wait_stopped(running, "exact lane")
+        _wait_stopped(running, "exact lane", timeout)
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -10511,12 +10524,12 @@ class _ProbeLane:
         self.jobs = []
         return results, time.time() - self.started
 
-    def shutdown(self):
+    def shutdown(self, timeout=_SHUTDOWN_WAIT):
         """Stop: queued jobs are dropped, running ones stop before their
-        next column and are waited for (``_wait_stopped``)."""
+        next column and are waited for (``_wait_stopped``, up to ``timeout``)."""
         self.stop.set()
         jobs, self.jobs = self.jobs, []
-        _wait_stopped(jobs, "cutoff probing")
+        _wait_stopped(jobs, "cutoff probing", timeout)
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -10580,15 +10593,23 @@ class _HeuristicWorkers:
                 out.append((kind, result, seconds, info))
         return out
 
-    def shutdown(self):
+    def shutdown(self, timeout=None):
         """Stop every job (HiGHS within about a second, the jump within a
-        chunk) and wait for the threads. Results not yet collected are
-        dropped."""
+        chunk) and wait for the threads, at most ``timeout`` seconds in all
+        (``None``: until they end); a job still running then is left to end
+        on its own. Results not yet collected are dropped."""
         self.stop.set()
+        if timeout is None:
+            for lane in self.LANES:
+                for _, future, _ in self.jobs[lane]:
+                    future.cancel()
+                self.pools[lane].shutdown(wait=True)
+                self.jobs[lane] = []
+            return
+        futures = [future for lane in self.LANES for _, future, _ in self.jobs[lane]]
+        _wait_stopped(futures, "heuristic worker", timeout)
         for lane in self.LANES:
-            for _, future, _ in self.jobs[lane]:
-                future.cancel()
-            self.pools[lane].shutdown(wait=True)
+            self.pools[lane].shutdown(wait=False, cancel_futures=True)
             self.jobs[lane] = []
 
 
@@ -12875,6 +12896,44 @@ class _BranchAndBound:
             queue.applied.append((time.time() - self.start, name, old, value))
             if self.verbose:
                 print(f"settings_queue: {name} {old!r} -> {value!r}")
+
+    def live_settings(self):
+        """The live settings (``SettingsQueue.LIVE``) as the search runs them,
+        for ``SearchStatus``: ``(values, locked, limits)``. ``values`` maps
+        each name to its current value (``max_seconds`` counted from the
+        start; a heuristic switch, whether it runs). ``locked`` maps the
+        settings this run cannot turn on or change to why, the reasons
+        ``apply_settings_queue`` would skip them with; ``limits`` holds the
+        upper bounds a value must keep (``strong_candidates``)."""
+        values, locked = {}, {}
+        for name, (attribute, kind, _, _) in _LIVE_SETTINGS.items():
+            if name == "heuristics":
+                value = any(self.heuristic_on(each) for each in _LIVE_HEURISTICS)
+                value = value or self.gpu_jump_lane is not None
+            elif name in _LIVE_HEURISTICS:
+                value = self.heuristic_on(name)
+                if not value and not any(
+                    attribute in self.heuristics_off for attribute in _LIVE_HEURISTICS[name]
+                ):
+                    locked[name] = f"{name} was off at the start"
+            elif name == "max_seconds":
+                value = None if self.deadline is None else self.deadline - self.start
+            else:
+                value = getattr(self, attribute, None)
+            if value is not None:
+                value = kind(value)
+            values[name] = value
+        if not (self.use_tree_cuts and self.tree_cut_every):
+            locked["tree_cut_every"] = "tree cuts were off at the start"
+        if not self.use_tree_cuts:
+            locked["tree_cuts"] = "tree cuts were off at the start"
+        if not self.dual_polish_sweeps:
+            locked["dual_polish"] = "dual polish was off at the start"
+        if not self.feed_highs:
+            locked["park_tree"] = "feed_highs is off"
+        if self.gpu_jump_lane is None and (self.gpu_jump_chains < 1 or self.gpu_jump_moves < 1):
+            locked["gpu_jump"] = "gpu_jump_chains and gpu_jump_moves must be at least 1"
+        return values, locked, {"strong_candidates": int(self.strong_screen)}
 
     def heuristic_on(self, name):
         """Whether the primal heuristic ``name`` (``_LIVE_HEURISTICS``) runs:
@@ -16400,6 +16459,7 @@ class _BranchAndBound:
                 phase = "tree"
             else:
                 phase = "root"
+            settings, locked, limits = self.live_settings()
             board._publish(
                 {
                     "seconds": now - self.start,
@@ -16421,6 +16481,9 @@ class _BranchAndBound:
                     "time": self.time_accounting(),
                     "parked": self.parked,
                     "parked_seconds": self.parked_total(),
+                    "settings": settings,
+                    "settings_locked": locked,
+                    "settings_limits": limits,
                 }
             )
         finally:
@@ -22459,28 +22522,39 @@ class _BranchAndBound:
                 heartbeat.join(timeout=5.0)
             if installed:
                 signal.signal(signal.SIGINT, previous or signal.default_int_handler)
+            # Stopped by the user: wait briefly for each lane, as a job that
+            # does not answer its stop (HiGHS in presolve or an LP) would hold
+            # ``solve`` until its own time limit (``_INTERRUPT_WAIT``). Every
+            # lane is told to stop first, so their waits overlap.
+            stopped = self.interrupt.is_set()
+            wait = _INTERRUPT_WAIT if stopped else _SHUTDOWN_WAIT
             if self.highs_feed is not None:
                 self.highs_feed.cancel()
-                self.highs_feed.join()
-            if self.gpu_jump_lane is not None:
-                self.gpu_jump_lane.shutdown()
-            if self.workers is not None:
-                self.workers.shutdown()
-            if self.exact_lane is not None:
-                self.exact_lane.shutdown()
             if self.submip_lane is not None:
-                self.submip_lane.shutdown()
+                self.submip_lane.stop.set()
+            if self.workers is not None:
+                self.workers.stop.set()
+            if self.highs_feed is not None:
+                self.highs_feed.join(_INTERRUPT_WAIT if stopped else 10.0)
+            if self.gpu_jump_lane is not None:
+                self.gpu_jump_lane.shutdown(wait if stopped else None)
+            if self.workers is not None:
+                self.workers.shutdown(wait if stopped else None)
+            if self.exact_lane is not None:
+                self.exact_lane.shutdown(wait)
+            if self.submip_lane is not None:
+                self.submip_lane.shutdown(wait)
             if self.probe_lane is not None:
-                self.probe_lane.shutdown()
+                self.probe_lane.shutdown(wait)
             if self.level_lane is not None:
-                self.level_lane.shutdown()
+                self.level_lane.shutdown(wait)
             if self._cut_worker is not None:
                 # The worker's separation stops before its next point and is
                 # waited for: a numba round cannot be interrupted, and left
                 # running it held four separation threads after ``solve``.
                 self._cut_stop.set()
                 job, self._cut_job = self._cut_job, None
-                _wait_stopped([None if job is None else job[0]], "tree cut")
+                _wait_stopped([None if job is None else job[0]], "tree cut", wait)
                 self._cut_worker.shutdown(wait=False, cancel_futures=True)
             if self._device_thread is not None:
                 self._device_thread.shutdown(wait=True)

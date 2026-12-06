@@ -64,7 +64,7 @@ resume = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] != "-" else None
 extra = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
 
 iq, sq = jm.IncumbentQueue(), jm.SettingsQueue()
-st = jm.SearchStatus(every=5.0)
+st = jm.SearchStatus(every=1.0)
 nq = jm.NodeQueue(size=8, every=10.0, hold_seconds=extra.pop("hold_seconds", None))
 stop = threading.Event()
 
@@ -87,7 +87,9 @@ def claim(f):
 
 
 def bridge():
-    written = set()
+    # The inbox is checked every 0.2 s and status.json rewritten when Jaddle
+    # publishes a new snapshot, so a change is seen within about a second.
+    written, published = set(), -1
     while not stop.is_set():
         take("inbox/inc/*.npy", lambda f: iq.put(np.load(f)))
         take("inbox/set/*.json", lambda f: sq.put(**json.load(open(f))))
@@ -97,7 +99,8 @@ def bridge():
                 written.add(node["id"])
                 np.savez(f"nodes/{node['id']}.npz", **node)
         snap = st.snapshot()
-        if snap is not None:
+        if snap is not None and st.published != published:
+            published = st.published
             snap = dict(
                 snap,
                 incumbent_queue=iq.stats(),
@@ -108,7 +111,7 @@ def bridge():
             with open("status.tmp", "w") as fh:
                 json.dump(snap, fh, default=float, indent=1)
             os.replace("status.tmp", "status.json")
-        stop.wait(2.0)
+        stop.wait(0.2)
 
 
 threading.Thread(target=bridge, daemon=True).start()
@@ -145,5 +148,9 @@ if res["x"] is not None:
     np.save("final_x.npy", res["x"])
 with open("final_result.json", "w") as fh:
     json.dump({k: v for k, v in res.items() if k != "x"}, fh, default=str, indent=1)
+# Exit now: a HiGHS job that ignored the stop (one in presolve or an LP) would
+# otherwise keep the process alive until its own time limit.
+sys.stdout.flush()
+os._exit(0)
 ```
 

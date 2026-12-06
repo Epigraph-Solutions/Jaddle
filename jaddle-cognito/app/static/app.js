@@ -60,12 +60,15 @@ function openDir(dir) {
   dir = dir.trim(); if (dir.length > 1) dir = dir.replace(/\/+$/, ""); if (!dir) return;
   S.dir = dir; S.log = ""; S.live = null; S.agentOffset = 0; S.agentDir = ""; S.tools.clear();
   $("transcript").replaceChildren(); $("dir-input").value = dir;
-  if (dir !== S.lastDir) $("model-path").value = "";
+  if (dir !== S.lastDir) { $("model-path").value = ""; ssReset(); }
   S.lastDir = dir;
   const dirs = [dir, ...recentDirs().filter((d) => d !== dir)].slice(0, 12);
   S.recent = dirs;
   refreshAll();
 }
+// After something is sent to Jaddle: read the state a few times over the next
+// seconds, so the change shows as soon as the bridge and Jaddle take it.
+function pollSoon() { for (const ms of [400, 1200, 2500, 4500]) setTimeout(pollState, ms); }
 async function refreshAll() { await Promise.allSettled([pollState(), pollLive(), pollSeries(), pollLog(), pollAgent()]); }
 
 // ---------- state ----------
@@ -142,6 +145,8 @@ function renderState(st) {
   }
   $("j-resume").disabled = !st.checkpoint;
   $("j-resume").parentElement.title = st.checkpoint ? `checkpoint.npz, ${ago(st.checkpoint.t)}` : "no checkpoint.npz yet";
+  renderSettingsSummary(st);
+  if ($("switchboard").open) sbFooter();
   $("j-start").disabled = alive; $("j-stop").disabled = !alive;
   $("run-jaddle").disabled = alive;
   $("run-jaddle").title = alive ? "Jaddle is running in this run folder" : "Start Jaddle in this run folder (resume and extra settings: Steer › Jaddle)";
@@ -193,7 +198,7 @@ function renderPool(st) {
     el("td", {}, el("span", { class: "src", text: p.source, title: legend[p.source] || "external worker" })),
     el("td", { class: "muted", text: ago(p.t) }),
     el("td", { class: "act" }, el("button", { class: "btn", text: "Resend", title: "Copy to inbox/inc for the IncumbentQueue",
-      onclick: () => post("/api/resend", { file: p.file }).then(() => toast("Sent to the IncumbentQueue")).catch((e) => toast(e.message, true)) }))));
+      onclick: () => post("/api/resend", { file: p.file }).then(() => { toast("Sent to the IncumbentQueue"); pollSoon(); }).catch((e) => toast(e.message, true)) }))));
   $("pool-table").replaceChildren(el("thead", {}, head), el("tbody", {}, ...rows));
 }
 
@@ -390,38 +395,146 @@ function selectTab(name) {
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.tab === name));
   for (const n of ["setting", "claim", "jaddle"]) $("f-" + n).hidden = n !== name;
 }
-function setupSettings() {
-  const sel = $("set-name"), live = S.config.live;
-  const groups = { search: el("optgroup", { label: "Search" }), heuristic: el("optgroup", { label: "Heuristics (on/off)" }) };
-  for (const s of live) groups[s.group].append(el("option", { value: s.name, text: s.name }));
-  sel.replaceChildren(groups.search, groups.heuristic);
-  const update = () => {
-    const s = live.find((x) => x.name === sel.value); if (!s) return;
-    const wrap = $("set-value-wrap"); const old = $("set-value");
-    const input = s.type === "bool"
-      ? el("select", { id: "set-value" }, el("option", { value: "true", text: "true (on)" }), el("option", { value: "false", text: "false (off)" }))
-      : el("input", { id: "set-value", autocomplete: "off", inputmode: "decimal", placeholder: s.nullable ? "empty for none" : "" });
-    old.replaceWith(input);
-    $("set-hint").textContent = `${s.type}${s.min !== null ? `, at least ${s.min}` : ""}${s.nullable ? ", may be none" : ""}. Applied by Jaddle between batches; a setting that isn't live needs a restart from the checkpoint.`;
+// ---------- switchboard: every live setting at its current value ----------
+// Groups by what the settings do (SettingsQueue's docstring); a name missing here lands in "Other".
+const SB_GROUPS = [
+  ["Limits", ["mip_rel_gap", "mip_abs_gap", "max_nodes", "max_seconds", "verbose"]],
+  ["Heuristic pacing", ["heuristic_effort", "heuristic_every", "rins_every", "rins_seconds", "dive_every", "round_repair_every"]],
+  ["Branching", ["reliability_threshold", "strong_candidates", "strong_epochs"]],
+  ["Cuts and bounds", ["tree_cuts", "tree_cut_every", "cut_age", "dual_polish"]],
+  ["Tree and lanes", ["park_tree", "gpu_jump"]],
+];
+const SB = { base: {}, edits: {}, bad: new Set(), locked: {}, limits: {}, known: false };
+const sbFmt = (v) => v === null ? "none" : v === undefined ? "?" : typeof v === "boolean" ? (v ? "on" : "off") : String(+(+v).toPrecision(10));
+
+function openSwitchboard() {
+  const st = S.state || {}, status = st.status || null;
+  SB.base = (status && status.settings) || {};
+  SB.locked = (status && status.settings_locked) || {};
+  SB.limits = (status && status.settings_limits) || {};
+  SB.known = !!(status && status.settings);
+  SB.edits = {}; SB.bad = new Set();
+  $("sb-asof").textContent = !status ? "no status.json yet: current values unknown"
+    : !SB.known ? "this Jaddle doesn't publish its settings: current values unknown"
+    : `Jaddle's values ${st.status_age != null ? `as of ${fmtDur(st.status_age)} ago` : ""}`;
+  renderSwitchboard();
+  $("switchboard").showModal();
+}
+
+function renderSwitchboard() {
+  const live = S.config.live, byName = new Map(live.map((s) => [s.name, s])), placed = new Set();
+  const groups = SB_GROUPS.map(([title, names]) => [title, names.filter((n) => byName.has(n))]);
+  groups.forEach(([, names]) => names.forEach((n) => placed.add(n)));
+  const heur = live.filter((s) => s.group === "heuristic" && !placed.has(s.name)).map((s) => s.name);
+  heur.sort((x, y) => (x === "heuristics" ? -1 : y === "heuristics" ? 1 : 0));
+  heur.forEach((n) => placed.add(n));
+  groups.push(["Primal heuristics", heur]);
+  const rest = live.filter((s) => !placed.has(s.name)).map((s) => s.name);
+  if (rest.length) groups.push(["Other", rest]);
+  $("sb-body").replaceChildren(...groups.filter(([, n]) => n.length).map(([title, names]) =>
+    el("section", { class: "sb-group" }, el("h3", { text: title }),
+      el("div", { class: "sb-grid" }, ...names.map((n) => byName.get(n).type === "bool" ? sbSwitch(byName.get(n)) : sbNumber(byName.get(n)))))));
+  sbFooter();
+}
+
+function sbSwitch(spec) {
+  const name = spec.name, base = SB.base[name], value = name in SB.edits ? SB.edits[name] : base;
+  const changed = name in SB.edits, lock = SB.locked[name] && SB.locked[name].replace(name + " was", "was");
+  const sub = lock && base !== true ? lock : changed ? `was ${sbFmt(base)}` : base === undefined ? "current value unknown" : name === "heuristics" ? "all of them, and gpu_jump" : `${sbFmt(base)} now`;
+  const b = el("button", { type: "button", class: "sw" + (value === true ? " on" : value === undefined ? " unknown" : "") + (changed ? " changed" : "") + (name === "heuristics" ? " master" : ""),
+    role: "switch", "aria-checked": String(value === true), title: lock || "" },
+    el("span", { class: "sw-text" }, el("span", { class: "sw-name", text: name }), el("span", { class: "sw-sub", text: sub })),
+    el("span", { class: "sw-toggle" }));
+  if (lock && base !== true) b.disabled = true;
+  b.addEventListener("click", () => {
+    const next = value !== true;
+    sbSet(name, next);
+    if (name === "heuristics") {  // the master switch moves the ones it switches, so the board shows what Jaddle will run
+      for (const s of S.config.live) if (s.group === "heuristic" && s.name !== "heuristics" && !(SB.locked[s.name] && SB.base[s.name] !== true)) sbSet(s.name, next);
+    }
+    renderSwitchboard();
+  });
+  return b;
+}
+
+function sbSet(name, value) { if (SB.known && value === SB.base[name]) delete SB.edits[name]; else SB.edits[name] = value; }
+
+function sbNumber(spec) {
+  const name = spec.name, base = SB.base[name], changed = name in SB.edits;
+  const lock = SB.locked[name], max = SB.limits[name];
+  const shown = changed ? SB.edits[name] : base;
+  const input = el("input", { inputmode: "decimal", spellcheck: "false", autocomplete: "off",
+    placeholder: spec.nullable ? "none" : base === undefined ? "unknown" : "" });
+  input.value = shown === undefined || shown === null ? "" : sbFmt(shown);
+  if (lock) input.disabled = true;
+  const sub = el("span", { class: "sb-sub" });
+  const box = el("label", { class: "sb-num" }, el("span", { class: "sb-name", text: name }), input, sub);
+  const paint = () => {
+    const now = name in SB.edits, isBad = SB.bad.has(name);
+    box.className = "sb-num" + (now ? " changed" : base !== undefined && base !== null && base !== 0 && !lock ? " set" : "") + (isBad ? " bad" : "") + (lock ? " locked" : "");
+    const limits = [spec.min !== null ? `≥ ${spec.min}` : "", max !== undefined ? `≤ ${max}` : "", spec.type === "int" ? "integer" : ""].filter(Boolean).join(", ");
+    sub.textContent = lock ? lock : isBad ? `needs ${limits || "a number"}${spec.nullable ? ", or empty for none" : ""}`
+      : now ? `was ${sbFmt(base)}` : base === undefined ? (limits || "current value unknown") : `${sbFmt(base)} now${limits ? " · " + limits : ""}`;
+    box.title = lock || limits;
   };
-  sel.addEventListener("change", update); update();
-  $("f-setting").addEventListener("submit", (e) => {
-    e.preventDefault();
-    post("/api/settings", { name: sel.value, value: $("set-value").value })
-      .then(() => { toast(`${sel.value} sent to the SettingsQueue`); pollState(); }).catch((x) => toast(x.message, true));
+  input.addEventListener("input", () => {
+    const raw = input.value.trim();
+    let v = raw === "" ? null : Number(raw), ok = true;
+    if (v === null) ok = spec.nullable || (!SB.known && base === undefined);
+    else ok = isFinite(v) && (spec.type !== "int" || Number.isInteger(v)) && (spec.min === null || v >= spec.min) && (max === undefined || v <= max);
+    SB.bad.delete(name);
+    if (!ok) { SB.bad.add(name); delete SB.edits[name]; }
+    else if (raw === "" && !spec.nullable) delete SB.edits[name];  // unknown base left empty: nothing to send
+    else if (SB.known && (v === base || (v !== null && base !== null && Math.abs(v - base) <= 1e-12 * Math.max(1, Math.abs(base))))) delete SB.edits[name];
+    else SB.edits[name] = v;
+    paint(); sbFooter();
+  });
+  paint();
+  return box;
+}
+
+function sbFooter() {
+  const n = Object.keys(SB.edits).length, alive = jaddleAlive();
+  $("sb-count").textContent = n ? `${n} change${n === 1 ? "" : "s"}` : "No changes";
+  $("sb-note").textContent = SB.bad.size ? `Fix ${[...SB.bad].join(", ")} first.` : !alive ? "Jaddle is not running in this run folder." : n ? "Sent together, in one SettingsQueue.put." : "";
+  $("sb-send").disabled = !n || SB.bad.size > 0 || !alive;
+  $("sb-reset").disabled = !n && !SB.bad.size;
+}
+
+function renderSettingsSummary(st) {
+  const s = st.status || {}, applied = s.settings_applied || [], skipped = s.settings_skipped || [];
+  const parts = [];
+  if (applied.length) { const a = applied[applied.length - 1]; parts.push(`last applied: ${a[1]} ${a[2]} → ${a[3]}`); }
+  if (skipped.length) parts.push(`${skipped.length} skipped`);
+  $("sb-summary").textContent = parts.join(" · ");
+}
+
+function setupSettings() {
+  $("sb-open").addEventListener("click", () => { if (!S.dir) { toast("Open a run folder first", true); return; } openSwitchboard(); });
+  $("sb-close").addEventListener("click", () => $("switchboard").close());
+  $("sb-reset").addEventListener("click", () => { SB.edits = {}; SB.bad = new Set(); renderSwitchboard(); });
+  $("sb-send").addEventListener("click", async () => {
+    const settings = SB.edits, n = Object.keys(settings).length;
+    $("sb-send").disabled = true;
+    try {
+      const r = await post("/api/settings/batch", { settings });
+      toast(`${n} setting${n === 1 ? "" : "s"} sent to the SettingsQueue: ${Object.entries(r.sent).map(([k, v]) => `${k}=${sbFmt(v)}`).join(", ")}`);
+      $("switchboard").close(); pollSoon();
+    } catch (x) { toast(x.message, true); sbFooter(); }
   });
   $("f-claim").addEventListener("submit", (e) => {
     e.preventDefault();
     const close = $("claim-close").checked, id = $("claim-id").value;
     if (!confirm(close ? `Close node ${id}? Jaddle will not check this.` : `Claim bound ${$("claim-bound").value} for node ${id}? Jaddle will not check this.`)) return;
     post("/api/claim", { id, close, bound: $("claim-bound").value })
-      .then(() => { toast("Claim submitted to the NodeQueue"); pollState(); }).catch((x) => toast(x.message, true));
+      .then(() => { toast("Claim submitted to the NodeQueue"); pollSoon(); }).catch((x) => toast(x.message, true));
   });
   $("claim-close").addEventListener("change", (e) => ($("claim-bound").disabled = e.target.checked));
   const startJaddle = () => {
     if (!S.dir) { toast("Open a run folder first", true); $("dir-input").focus(); return; }
-    post("/api/jaddle/start", { model_path: $("model-path").value.trim(), resume: $("j-resume").checked, extra: $("j-extra").value.trim() })
-      .then((r) => { toast(`Jaddle started, logging to ${r.log}`); S.log = ""; setTimeout(refreshAll, 1500); }).catch((x) => toast(x.message, true));
+    const n = Object.keys(SS.edits).length;
+    post("/api/jaddle/start", { model_path: $("model-path").value.trim(), resume: $("j-resume").checked, extra: $("j-extra").value.trim(), solve_settings: SS.edits })
+      .then((r) => { toast(`Jaddle started${n ? ` with ${n} changed setting${n === 1 ? "" : "s"}` : ""}, logging to ${r.log}`); S.log = ""; setTimeout(refreshAll, 1500); }).catch((x) => toast(x.message, true));
   };
   $("f-jaddle").addEventListener("submit", (e) => { e.preventDefault(); startJaddle(); });
   $("run-jaddle").addEventListener("click", startJaddle);
@@ -435,7 +548,8 @@ function setupSettings() {
 function agentValues() {
   return { model_path: $("model-path").value.trim(), budget_minutes: +$("a-budget").value, cadence: +$("a-cadence").value,
            model: $("a-model").value, effort: $("a-effort").value, permission_mode: $("a-perm").value,
-           max_budget_usd: $("a-cap").value ? +$("a-cap").value : null, nudge: $("a-nudge").checked, guidance: $("a-guidance").value };
+           max_budget_usd: $("a-cap").value ? +$("a-cap").value : null, nudge: $("a-nudge").checked, guidance: $("a-guidance").value,
+           solve_settings: SS.edits };
 }
 
 function renderAgentForm(st) {
@@ -563,7 +677,8 @@ function setupAgent() {
     if (join && !jaddleAlive()) { toast("Jaddle is not running in this run folder: use Run or Orchestrate", true); return; }
     if (!v.model_path && !join) { toast("Give the model path in the top bar", true); $("model-path").focus(); return; }
     if (v.permission_mode === "bypassPermissions" && !confirm("Bypass mode runs every command without any check. Continue?")) return;
-    const what = join ? "join the running Jaddle solve" : `solve ${v.model_path}`;
+    const nSet = Object.keys(SS.edits).length;
+    const what = join ? "join the running Jaddle solve" : `solve ${v.model_path}${nSet ? ` with ${nSet} changed jm.solve setting${nSet === 1 ? "" : "s"}` : ""}`;
     if (!confirm(`Start a Claude session to ${what} for ${v.budget_minutes} min?\nIt runs Claude Code headless (billed to your Claude account) until the budget is spent or you end it.`)) return;
     $("a-start").disabled = $("a-join").disabled = true;
     try {
@@ -608,6 +723,132 @@ function setAgentHidden(hidden) {
   $("agent-show").hidden = !hidden;
   if (!hidden) { const tr = $("transcript"); tr.scrollTop = tr.scrollHeight; }
   drawCharts();
+}
+
+// ---------- solve settings: jm.solve's own, for the next Run or Orchestrate ----------
+// The page keeps the choices (SS.edits) for the open run folder only; Run passes them as the
+// seed's extra settings, Orchestrate writes them into the prompt's seed script.
+const SS = { view: null, edits: {}, bad: new Set() };
+const ssSame = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+const ssShow = (v) => v === null || v === undefined ? "none" : typeof v === "boolean" ? (v ? "on" : "off")
+  : typeof v === "string" ? JSON.stringify(v) : typeof v === "number" ? String(v) : JSON.stringify(v);
+const ssText = (v) => v === null || v === undefined ? "" : typeof v === "string" ? v : typeof v === "number" ? String(v) : JSON.stringify(v);
+function ssBase(p) { return p.name in SS.view.seed ? SS.view.seed[p.name] : p.default; }
+function ssBadge() {
+  const n = Object.keys(SS.edits).length;
+  $("ss-count").hidden = !n; $("ss-count").textContent = n;
+  $("ss-open").title = n ? `${n} jm.solve setting${n === 1 ? "" : "s"} changed for the next Run or Orchestrate` : "jm.solve's settings for the next Run or Orchestrate";
+}
+function ssReset() { SS.edits = {}; SS.bad = new Set(); ssBadge(); }
+
+async function openSolveSettings() {
+  try { SS.view = await get("/api/solve_settings", S.dir ? { dir: S.dir } : {}); } catch (x) { toast(x.message, true); return; }
+  $("ss-source").textContent = `jm.solve's ${SS.view.params.length} settings, at the values of ${SS.view.source}`;
+  renderSolveSettings();
+  $("solve-dialog").showModal();
+  $("ss-search").focus();
+}
+
+// A typed value: empty or none -> null, true/false, a number, JSON for [ { ", else the text itself.
+function ssParse(raw) {
+  raw = raw.trim();
+  if (raw === "" || /^(none|null)$/i.test(raw)) return { v: null };
+  if (/^true$/i.test(raw)) return { v: true };
+  if (/^false$/i.test(raw)) return { v: false };
+  if (/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(raw) || /^[-+]?inf(inity)?$/i.test(raw)) return { v: /inf/i.test(raw) ? null : Number(raw), inf: /inf/i.test(raw) };
+  if (/^[\[{"]/.test(raw)) { try { return { v: JSON.parse(raw) }; } catch { return { bad: "not valid JSON" }; } }
+  return { v: raw };
+}
+function ssCheck(p, v) {
+  if (v === null) return p.type === "any" || p.default === null ? null : "needs a value";
+  if (p.type === "int") return typeof v === "number" && Number.isInteger(v) ? null : "needs an integer";
+  if (p.type === "float") return typeof v === "number" ? null : "needs a number";
+  if (p.type === "str") return ["string", "boolean", "number"].includes(typeof v) ? null : "needs text, a number or true/false";
+  return null;
+}
+
+function renderSolveSettings() {
+  const q = $("ss-search").value.trim().toLowerCase(), only = $("ss-only").checked, view = SS.view;
+  const keep = (p) => (!q || p.name.toLowerCase().includes(q) || (p.doc || "").toLowerCase().includes(q))
+    && (!only || p.name in SS.edits || !ssSame(ssBase(p), p.default));
+  const groups = view.groups.map((g) => [g, view.params.filter((p) => p.group === g && keep(p))]).filter(([, ps]) => ps.length);
+  $("ss-body").replaceChildren(...(groups.length ? groups.map(([g, ps]) => el("section", { class: "sb-group" },
+    el("h3", {}, g, el("span", { class: "sb-group-count", text: String(ps.length) })),
+    el("div", { class: "sb-grid" }, ...ps.map((p) => p.type === "bool" ? ssSwitch(p) : ssField(p)))))
+    : [el("p", { class: "hint", text: "No setting matches." })]));
+  ssFooter();
+}
+
+function ssSub(p, base) {
+  const seeded = p.name in SS.view.seed && !ssSame(base, p.default);
+  if (p.name in SS.edits) return `was ${ssShow(base)}${seeded ? " (seed)" : ""}`;
+  return seeded ? `seed: ${ssShow(base)} · default ${ssShow(p.default)}` : `default ${ssShow(p.default)}`;
+}
+function ssTitle(p) { return [p.name, p.section && p.doc ? `${p.section}: ${p.doc}` : p.doc].filter(Boolean).join("\n\n"); }
+
+function ssSwitch(p) {
+  const base = ssBase(p), owned = SS.view.owned[p.name], changed = p.name in SS.edits;
+  const value = changed ? SS.edits[p.name] : base;
+  const b = el("button", { type: "button", class: "sw" + (value === true ? " on" : "") + (changed ? " changed" : ""),
+    role: "switch", "aria-checked": String(value === true), title: owned ? `${p.name}: ${owned}` : ssTitle(p) },
+    el("span", { class: "sw-text" }, el("span", { class: "sw-name", text: p.name }), el("span", { class: "sw-sub", text: owned || ssSub(p, base) })),
+    el("span", { class: "sw-toggle" }));
+  if (owned) b.disabled = true;
+  b.addEventListener("click", () => {
+    const next = value !== true;
+    if (ssSame(next, base)) delete SS.edits[p.name]; else SS.edits[p.name] = next;
+    ssBadge(); renderSolveSettings();
+  });
+  return b;
+}
+
+function ssField(p) {
+  const base = ssBase(p), owned = SS.view.owned[p.name];
+  const input = el("input", { spellcheck: "false", autocomplete: "off", placeholder: base === null ? "none" : "" });
+  input.value = ssText(p.name in SS.edits ? SS.edits[p.name] : base);
+  if (owned) input.disabled = true;
+  const sub = el("span", { class: "sb-sub" });
+  const box = el("label", { class: "sb-num", title: owned ? `${p.name}: ${owned}` : ssTitle(p) }, el("span", { class: "sb-name", text: p.name }), input, sub);
+  const paint = (err) => {
+    const changed = p.name in SS.edits, seeded = p.name in SS.view.seed && !ssSame(base, p.default);
+    box.className = "sb-num" + (changed ? " changed" : seeded ? " set" : "") + (err ? " bad" : "") + (owned ? " locked" : "");
+    sub.textContent = owned || err || ssSub(p, base);
+  };
+  input.addEventListener("blur", () => { if (!input.value.trim() && !(p.name in SS.edits)) input.value = ssText(base); });
+  input.addEventListener("input", () => {
+    // Emptied: back to its current value, unless it takes none.
+    if (!input.value.trim() && base !== null && p.type !== "any") {
+      SS.bad.delete(p.name); delete SS.edits[p.name]; paint(""); ssBadge(); ssFooter(); return;
+    }
+    const r = ssParse(input.value);
+    const err = r.bad || (r.inf ? "use none for no limit" : ssCheck(p, r.v));
+    SS.bad.delete(p.name);
+    if (err) { SS.bad.add(p.name); delete SS.edits[p.name]; }
+    else if (ssSame(r.v, base)) delete SS.edits[p.name];
+    else SS.edits[p.name] = r.v;
+    paint(err); ssBadge(); ssFooter();
+  });
+  paint(SS.bad.has(p.name) ? "fix this value" : "");
+  return box;
+}
+
+function ssFooter() {
+  const n = Object.keys(SS.edits).length;
+  $("ss-total").textContent = n ? `${n} change${n === 1 ? "" : "s"}` : "No changes";
+  $("ss-note").textContent = SS.bad.size ? `Fix ${[...SS.bad].join(", ")}: those values are not kept.`
+    : n ? "Used by the next Run (as the seed's extra settings) and Orchestrate (written into the prompt's seed script)." : "";
+  $("ss-reset").disabled = !n && !SS.bad.size;
+}
+
+function setupSolveSettings() {
+  $("ss-open").addEventListener("click", openSolveSettings);
+  $("ss-close").addEventListener("click", () => $("solve-dialog").close());
+  $("ss-done").addEventListener("click", () => $("solve-dialog").close());
+  $("ss-reset").addEventListener("click", () => { ssReset(); renderSolveSettings(); });
+  let timer = 0;
+  $("ss-search").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(renderSolveSettings, 120); });
+  $("ss-only").addEventListener("change", renderSolveSettings);
+  ssBadge();
 }
 
 // ---------- path completion (the run folder and model fields) ----------
@@ -694,7 +935,7 @@ async function main() {
   if (location.search) history.replaceState(null, "", location.pathname);
   try { S.config = await get("/api/config"); } catch (e) { setConn(false, "server unreachable"); return; }
   if (!S.config.claude) { $("a-start").disabled = $("a-join").disabled = true; $("a-hint").textContent = "The claude CLI was not found on the server's PATH."; }
-  setupSettings(); setupAgent();
+  setupSettings(); setupAgent(); setupSolveSettings();
   pathComplete($("model-path"), $("model-ac"));
   pathComplete($("dir-input"), $("dir-ac"), { dirs: true, recent: recentDirs, onPick: openDir });
   $("agent-hide").addEventListener("click", () => setAgentHidden(true));

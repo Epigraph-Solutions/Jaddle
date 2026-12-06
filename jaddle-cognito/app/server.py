@@ -189,6 +189,230 @@ def live_settings():
 LIVE = {s["name"]: s for s in live_settings()}
 
 
+# ---------------------------------------------------------------------------
+# jm.solve's own settings: the Settings switchboard, used by Run and Orchestrate
+# ---------------------------------------------------------------------------
+# The docstring's sections, folded into the switchboard's groups.
+SOLVE_GROUPS = {
+    "Limits and output": ("General", "Limits, queues and output"),
+    "Root and presolve": ("Root", "Symmetry", "Restarts", "Coefficient tightening", "Probing",
+                          "Iterative refinement", "Starting solution"),
+    "Cuts": ("Root cuts", "Tree cuts", "In-out separation", "Cut pool propagation"),
+    "Tree and nodes": ("Lean tree", "Nodes", "Node LPs", "Batched nodes", "Node selection", "Bounds from duals",
+                       "Conflicts", "Objective propagation", "Integral objective", "Objective-aware propagation",
+                       "More from the incumbent", "Branching on implied integers", "The support gate",
+                       "Node crossover"),
+    "Branching": ("Branching",),
+    "Device and precision": ("Device", "Precision"),
+    "Exact nodes": ("Exact nodes",),
+}
+SOLVE_GROUP_ORDER = [*SOLVE_GROUPS, "HiGHS alongside", "Primal heuristics", "Other"]
+# Settings the docstring first mentions in passing, placed by hand.
+SOLVE_GROUP_PINS = {
+    **dict.fromkeys(("mip_rel_gap", "mip_abs_gap", "max_nodes", "max_seconds", "primal_target", "verbose",
+                     "log_every_seconds", "memory_limit", "max_open_nodes"), "Limits and output"),
+    **dict.fromkeys(("feed_highs", "park_tree", "highs_feed_options", "highs_options"), "HiGHS alongside"),
+    **dict.fromkeys(("gpu_jump", "gpu_jump_chains", "gpu_jump_moves", "parallel_heuristics", "jump_threads"),
+                    "Primal heuristics"),
+}
+# Settings the seed script owns: the switchboard shows them locked.
+SEED_OWNED = {
+    "model": "set from the Model field",
+    "presolve": "stays False: the queues and the incumbent callback need the model's own columns",
+    "checkpoint": "the seed writes checkpoint.npz",
+    "resume_from": "the seed's first argument (Steer › Jaddle: resume from checkpoint.npz)",
+    "mip_start": "an array: send a starting point through inbox/inc instead",
+    "incumbent_callback": "the seed's bridge: writes pool/",
+    "incumbent_queue": "the seed's bridge: inbox/inc",
+    "settings_queue": "the seed's bridge: inbox/set",
+    "status": "the seed's bridge: status.json",
+    "node_queue": "the seed's bridge: nodes/ and inbox/claims",
+}
+
+
+def _literal(node, constants):
+    try:
+        return True, ast.literal_eval(node)
+    except ValueError:
+        if isinstance(node, ast.Name) and node.id in constants:
+            return True, constants[node.id]
+        return False, None
+
+
+def solve_params():
+    """jm.solve's settings, read from jaddle_mip.py without importing it: name, default, type,
+    group and the docstring's sentence on it."""
+    try:
+        tree = ast.parse(MIP_SOURCE.read_text())
+    except (OSError, SyntaxError):
+        return []
+    constants = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            ok, value = _literal(node.value, {})
+            if ok:
+                constants[node.targets[0].id] = value
+    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "solve"), None)
+    if fn is None:
+        return []
+    doc = ast.get_docstring(fn) or ""
+    sections, title, lines = [], "General", []
+    for line in doc.splitlines():
+        m = re.match(r"\* \*\*(.+?)\*\*", line)
+        if m:
+            sections.append((title, lines))
+            title, lines = m.group(1).rstrip("."), [line[2:]]
+        elif line and not line.startswith((" ", "*")) and title != "General":
+            sections.append((title, lines))
+            title, lines = "Limits, queues and output", [line]
+        else:
+            lines.append(line)
+    sections.append((title, lines))
+    texts = [(t, " ".join(x.strip() for x in ls), ls[0] if ls else "") for t, ls in sections]
+    group_of = {sec: g for g, secs in SOLVE_GROUPS.items() for sec in secs}
+    args = fn.args.args
+    defaults = [None] * (len(args) - len(fn.args.defaults)) + list(fn.args.defaults)
+    out = []
+    for arg, node in zip(args, defaults):
+        name = arg.arg
+        ok, default = (True, None) if node is None else _literal(node, constants)
+        if isinstance(default, tuple):
+            default = list(default)
+        kind = ("bool" if isinstance(default, bool) else "int" if isinstance(default, int)
+                else "float" if isinstance(default, float) else "str" if isinstance(default, str) else "any")
+        # Its section: the one whose heading names it, else the limits paragraph, else the first
+        # that mentions it.
+        tag = f"``{name}``"
+        hits = [(t, text) for t, text, head in texts if tag in text]
+        pick = (next(((t, x) for t, x, head in texts if tag in head), None)
+                or next(((t, x) for t, x in hits if t == "Limits, queues and output"), None)
+                or (hits[0] if hits else None))
+        section, sentence = None, ""
+        if pick:
+            section, text = pick
+            i = text.find(tag)
+            before = text.rfind(". ", 0, i)
+            start = before + 2 if before >= 0 else 0
+            end = text.find(". ", i)
+            sentence = text[start:end + 1 if end >= 0 else len(text)].replace("``", "").replace("**", "")
+            if len(sentence) > 420:
+                sentence = sentence[:417] + "…"
+        if name in SOLVE_GROUP_PINS:
+            group = SOLVE_GROUP_PINS[name]
+        elif section in group_of:
+            group = group_of[section]
+        elif section is not None and section != "General":
+            group = "Primal heuristics"
+        elif "cut" in name or "separation" in name or name.startswith(("mir", "implied_integer")):
+            group = "Cuts"
+        elif any(k in name for k in ("dive", "jump", "crossover", "submip", "rounding")):
+            group = "Primal heuristics"
+        elif name.startswith("exact"):
+            group = "Exact nodes"
+        elif "strong" in name or "plunge" in name:
+            group = "Branching"
+        elif "tolerance" in name or name.startswith("log_"):
+            group = "Limits and output"
+        else:
+            group = "Other"
+        out.append({"name": name, "default": default if ok else None, "known": ok, "type": kind,
+                    "group": group, "section": section, "doc": sentence})
+    return out
+
+
+SOLVE = {p["name"]: p for p in solve_params()}
+
+
+def seed_settings(seed_text):
+    """The literal entries of the seed's ``settings = dict(...)``, and the names set there otherwise."""
+    try:
+        tree = ast.parse(seed_text)
+    except SyntaxError:
+        return {}, set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1 and getattr(node.targets[0], "id", None) == "settings"
+                and isinstance(node.value, ast.Call) and getattr(node.value.func, "id", None) == "dict"):
+            values, other = {}, set()
+            for kw in node.value.keywords:
+                try:
+                    values[kw.arg] = ast.literal_eval(kw.value)
+                except ValueError:
+                    other.add(kw.arg)
+            return values, other
+    return {}, set()
+
+
+def solve_settings_view(run_dir):
+    """What the Settings switchboard shows: every jm.solve setting, the run folder's seed values
+    (its run_jaddle.py, or the template's seed for a new folder) and the ones the seed owns."""
+    seed_file = run_dir / "run_jaddle.py" if run_dir else None
+    if seed_file is not None and seed_file.exists():
+        text, source = seed_file.read_text(), "run_jaddle.py"
+    else:
+        text, source = seed_script("MODEL", run_dir or Path("/")), "the prompt's seed script"
+    values, other = seed_settings(text)
+    owned = dict(SEED_OWNED)
+    for name in other:
+        owned.setdefault(name, "set by the seed script")
+    return {"params": list(SOLVE.values()), "groups": SOLVE_GROUP_ORDER, "seed": values,
+            "owned": owned, "source": source}
+
+
+def check_solve_settings(settings):
+    """The switchboard's choices, checked against jm.solve's settings: a dict of name -> value."""
+    if not settings:
+        return {}
+    if not isinstance(settings, dict):
+        raise ValueError("solve settings must be an object")
+    out = {}
+    for name, value in settings.items():
+        spec = SOLVE.get(name)
+        if spec is None:
+            raise ValueError(f"'{name}' is not a setting of jm.solve")
+        if name in SEED_OWNED:
+            raise ValueError(f"'{name}' is set by the seed script: {SEED_OWNED[name]}")
+        kind = spec["type"]
+        if value is not None:
+            if kind == "bool" and not isinstance(value, bool):
+                raise ValueError(f"'{name}' takes true or false")
+            if kind == "int" and (isinstance(value, bool) or not isinstance(value, int)):
+                raise ValueError(f"'{name}' takes an integer")
+            if kind == "float" and (isinstance(value, bool) or not isinstance(value, (int, float))):
+                raise ValueError(f"'{name}' takes a number")
+        out[name] = value
+    return out
+
+
+def bake_seed(seed_text, settings):
+    """The seed script with ``settings`` written into its ``settings = dict(...)``: an entry it
+    has gets the new value, the others go at the end, marked as the console's."""
+    if not settings:
+        return seed_text
+    lines = seed_text.split("\n")
+    try:
+        start = lines.index("settings = dict(")
+        end = lines.index(")", start)
+    except ValueError:
+        raise RuntimeError("could not find settings = dict( in the seed script") from None
+    added = []
+    for name, value in settings.items():
+        entry = f"    {name}={value!r},"
+        for i in range(start + 1, end):
+            if re.match(rf"    {re.escape(name)}=", lines[i]) and lines[i].rstrip().endswith((",", ")")):
+                comment = lines[i].split("  # ", 1)
+                lines[i] = entry + "  # set in the COGNITO console" + (f" (was {comment[0].strip().split('=', 1)[1].rstrip(',')})" if comment else "")
+                break
+        else:
+            added.append(entry + "  # set in the COGNITO console")
+    lines[end:end] = added
+    return "\n".join(lines)
+
+
+SOLVE_NOTE = """## Solve settings chosen by the operator
+These settings were chosen in the COGNITO console and are already in the seed script's `settings = dict(...)` in section 2 (marked `# set in the COGNITO console`): {LIST}. Keep them for the first run; change one only with evidence that it hurts, and say so in your report.
+"""
+
+
 def fill_template(values):
     template = TEMPLATE.read_text(encoding="utf-8")
     missing = set()
@@ -233,8 +457,17 @@ def jaddle_process(run_dir):
 
 
 def console_prompt(body, values, run_dir=None):
-    """Fill the template for a console-driven session, with the join, pacing and operator sections."""
+    """Fill the template for a console-driven session, with the join, pacing and operator sections,
+    and the Settings switchboard's choices in the seed script."""
     prompt, missing = fill_template(values)
+    chosen = {} if body.get("join") else check_solve_settings(body.get("solve_settings"))
+    if chosen:
+        match = re.search(r"(## Seed:.*?```python\n)(.*?)(```)", prompt, re.S)
+        if not match:
+            raise RuntimeError("could not find the seed script in prompt_template.md")
+        prompt = prompt[:match.start(2)] + bake_seed(match.group(2), chosen) + prompt[match.end(2):]
+        listed = ", ".join(f"`{k}={v!r}`" for k, v in chosen.items())
+        prompt += "\n\n" + SOLVE_NOTE.replace("{LIST}", listed)
     if body.get("join") and run_dir is not None:
         proc = jaddle_process(run_dir)
         if proc is None:
@@ -887,6 +1120,18 @@ def post_setting(body):
     return {"ok": True, "file": inbox_write(run_dir, "set", f"console_{name}", {name: value})}
 
 
+def post_settings(body):
+    """Several live settings in one inbox file, one SettingsQueue.put (the switchboard).
+    "heuristics" goes first, so switching all off and then some back on works."""
+    run_dir = run_dir_from(body.get("dir"))
+    settings = body.get("settings")
+    if not isinstance(settings, dict) or not settings:
+        raise ValueError("no settings to send")
+    names = sorted(settings, key=lambda n: n != "heuristics")
+    payload = {name: coerce_setting(name, settings[name]) for name in names}
+    return {"ok": True, "file": inbox_write(run_dir, "set", "console_switchboard", payload), "sent": payload}
+
+
 def post_claim(body):
     run_dir = run_dir_from(body.get("dir"))
     try:
@@ -927,19 +1172,27 @@ def jaddle_start(body):
     run_dir = run_dir_from(body.get("dir"))
     if any(p["role"] == "jaddle" for p in processes(run_dir)):
         raise ValueError("Jaddle is already running in this folder")
+    chosen = check_solve_settings(body.get("solve_settings"))
     seed = run_dir / "run_jaddle.py"
     if not seed.exists():
         model_path = (body.get("model_path") or "").strip()
         if not model_path or not Path(model_path).expanduser().exists():
             raise ValueError("there is no run_jaddle.py yet: give an existing model path to write it")
         run_dir.mkdir(parents=True, exist_ok=True)
-        seed.write_text(seed_script(str(Path(model_path).expanduser()), run_dir))
+        seed.write_text(bake_seed(seed_script(str(Path(model_path).expanduser()), run_dir), chosen))
+    # The Settings switchboard's choices go in as the seed's extra settings (so they hold for an
+    # existing run_jaddle.py and on resume); the Jaddle tab's JSON field has the last word.
     extra = body.get("extra") or ""
+    merged = dict(chosen)
     if extra:
         try:
-            json.loads(extra)
+            typed = json.loads(extra)
         except ValueError as exc:
             raise ValueError(f"extra settings are not valid JSON: {exc}") from None
+        if not isinstance(typed, dict):
+            raise ValueError("extra settings must be a JSON object")
+        merged.update(typed)
+    extra = json.dumps(merged) if merged else ""
     resume = "checkpoint.npz" if body.get("resume") and (run_dir / "checkpoint.npz").exists() else "-"
     args = [jaddle_python(), "-u", "run_jaddle.py", resume] + ([extra] if extra else [])
     n = 1
@@ -973,6 +1226,7 @@ def signal_process(body, roles=None):
 # ---------------------------------------------------------------------------
 POSTS = {
     "/api/settings": post_setting,
+    "/api/settings/batch": post_settings,
     "/api/claim": post_claim,
     "/api/resend": post_resend,
     "/api/jaddle/start": jaddle_start,
@@ -1048,6 +1302,8 @@ class Handler(BaseHTTPRequestHandler):
                 run_dir = run_dir_from(q.get("dir"))
                 log = pick_log(run_dir, q.get("log"))
                 return self.send_json({"log": log.name if log else None, "lines": log_tail(log) if log else []})
+            if url.path == "/api/solve_settings":
+                return self.send_json(clean(solve_settings_view(run_dir_from(q["dir"]) if q.get("dir") else None)))
             if url.path == "/api/complete":
                 return self.send_json(complete_path(q.get("path", ""), dirs_only=q.get("dirs") == "1"))
             if url.path == "/api/agent":
