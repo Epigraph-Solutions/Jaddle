@@ -953,9 +953,9 @@ def jaddle_start(body):
 
 def signal_process(body, roles=None):
     run_dir = run_dir_from(body.get("dir"))
-    sig = {"INT": signal.SIGINT, "TERM": signal.SIGTERM}.get(body.get("sig", "INT"))
+    sig = {"INT": signal.SIGINT, "TERM": signal.SIGTERM, "KILL": signal.SIGKILL}.get(body.get("sig", "INT"))
     if sig is None:
-        raise ValueError("signal must be INT or TERM")
+        raise ValueError("signal must be INT, TERM or KILL")
     procs = processes(run_dir)
     if roles:
         targets = [p for p in procs if p["role"] in roles]

@@ -966,8 +966,10 @@ tree-loop timings, queue counters), the pool, the published nodes, the
 processes working on the run and the machine's load, with warnings for the
 cases the prompt flags, such as a long-frozen bound or a load above the core
 count. From the console you can send live settings, node claims and
-incumbents through the inbox, and start Jaddle from the seed script or stop
-it with SIGINT.
+incumbents through the inbox, and start Jaddle from the seed script, stop
+it with SIGINT, or kill it from the process table. The console remembers
+nothing between visits: each time it opens it starts blank, with only the
+`--run-dir` folder, if given, opened.
 
 **Orchestrate** fills `prompt_template.md` and runs Claude Code headless
 (`claude -p`) in the repository, with the run folder added. **Jump in** does

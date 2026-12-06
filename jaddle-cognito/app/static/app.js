@@ -54,7 +54,8 @@ async function post(path, body) {
 function setConn(ok, text) { $("conn-dot").className = "dot " + (ok ? "ok" : "bad"); $("conn-text").textContent = text; }
 
 // ---------- run folder ----------
-function recentDirs() { try { return JSON.parse(localStorage.getItem("cognito.dirs") || "[]"); } catch { return []; } }
+// The console keeps no UI state between visits: recent folders last only as long as the page.
+const recentDirs = () => S.recent || [];
 function openDir(dir) {
   dir = dir.trim(); if (dir.length > 1) dir = dir.replace(/\/+$/, ""); if (!dir) return;
   S.dir = dir; S.log = ""; S.live = null; S.agentOffset = 0; S.agentDir = ""; S.tools.clear();
@@ -62,8 +63,7 @@ function openDir(dir) {
   if (dir !== S.lastDir) $("model-path").value = "";
   S.lastDir = dir;
   const dirs = [dir, ...recentDirs().filter((d) => d !== dir)].slice(0, 12);
-  localStorage.setItem("cognito.dirs", JSON.stringify(dirs));
-  history.replaceState(null, "", "?dir=" + encodeURIComponent(dir));
+  S.recent = dirs;
   refreshAll();
 }
 async function refreshAll() { await Promise.allSettled([pollState(), pollLive(), pollSeries(), pollLog(), pollAgent()]); }
@@ -222,7 +222,10 @@ function renderProcesses(st) {
     el("td", { class: "num", text: fmtDur(p.elapsed) }), el("td", { class: "args", text: p.args }),
     el("td", { class: "act" }, p.role === "worker" ? el("button", { class: "btn btn-danger", text: "Stop", onclick: () => {
       if (confirm(`Send SIGTERM to ${p.pid}?\n${p.args.slice(0, 200)}`))
-        post("/api/process/signal", { pid: p.pid, sig: "TERM" }).then(() => toast(`SIGTERM sent to ${p.pid}`)).catch((e) => toast(e.message, true)); } }) : null)));
+        post("/api/process/signal", { pid: p.pid, sig: "TERM" }).then(() => toast(`SIGTERM sent to ${p.pid}`)).catch((e) => toast(e.message, true)); } })
+      : p.role === "jaddle" ? el("button", { class: "btn btn-danger", text: "Kill", title: "SIGKILL: ends Jaddle at once, without a checkpoint", onclick: () => {
+      if (confirm(`Kill Jaddle (pid ${p.pid}) with SIGKILL?\nIt stops at once and writes no checkpoint or result; work since the last checkpoint is lost. Stop (SIGINT) in Steer › Jaddle shuts it down cleanly.`))
+        post("/api/process/signal", { pid: p.pid, sig: "KILL" }).then(() => { toast(`Jaddle (pid ${p.pid}) killed`); setTimeout(pollState, 800); }).catch((e) => toast(e.message, true)); } }) : null)));
   $("proc-table").replaceChildren(el("thead", {}, head), el("tbody", {}, ...(rows.length ? rows : [el("tr", {}, el("td", { colspan: 7, class: "muted", text: "No processes are working on this run." }))])));
 }
 
@@ -434,19 +437,9 @@ function agentValues() {
            model: $("a-model").value, effort: $("a-effort").value, permission_mode: $("a-perm").value,
            max_budget_usd: $("a-cap").value ? +$("a-cap").value : null, nudge: $("a-nudge").checked, guidance: $("a-guidance").value };
 }
-function saveAgentPrefs() { const v = agentValues(); delete v.guidance; localStorage.setItem("cognito.agent", JSON.stringify(v)); }
-function loadAgentPrefs() {
-  let v = {}; try { v = JSON.parse(localStorage.getItem("cognito.agent") || "{}"); } catch { /* none */ }
-  if (v.budget_minutes) $("a-budget").value = v.budget_minutes;
-  if (v.cadence) $("a-cadence").value = v.cadence;
-  for (const [k, id] of [["model", "a-model"], ["effort", "a-effort"], ["permission_mode", "a-perm"]]) if (v[k]) $(id).value = v[k];
-  if (v.max_budget_usd) $("a-cap").value = v.max_budget_usd;
-  if (v.nudge === false) $("a-nudge").checked = false;
-  S.lastModelPath = v.model_path || "";
-}
 
 function renderAgentForm(st) {
-  if (!$("model-path").value) $("model-path").value = st.model_path || S.lastModelPath || "";
+  if (!$("model-path").value) $("model-path").value = st.model_path || "";
   updateJoin();
 }
 const jaddleAlive = () => !!(S.state && S.state.processes && S.state.processes.some((p) => p.role === "jaddle"));
@@ -562,7 +555,6 @@ function markdown(src) {
 }
 
 function setupAgent() {
-  loadAgentPrefs();
   // join: pick up the Jaddle run already going in this folder instead of starting one.
   const startAgent = async (join) => {
     const v = { ...agentValues(), join };
@@ -573,7 +565,7 @@ function setupAgent() {
     if (v.permission_mode === "bypassPermissions" && !confirm("Bypass mode runs every command without any check. Continue?")) return;
     const what = join ? "join the running Jaddle solve" : `solve ${v.model_path}`;
     if (!confirm(`Start a Claude session to ${what} for ${v.budget_minutes} min?\nIt runs Claude Code headless (billed to your Claude account) until the budget is spent or you end it.`)) return;
-    saveAgentPrefs(); $("a-start").disabled = $("a-join").disabled = true;
+    $("a-start").disabled = $("a-join").disabled = true;
     try {
       await post("/api/agent/start", v);
       delete $("a-new").dataset.wantNew; toast(join ? "Claude is jumping in…" : "Claude is starting…");
@@ -614,7 +606,6 @@ function setupAgent() {
 function setAgentHidden(hidden) {
   document.body.classList.toggle("agent-hidden", hidden);
   $("agent-show").hidden = !hidden;
-  localStorage.setItem("cognito.agentHidden", hidden ? "1" : "");
   if (!hidden) { const tr = $("transcript"); tr.scrollTop = tr.scrollHeight; }
   drawCharts();
 }
@@ -695,6 +686,12 @@ function pathComplete(input, list, { dirs = false, recent = null, onPick = null 
 
 // ---------- start ----------
 async function main() {
+  // Start blank: drop what earlier versions stored, and undo the browser's restoring of field values on reload.
+  for (const k of Object.keys(localStorage)) if (k.startsWith("cognito.")) localStorage.removeItem(k);
+  document.querySelectorAll("form").forEach((f) => f.reset());
+  $("model-path").value = "";
+  const fromUrl = new URLSearchParams(location.search).get("dir");
+  if (location.search) history.replaceState(null, "", location.pathname);
   try { S.config = await get("/api/config"); } catch (e) { setConn(false, "server unreachable"); return; }
   if (!S.config.claude) { $("a-start").disabled = $("a-join").disabled = true; $("a-hint").textContent = "The claude CLI was not found on the server's PATH."; }
   setupSettings(); setupAgent();
@@ -702,7 +699,6 @@ async function main() {
   pathComplete($("dir-input"), $("dir-ac"), { dirs: true, recent: recentDirs, onPick: openDir });
   $("agent-hide").addEventListener("click", () => setAgentHidden(true));
   $("agent-show").addEventListener("click", () => setAgentHidden(false));
-  if (localStorage.getItem("cognito.agentHidden")) setAgentHidden(true);
   document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => selectTab(t.dataset.tab)));
   document.querySelectorAll(".seg-btn").forEach((b) => b.addEventListener("click", () => {
     S.range = b.dataset.range; document.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("on", x === b)); drawCharts(); }));
@@ -710,8 +706,7 @@ async function main() {
   $("table-toggle").addEventListener("click", () => { const h = $("series-table"); h.hidden = !h.hidden; $("table-toggle").textContent = h.hidden ? "Table" : "Hide table"; drawCharts(); });
   $("dir-form").addEventListener("submit", (e) => { e.preventDefault(); openDir($("dir-input").value); });
   window.addEventListener("resize", () => { clearTimeout(main.r); main.r = setTimeout(drawCharts, 150); });
-  const fromUrl = new URLSearchParams(location.search).get("dir");
-  const start = fromUrl || S.config.default_dir || recentDirs()[0];
+  const start = fromUrl || S.config.default_dir;
   if (start) openDir(start); else { $("empty").hidden = false; setConn(true, "no run folder open"); }
   setInterval(pollState, 3000); setInterval(pollLive, 1000); setInterval(pollSeries, 5000); setInterval(pollLog, 4000); setInterval(pollAgent, 2000);
 }

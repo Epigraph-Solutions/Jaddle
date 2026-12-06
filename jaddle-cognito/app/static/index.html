@@ -13,7 +13,7 @@
     <img src="mark.png" alt="" class="brand-mark">
     <span class="brand-text"><span class="brand-jaddle">Jaddle</span><span class="brand-cognito">COGNITO</span></span>
   </a>
-  <form id="dir-form" class="dir-form">
+  <form id="dir-form" autocomplete="off" class="dir-form">
     <label for="dir-input">Run folder</label>
     <span class="ac-wrap">
       <input id="dir-input" spellcheck="false" autocomplete="off" placeholder="/absolute/path/to/run folder ({LOG_DIR})"
@@ -106,13 +106,13 @@
             <button type="button" class="tab" data-tab="jaddle">Jaddle</button>
           </div>
         </div>
-        <form id="f-setting" class="tab-pane form">
+        <form id="f-setting" autocomplete="off" class="tab-pane form">
           <label>Setting <select id="set-name"></select></label>
           <label id="set-value-wrap">Value <input id="set-value" autocomplete="off"></label>
           <p class="hint" id="set-hint"></p>
           <button class="btn btn-solid" type="submit">Send to SettingsQueue</button>
         </form>
-        <form id="f-claim" class="tab-pane form" hidden>
+        <form id="f-claim" autocomplete="off" class="tab-pane form" hidden>
           <div class="row2">
             <label>Node id <input id="claim-id" inputmode="numeric" autocomplete="off"></label>
             <label>Proven bound <input id="claim-bound" autocomplete="off"></label>
@@ -121,7 +121,7 @@
           <p class="hint">Jaddle trusts claims without checking them. Claim only HiGHS's <code>mip_dual_bound</code> or a proven optimum.</p>
           <button class="btn btn-solid" type="submit">Submit to NodeQueue</button>
         </form>
-        <form id="f-jaddle" class="tab-pane form" hidden>
+        <form id="f-jaddle" autocomplete="off" class="tab-pane form" hidden>
           <label class="check"><input type="checkbox" id="j-resume"> Resume from <code>checkpoint.npz</code></label>
           <label>Extra settings (JSON) <input id="j-extra" spellcheck="false" placeholder='{"cuts": false}'></label>
           <div class="btn-row">
@@ -176,7 +176,7 @@
       </button>
     </div>
 
-    <form id="agent-form" class="form agent-form">
+    <form id="agent-form" autocomplete="off" class="form agent-form">
       <div class="row2">
         <label>Time budget, min <input id="a-budget" type="number" min="1" step="1" value="240" required></label>
         <label>Report every, min <input id="a-cadence" type="number" min="1" step="1" value="15" required></label>
@@ -236,7 +236,7 @@
 
     <div class="transcript" id="transcript"></div>
 
-    <form id="composer" class="composer" hidden>
+    <form id="composer" autocomplete="off" class="composer" hidden>
       <div class="chips">
         <button type="button" class="chip" data-say="Report progress now: incumbent, proven bound, gap, what changed and why. Then keep working.">Progress report</button>
         <button type="button" class="chip" data-say="Wrap up now as in section 5: stop the solve cleanly and give the final report.">Wrap up now</button>
