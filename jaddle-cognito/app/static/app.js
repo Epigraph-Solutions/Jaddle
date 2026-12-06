@@ -3,7 +3,7 @@
 // or the agent is inserted as text (or through the escaping markdown renderer).
 
 const $ = (id) => document.getElementById(id);
-const S = { dir: "", config: null, state: null, series: null, range: "focus", log: "",
+const S = { dir: "", config: null, state: null, live: null, series: null, range: "focus", log: "",
             agentOffset: 0, agentDir: "", tools: new Map(), timers: [] };
 
 // ---------- formatting ----------
@@ -57,7 +57,7 @@ function setConn(ok, text) { $("conn-dot").className = "dot " + (ok ? "ok" : "ba
 function recentDirs() { try { return JSON.parse(localStorage.getItem("cognito.dirs") || "[]"); } catch { return []; } }
 function openDir(dir) {
   dir = dir.trim(); if (!dir) return;
-  S.dir = dir; S.log = ""; S.agentOffset = 0; S.agentDir = ""; S.tools.clear();
+  S.dir = dir; S.log = ""; S.live = null; S.agentOffset = 0; S.agentDir = ""; S.tools.clear();
   $("transcript").replaceChildren(); $("dir-input").value = dir;
   const dirs = [dir, ...recentDirs().filter((d) => d !== dir)].slice(0, 12);
   localStorage.setItem("cognito.dirs", JSON.stringify(dirs));
@@ -65,7 +65,7 @@ function openDir(dir) {
   history.replaceState(null, "", "?dir=" + encodeURIComponent(dir));
   refreshAll();
 }
-async function refreshAll() { await Promise.allSettled([pollState(), pollSeries(), pollLog(), pollAgent()]); }
+async function refreshAll() { await Promise.allSettled([pollState(), pollLive(), pollSeries(), pollLog(), pollAgent()]); }
 
 // ---------- state ----------
 async function pollState() {
@@ -77,6 +77,52 @@ async function pollState() {
   } catch (e) { setConn(false, e.message); }
 }
 
+// ---------- headline numbers ----------
+// status.json is published every few seconds; the log gains a progress row about once a
+// second. While Jaddle runs and the log is the newer of the two, the tiles show its row.
+async function pollLive() {
+  if (!S.dir) return;
+  const dir = S.dir;
+  try { const live = await get("/api/live", { dir }); if (dir === S.dir) { S.live = live; renderKpis(); } } catch { /* shown by pollState */ }
+}
+
+function renderKpis() {
+  const st = S.state;
+  if (!st || !st.exists) return;
+  const s = st.status || {}, f = st.final || {}, holder = s.bound_holder || {};
+  const alive = st.processes.some((p) => p.role === "jaddle");
+  // Once Jaddle has stopped, its final result (written after the last snapshot) is the last word.
+  const fin = !alive && st.final_current ? f : {};
+  const lv = S.live, row = lv && lv.row;
+  const fromLog = !!(alive && row && lv.mtime && (lv.status_mtime === null || lv.mtime >= lv.status_mtime));
+  const pick = (logValue, statusValue) => (fromLog && logValue !== null && logValue !== undefined ? logValue : statusValue);
+  const inc = pick(row && row[2], fin.objective ?? s.objective ?? f.objective), bound = pick(row && row[1], fin.bound ?? s.bound ?? f.bound);
+  const gap = fin.gap ?? s.gap;
+  const gapPct = pick(row && row[3], gap !== undefined && gap !== null ? gap * 100 : null);
+  const nodes = pick(row && row[4], fin.nodes ?? s.nodes), open = pick(row && row[5], s.open_nodes), secs = pick(row && row[0], s.seconds);
+  // The bound's age: Jaddle's own count, carried forward by the solve time since the snapshot,
+  // unless the log saw the bound move after the snapshot.
+  let frozen = s.bound_unchanged_seconds;
+  if (fromLog && s.seconds !== undefined) {
+    frozen = lv.bound_since !== null && lv.bound_since > s.seconds ? row[0] - lv.bound_since
+      : frozen !== undefined && frozen !== null ? frozen + Math.max(0, row[0] - s.seconds) : frozen;
+  }
+  $("k-inc").textContent = fmtNum(inc);
+  $("k-inc-sub").textContent = s.incumbents !== undefined ? `${s.incumbents} incumbents · ${st.minimise ? "minimise" : "maximise"}` : "";
+  $("k-bound").textContent = fmtNum(bound);
+  $("k-bound-sub").textContent = holder.source ? `held by ${holder.source}${holder.node !== null && holder.node !== undefined ? " node " + holder.node : ""}` : "";
+  $("k-gap").textContent = fmtPct(gapPct);
+  $("k-gap-sub").textContent = inc !== undefined && bound !== undefined && inc !== null && bound !== null ? "abs " + fmtNum(Math.abs(inc - bound), 4) : "";
+  $("k-nodes").textContent = fmtInt(nodes);
+  $("k-nodes-sub").textContent = open !== undefined && open !== null ? `${fmtInt(open)} open · ${(s.nodes_per_second ?? 0).toFixed(2)}/s` : "";
+  $("k-frozen").textContent = fmtDur(frozen);
+  $("k-frozen-sub").textContent = holder.held_nodes !== undefined ? `holder kept ${fmtDur(holder.held_seconds)}` : "";
+  $("k-run").textContent = fmtDur(secs);
+  const fresh = fromLog ? lv.mtime : (st.status_age !== null ? Date.now() / 1000 - st.status_age : null);
+  $("k-run-sub").textContent = fin.status ? `${fin.status} · final result`
+    : `${alive ? "running" : (s.status || s.phase || "stopped")} · ${fromLog ? "log" : "status"} ${fresh ? ago(fresh) : "—"}`;
+}
+
 function renderState(st) {
   const exists = st.exists, hasStatus = exists && st.status;
   $("empty").hidden = !!hasStatus;
@@ -84,22 +130,8 @@ function renderState(st) {
     hasStatus ? "" : "No status.json here yet. Start Jaddle or let Claude orchestrate the solve.";
   $("kpis").hidden = $("bounds-card").hidden = !hasStatus && !(exists && st.logs.length);
   if (!exists) { renderAgentForm(st); return; }
-  const s = st.status || {}, f = st.final || {};
-  const inc = s.objective ?? f.objective, bound = s.bound ?? f.bound;
-  $("k-inc").textContent = fmtNum(inc);
-  $("k-inc-sub").textContent = s.incumbents !== undefined ? `${s.incumbents} incumbents · ${st.minimise ? "minimise" : "maximise"}` : "";
-  $("k-bound").textContent = fmtNum(bound);
-  const holder = s.bound_holder || {};
-  $("k-bound-sub").textContent = holder.source ? `held by ${holder.source}${holder.node !== null && holder.node !== undefined ? " node " + holder.node : ""}` : "";
-  $("k-gap").textContent = s.gap !== undefined && s.gap !== null ? fmtPct(s.gap * 100) : "—";
-  $("k-gap-sub").textContent = inc !== undefined && bound !== undefined && inc !== null && bound !== null ? "abs " + fmtNum(Math.abs(inc - bound), 4) : "";
-  $("k-nodes").textContent = fmtInt(s.nodes);
-  $("k-nodes-sub").textContent = s.open_nodes !== undefined ? `${fmtInt(s.open_nodes)} open · ${(s.nodes_per_second ?? 0).toFixed(2)}/s` : "";
-  $("k-frozen").textContent = fmtDur(s.bound_unchanged_seconds);
-  $("k-frozen-sub").textContent = holder.held_nodes !== undefined ? `holder kept ${fmtDur(holder.held_seconds)}` : "";
-  const alive = st.processes.some((p) => p.role === "jaddle");
-  $("k-run").textContent = fmtDur(s.seconds);
-  $("k-run-sub").textContent = `${alive ? "running" : (s.status || s.phase || "stopped")} · status ${st.status_age !== null ? ago(Date.now() / 1000 - st.status_age) : "—"}`;
+  const s = st.status || {}, alive = st.processes.some((p) => p.role === "jaddle");
+  renderKpis();
 
   // alerts
   $("alerts").replaceChildren(...st.alerts.map((a) => el("div", { class: "alert " + a.level }, icon(a.level), el("span", { text: a.text }))));
@@ -595,6 +627,6 @@ async function main() {
   const fromUrl = new URLSearchParams(location.search).get("dir");
   const start = fromUrl || S.config.default_dir || recentDirs()[0];
   if (start) openDir(start); else { $("empty").hidden = false; setConn(true, "no run folder open"); }
-  setInterval(pollState, 3000); setInterval(pollSeries, 5000); setInterval(pollLog, 4000); setInterval(pollAgent, 2000);
+  setInterval(pollState, 3000); setInterval(pollLive, 1000); setInterval(pollSeries, 5000); setInterval(pollLog, 4000); setInterval(pollAgent, 2000);
 }
 main();
