@@ -10310,6 +10310,7 @@ def test_solve_defaults_to_float64():
 class _FakeFeed:
     def __init__(self, bound):
         self.value, self.finished, self.status = bound, False, None
+        self.contradiction = None
 
     def bound(self):
         return self.value
