@@ -68,23 +68,26 @@
     <div class="card" id="bounds-card">
       <div class="card-head">
         <h2>Bounds</h2>
-        <div class="legend" id="legend">
-          <span><i class="line-key key-inc"></i>Incumbent</span>
-          <span><i class="line-key key-bound"></i>Proven bound</span>
-          <span><i class="dot-key"></i>New incumbent</span>
+        <div class="legend" id="legend" title="Click to show or hide">
+          <button type="button" class="lg" data-series="inc"><i class="line-key key-inc"></i>Incumbent</button>
+          <button type="button" class="lg" data-series="bound"><i class="line-key key-bound"></i>Proven bound</button>
+          <button type="button" class="lg" data-series="gap"><i class="band-key"></i>Gap band</button>
+          <button type="button" class="lg" data-series="ev"><i class="dot-key"></i>New incumbent</button>
+          <span class="lg static"><i class="highs-key"></i>Bound from HiGHS</span>
         </div>
         <div class="spacer"></div>
-        <div class="seg" role="group" aria-label="Vertical range">
-          <button type="button" class="seg-btn on" data-range="focus">Focus</button>
-          <button type="button" class="seg-btn" data-range="all">All</button>
-        </div>
+        <button type="button" class="btn-link" id="zoom-reset" hidden>Reset zoom</button>
+        <span class="muted small zoom-hint" title="Wheel: zoom time · Shift+wheel: zoom values · Drag: box zoom · Shift/Alt+drag: pan · Double-click: reset">Scroll / drag to zoom</span>
         <select id="log-select" class="small-select" title="Log file"></select>
         <button type="button" class="btn-link" id="table-toggle">Table</button>
       </div>
       <div class="chart-wrap" id="chart-wrap">
+        <div id="chart-stats" class="chart-stats"></div>
         <svg id="chart-bounds" class="chart" role="img" aria-label="Incumbent and proven bound over time"></svg>
         <div class="chart-sub">Gap, % (log scale)</div>
         <svg id="chart-gap" class="chart chart-small" role="img" aria-label="Relative gap over time"></svg>
+        <div class="chart-sub"><i class="line-key key-nodes"></i> Nodes explored (left axis) &nbsp; <i class="line-key key-open"></i> Open nodes (right axis)</div>
+        <svg id="chart-nodes" class="chart chart-small" role="img" aria-label="Nodes explored and open over time"></svg>
         <div id="tooltip" class="tooltip" hidden></div>
       </div>
       <div id="series-table" class="table-scroll" hidden></div>

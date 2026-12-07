@@ -3,7 +3,7 @@
 // or the agent is inserted as text (or through the escaping markdown renderer).
 
 const $ = (id) => document.getElementById(id);
-const S = { dir: "", config: null, state: null, live: null, series: null, range: "focus", log: "",
+const S = { dir: "", config: null, state: null, live: null, series: null, log: "",
             agentOffset: 0, agentDir: "", tools: new Map(), timers: [] };
 
 // ---------- formatting ----------
@@ -166,7 +166,11 @@ function renderTree(s) {
   $("tree-phase").textContent = [s.phase, s.status].filter(Boolean).join(" · ");
   const h = s.bound_holder || {}, iq = s.incumbent_queue || {}, nq = s.node_queue || {};
   const rows = [
-    ["Bound holder", h.source ? `${h.source}${h.node != null ? ` · node ${h.node}` : ""}${h.depth != null ? ` · depth ${h.depth}` : ""}${h.pushes != null ? ` · pushes ${h.pushes}` : ""}` : "—"],
+    ["Bound holder", h.source ? [h.source,
+      h.node && h.node.id != null ? `node ${h.node.id}` : null,
+      h.node && h.node.depth != null ? `depth ${h.node.depth}` : null,
+      h.node && h.node.pushes != null ? `pushes ${h.node.pushes}` : null,
+      h.held_seconds ? `held ${fmtDur(h.held_seconds)}` : null].filter(Boolean).join(" · ") : "—"],
     ["Search bound", fmtNum(s.search_bound)],
     ["Parked", s.parked ? `yes (${fmtDur(s.parked_seconds)})` : "no"],
     ["Device wait share", s.time && s.time.device_wait_share != null ? fmtPct(s.time.device_wait_share * 100) : "—"],
@@ -247,9 +251,13 @@ function renderInbox(inbox) {
 }
 
 // ---------- charts ----------
+// Three charts share one time axis: bounds, gap (log) and nodes. Zoom with the wheel (time
+// around the cursor; Shift+wheel zooms the bounds value axis), drag a box on the bounds chart
+// to zoom into it, drag on the gap or nodes chart to pick a time span, Shift+drag (or Alt+drag) to pan,
+// double-click or "Reset zoom" to see everything again. While zoomed out the view follows the run.
 async function pollSeries() {
   if (!S.dir) return;
-  try { S.series = await get("/api/series", { dir: S.dir, log: S.log }); drawCharts(); } catch { /* shown by pollState */ }
+  try { S.series = await get("/api/series", { dir: S.dir, log: S.log }); if (!S.drag) drawCharts(); } catch { /* shown by pollState */ }
 }
 
 const NS = "http://www.w3.org/2000/svg";
@@ -259,117 +267,277 @@ function niceTicks(lo, hi, n = 5) {
   const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => span / s <= n) || 10 * mag;
   const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-12; v += step) out.push(+v.toPrecision(12)); return out;
 }
-function timeTicks(tmax, n = 6) {
-  const steps = [10, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 28800];
-  const step = steps.find((s) => tmax / s <= n) || 86400; const out = [];
-  for (let v = 0; v <= tmax; v += step) out.push(v); return out;
+function timeTicks(t0, t1, n = 7) {
+  const steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 28800, 86400];
+  const step = steps.find((s) => (t1 - t0) / s <= n) || 86400; const out = [];
+  for (let v = Math.ceil(t0 / step) * step; v <= t1 + 1e-9; v += step) out.push(+v.toPrecision(12)); return out;
 }
-const M = { l: 92, r: 14, t: 10, b: 22 };
+const fmtTick = (s) => (s % 1 ? s.toFixed(1) + "s" : fmtClock(s));
+const M = { l: 92, r: 96, t: 10, b: 22 };
+const EV_COLORS = ["#e8730c", "#0f9d74", "#c2185b", "#7b5cd6", "#2a8fbd", "#9a6b00", "#d94e3a", "#4a7f2c"];
+const evColor = (src) => { const keys = Object.keys((S.series && S.series.legend) || {}).sort();
+  let i = keys.indexOf(src); if (i < 0) i = [...src].reduce((a, c) => a + c.charCodeAt(0), 0); return EV_COLORS[i % EV_COLORS.length]; };
+S.view = null;   // {t0, t1, y0, y1}: null fields follow the data
+S.hide = new Set();
 
 function drawCharts() {
-  const sr = S.series, svgB = $("chart-bounds"), svgG = $("chart-gap");
-  svgB.replaceChildren(); svgG.replaceChildren();
+  const sr = S.series, svgB = $("chart-bounds"), svgG = $("chart-gap"), svgN = $("chart-nodes");
+  for (const s of [svgB, svgG, svgN]) s.replaceChildren();
   const pts = (sr && sr.points) || [];
   renderSeriesTable(pts);
-  const W = svgB.clientWidth || 800, H = svgB.clientHeight || 280, HG = svgG.clientHeight || 110;
+  $("zoom-reset").hidden = !S.view;
+  const W = svgB.clientWidth || 800, H = svgB.clientHeight || 300, HG = svgG.clientHeight || 120, HN = svgN.clientHeight || 120;
   if (pts.length < 2) {
     svgB.append(svgEl("text", { x: W / 2, y: H / 2, "text-anchor": "middle", class: "empty-text" }));
     svgB.lastChild.textContent = sr && sr.log ? "Waiting for progress rows in the log…" : "No jaddle_run*.log in this folder yet.";
+    $("chart-stats").replaceChildren();
     return;
   }
-  const tmax = Math.max(pts[pts.length - 1][0], 1);
-  const x = (t) => M.l + (W - M.l - M.r) * t / tmax;
-
-  // y range: focus on the final gap, or everything finite
+  const tEnd = Math.max(pts[pts.length - 1][0], 1);
+  const v = S.view || {};
+  const t0 = v.t0 ?? 0, t1 = v.t1 ?? tEnd;
+  const pw = W - M.l - M.r;
+  const x = (t) => M.l + pw * (t - t0) / (t1 - t0);
+  const tAt = (px) => t0 + (px - M.l) / pw * (t1 - t0);
+  // rows in view, plus the one before (step lines carry it in) and after
+  let i0 = pts.findIndex((p) => p[0] >= t0); if (i0 < 0) i0 = pts.length - 1; i0 = Math.max(0, i0 - 1);
+  let i1 = pts.findIndex((p) => p[0] > t1); if (i1 < 0) i1 = pts.length - 1;
+  const vis = pts.slice(i0, i1 + 1);
   const last = pts[pts.length - 1];
-  let lo, hi;
-  const vals = pts.flatMap((p) => [p[1], p[2]]).filter((v) => v !== null);
-  if (S.range === "focus" && last[1] !== null && last[2] !== null) {
-    const w = Math.max(Math.abs(last[2] - last[1]), Math.abs(last[2]) * 1e-6, 1e-9);
-    lo = Math.min(last[1], last[2]) - 0.8 * w; hi = Math.max(last[1], last[2]) + 0.8 * w;
-  } else { lo = Math.min(...vals); hi = Math.max(...vals); const pad = (hi - lo) * 0.05 || 1; lo -= pad; hi += pad; }
-  const y = (v) => M.t + (H - M.t - M.b) * (1 - (v - lo) / (hi - lo));
+
+  // ---- bounds: y fits what is in view (each series that is shown), unless the user zoomed it
+  let lo, hi, clipped = 0;
+  if (v.y0 != null) { lo = v.y0; hi = v.y1; } else {
+    const vals = vis.flatMap((p) => [S.hide.has("bound") ? null : p[1], S.hide.has("inc") ? null : p[2]]).filter((q) => q !== null);
+    if (!vals.length) vals.push(...vis.flatMap((p) => [p[1], p[2]]).filter((q) => q !== null));
+    // keep early outliers (a first incumbent miles off) from flattening the rest: fit values
+    // within 30 widths of the latest gap of it, and flag what lies beyond
+    const lb = vis[vis.length - 1][1], li = vis[vis.length - 1][2];
+    if (lb !== null && li !== null) {
+      const w = Math.max(Math.abs(li - lb), Math.abs(li) * 1e-4, 1e-6);
+      const near = vals.filter((q) => q >= Math.min(lb, li) - 30 * w && q <= Math.max(lb, li) + 30 * w);
+      if (near.length < vals.length) { clipped = vals.length - near.length; vals.length = 0; vals.push(...near); }
+    }
+    lo = Math.min(...vals); hi = Math.max(...vals);
+    const pad = (hi - lo) * 0.06 || Math.abs(hi) * 1e-6 || 1; lo -= pad; hi += pad;
+  }
+  const ph = H - M.t - M.b;
+  const y = (q) => M.t + ph * (1 - (q - lo) / (hi - lo));
+  const yAt = (py) => lo + (1 - (py - M.t) / ph) * (hi - lo);
 
   const defs = svgEl("defs");
-  const clip = svgEl("clipPath", { id: "clipB" }); clip.append(svgEl("rect", { x: M.l, y: M.t, width: W - M.l - M.r, height: H - M.t - M.b })); defs.append(clip);
-  // the band shades from the incumbent's side (orange) to the bound's side (blue)
+  for (const [id, h] of [["clipB", H], ["clipG", HG], ["clipN", HN]]) {
+    const c = svgEl("clipPath", { id }); c.append(svgEl("rect", { x: M.l, y: M.t - 1, width: pw, height: h - M.t - M.b + 2 })); defs.append(c);
+  }
   const flip = S.state && S.state.minimise === false;
   const grad = svgEl("linearGradient", { id: "gapFill", gradientUnits: "userSpaceOnUse", x1: 0, x2: 0,
                                          y1: flip ? H - M.b : M.t, y2: flip ? M.t : H - M.b });
   grad.append(svgEl("stop", { offset: "0", "stop-color": "#e8730c", "stop-opacity": "0.14" }), svgEl("stop", { offset: "1", "stop-color": "#1f63d6", "stop-opacity": "0.14" }));
   defs.append(grad); svgB.append(defs);
 
-  axes(svgB, niceTicks(lo, hi), y, W, H, (v) => fmtNum(v, 4), timeTicks(tmax), x);
+  const xt = timeTicks(t0, t1);
+  axes(svgB, niceTicks(lo, hi, 6), y, W, H, (q) => fmtNum(q, 5), xt, x);
   const plot = svgEl("g", { "clip-path": "url(#clipB)" }); svgB.append(plot);
-  // gap band between the two step lines
-  let band = "";
-  for (let i = 0; i < pts.length - 1; i++) {
-    const [t, b, u] = pts[i]; if (b === null || u === null) continue;
-    const x0 = x(t), x1 = x(pts[i + 1][0]);
-    band += `M${x0},${y(u)}H${x1}V${y(b)}H${x0}Z`;
+  // spans where HiGHS supplied the bound
+  for (let i = 0; i < vis.length - 1; i++) if (vis[i][6]) {
+    let j = i; while (j < vis.length - 1 && vis[j][6]) j++;
+    plot.append(svgEl("rect", { x: x(vis[i][0]), y: M.t, width: Math.max(1, x(vis[j][0]) - x(vis[i][0])), height: ph, class: "highs-span" }));
+    i = j;
   }
-  plot.append(svgEl("path", { d: band, fill: "url(#gapFill)" }));
-  plot.append(svgEl("path", { d: stepPath(pts, 1, x, y), class: "s-bound" }));
-  plot.append(svgEl("path", { d: stepPath(pts, 2, x, y), class: "s-inc" }));
-  for (const [t, src, v] of sr.events) {
-    const c = svgEl("circle", { cx: x(t), cy: y(v), r: 4, class: "ev" });
-    const title = svgEl("title"); title.textContent = `${fmtNum(v)} · ${sr.legend[src] || src} · ${fmtClock(t)}`; c.append(title); plot.append(c);
+  if (!S.hide.has("gap")) {
+    let band = "";
+    for (let i = 0; i < vis.length - 1; i++) {
+      const [t, b, u] = vis[i]; if (b === null || u === null) continue;
+      const xa = x(t), xb = x(vis[i + 1][0]);
+      band += `M${xa},${y(u)}H${xb}V${y(b)}H${xa}Z`;
+    }
+    plot.append(svgEl("path", { d: band, fill: "url(#gapFill)" }));
+  }
+  if (!S.hide.has("bound")) plot.append(svgEl("path", { d: stepPath(vis, 1, x, y), class: "s-bound" }));
+  if (!S.hide.has("inc")) plot.append(svgEl("path", { d: stepPath(vis, 2, x, y), class: "s-inc" }));
+  if (!S.hide.has("ev")) for (const [t, src, q] of sr.events) {
+    if (t < t0 || t > t1) continue;
+    const c = svgEl("circle", { cx: x(t), cy: y(q), r: 4.5, class: "ev", fill: evColor(src) });
+    const title = svgEl("title"); title.textContent = `${fmtNum(q)} · ${sr.legend[src] || src} · ${fmtClock(t)}`; c.append(title); plot.append(c);
+  }
+  // current values, labelled at the right edge
+  const labels = [];
+  if (!S.hide.has("inc")) labels.push([last[2], "inc", "inc"]);
+  if (!S.hide.has("bound")) labels.push([last[1], "bound", "bnd"]);
+  const inView = labels.filter((l) => l[0] !== null && l[0] >= lo && l[0] <= hi);
+  for (const [q, cls] of inView) svgB.append(svgEl("line", { x1: M.l, x2: W - M.r, y1: y(q), y2: y(q), class: "ref " + cls }));
+  const ys = inView.map((l) => y(l[0]));
+  if (ys.length === 2 && Math.abs(ys[0] - ys[1]) < 13) { const m = (ys[0] + ys[1]) / 2, up = ys[0] <= ys[1] ? 0 : 1; ys[up] = m - 6.5; ys[1 - up] = m + 6.5; }
+  inView.forEach(([q, cls, label], k) => { const t = svgEl("text", { x: W - M.r + 6, y: ys[k] + 4, class: "ref-label " + cls }); t.textContent = label + " " + fmtNum(q, 6); svgB.append(t); });
+  if (clipped) {
+    const t = svgEl("text", { x: M.l + 6, y: M.t + 12, class: "clip-note" });
+    t.textContent = `${clipped} value${clipped > 1 ? "s" : ""} off scale · Shift+wheel to zoom out`; svgB.append(t);
   }
 
-  // gap chart, log scale
-  const gaps = pts.map((p) => p[3]).filter((g) => g !== null && g > 0);
+  // ---- gap, log scale
+  const gaps = vis.map((p) => p[3]).filter((g) => g !== null && g > 0);
   if (gaps.length) {
     const glo = Math.log10(Math.min(...gaps)) - 0.1, ghi = Math.log10(Math.max(...gaps)) + 0.1;
     const yg = (g) => M.t + (HG - M.t - M.b) * (1 - (Math.log10(g) - glo) / (ghi - glo || 1));
     const decades = []; for (let d = Math.ceil(glo); d <= Math.floor(ghi); d++) decades.push(d);
     const ticks = decades.length >= 2 ? decades.map((d) => 10 ** d) : [10 ** glo * 1.1, 10 ** ((glo + ghi) / 2), 10 ** ghi / 1.1];
-    axes(svgG, ticks, yg, W, HG, (g) => (g >= 1 ? g.toFixed(0) : g.toPrecision(1)) + "%", timeTicks(tmax), x);
-    svgG.append(svgEl("path", { d: stepPath(pts.map((p) => [p[0], p[3] > 0 ? p[3] : null]), 1, x, yg), class: "s-gap" }));
+    axes(svgG, ticks, yg, W, HG, (g) => (g >= 1 ? g.toFixed(0) : g.toPrecision(1)) + "%", xt, x);
+    const g = svgEl("g", { "clip-path": "url(#clipG)" }); svgG.append(g);
+    g.append(svgEl("path", { d: stepPath(vis.map((p) => [p[0], p[3] > 0 ? p[3] : null]), 1, x, yg), class: "s-gap" }));
+    const lg = last[3]; if (lg > 0 && Math.log10(lg) >= glo && Math.log10(lg) <= ghi) {
+      const t = svgEl("text", { x: W - M.r + 6, y: yg(lg) + 4, class: "ref-label gap" }); t.textContent = fmtPct(lg); svgG.append(t); }
   }
-  // hover layer, shared by both charts
-  for (const [svg, h] of [[svgB, H], [svgG, HG]]) {
+
+  // ---- nodes (explored) and open nodes, on their own scales
+  const nmax = Math.max(1, ...vis.map((p) => p[4] || 0)), omax = Math.max(1, ...vis.map((p) => p[5] || 0));
+  const nmin = Math.min(...vis.map((p) => p[4] || 0));
+  const hn = HN - M.t - M.b;
+  const yn = (q) => M.t + hn * (1 - (q - nmin) / (nmax - nmin || 1));
+  const yo = (q) => M.t + hn * (1 - q / omax);
+  axes(svgN, niceTicks(nmin, nmax, 3).filter(Number.isInteger), yn, W, HN, (q) => compact(q), xt, x);
+  for (const q of niceTicks(0, omax, 3).filter(Number.isInteger)) { const t = svgEl("text", { x: W - M.r + 6, y: yo(q) + 4, class: "axis-r" }); t.textContent = compact(q); svgN.append(t); }
+  const gN = svgEl("g", { "clip-path": "url(#clipN)" }); svgN.append(gN);
+  gN.append(svgEl("path", { d: linePath(vis, 5, x, yo), class: "s-open" }));
+  gN.append(svgEl("path", { d: linePath(vis, 4, x, yn), class: "s-nodes" }));
+
+  renderStats(pts, vis, t0, t1);
+
+  // ---- interaction layer, shared by all three charts
+  for (const [svg, h, box] of [[svgB, H, true], [svgG, HG, false], [svgN, HN, false]]) {
     const line = svgEl("line", { class: "cross", y1: M.t, y2: h - M.b, visibility: "hidden" }); svg.append(line);
-    const hit = svgEl("rect", { x: M.l, y: 0, width: W - M.l - M.r, height: h, fill: "transparent" }); svg.append(hit);
-    hit.addEventListener("pointermove", (e) => hover(e, svg, pts, x, tmax, W));
-    hit.addEventListener("pointerleave", () => { $("tooltip").hidden = true; document.querySelectorAll(".cross").forEach((c) => c.setAttribute("visibility", "hidden")); });
+    const sel = svgEl("rect", { class: "sel", visibility: "hidden" }); svg.append(sel);
+    const hit = svgEl("rect", { x: M.l, y: 0, width: pw, height: h, fill: "transparent", class: "hit" }); svg.append(hit);
+    const local = (e) => { const r = svg.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+    hit.addEventListener("pointermove", (e) => { if (!S.drag) hover(e, svg, pts, x, tAt, W, (py) => (box ? yAt(py) : null)); });
+    hit.addEventListener("pointerleave", () => { if (S.drag) return; $("tooltip").hidden = true; document.querySelectorAll(".cross").forEach((c) => c.setAttribute("visibility", "hidden")); });
+    hit.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const [sx, sy] = local(e), pan = e.altKey || e.shiftKey, yz = v.y0 != null;
+      S.drag = { svg }; $("tooltip").hidden = true;
+      const move = (ev) => {
+        const [px, py] = local(ev);
+        if (pan) {
+          const dt = (sx - px) / pw * (t1 - t0), dy = box && yz ? (py - sy) / ph * (hi - lo) : 0;
+          let a = t0 + dt, b = t1 + dt; if (a < 0) { b -= a; a = 0; } if (b > tEnd) { a -= b - tEnd; b = tEnd; }
+          S.view = { t0: Math.max(0, a), t1: b, y0: yz ? lo + dy : null, y1: yz ? hi + dy : null };
+          drawCharts(); return;
+        }
+        const r = svg.querySelector(".sel");
+        const xa = Math.max(M.l, Math.min(sx, px)), xb = Math.min(W - M.r, Math.max(sx, px));
+        const ya = box ? Math.max(M.t, Math.min(sy, py)) : M.t, yb = box ? Math.min(h - M.b, Math.max(sy, py)) : h - M.b;
+        Object.entries({ x: xa, y: ya, width: xb - xa, height: yb - ya, visibility: "visible" }).forEach(([k, q]) => r.setAttribute(k, q));
+      };
+      const up = (ev) => {
+        window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
+        S.drag = null;
+        const [px, py] = local(ev);
+        if (pan || Math.abs(px - sx) < 5) { drawCharts(); return; }   // a pan, or a click
+        const ta = tAt(Math.max(M.l, Math.min(sx, px))), tb = tAt(Math.min(W - M.r, Math.max(sx, px)));
+        const nv = { t0: ta, t1: tb, y0: null, y1: null };
+        if (box && Math.abs(py - sy) >= 5) { nv.y0 = yAt(Math.min(h - M.b, Math.max(sy, py))); nv.y1 = yAt(Math.max(M.t, Math.min(sy, py))); }
+        setView(nv);
+      };
+      window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+    });
+    hit.addEventListener("dblclick", () => setView(null));
+    hit.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const [px, py] = local(e), f = Math.exp(Math.sign(e.deltaY) * 0.18);
+      if (box && e.shiftKey) {   // value axis
+        const c = yAt(py); setView({ t0: v.t0 ?? null, t1: v.t1 ?? null, y0: c - (c - lo) * f, y1: c + (hi - c) * f });
+      } else {
+        const c = tAt(px); let a = c - (c - t0) * f, b = c + (t1 - c) * f;
+        if (b - a >= tEnd) { a = 0; b = tEnd; }
+        a = Math.max(0, a); b = Math.min(tEnd, b); if (b - a < 0.05) return;
+        setView({ t0: a, t1: b, y0: v.y0 ?? null, y1: v.y1 ?? null });
+      }
+    }, { passive: false });
   }
 }
+function setView(nv) {
+  if (nv) { const tEnd = S.series.points[S.series.points.length - 1][0];
+    if ((nv.t0 == null || nv.t0 <= 0) && (nv.t1 == null || nv.t1 >= tEnd) && nv.y0 == null) nv = null; }
+  if (nv && nv.t0 == null) { nv.t0 = 0; }
+  if (nv && nv.t1 == null) { nv.t1 = S.series.points[S.series.points.length - 1][0]; }
+  S.view = nv; drawCharts();
+}
+const compact = (q) => (q >= 1e6 ? (q / 1e6).toPrecision(3) + "M" : q >= 1e3 ? (q / 1e3).toPrecision(3) + "k" : String(Math.round(q)));
 function stepPath(pts, k, x, y) {
   let d = "", open = false;
   for (const p of pts) {
-    const v = p[k];
-    if (v === null) { open = false; continue; }
-    const px = x(p[0]), py = y(v);
+    const q = p[k];
+    if (q === null) { open = false; continue; }
+    const px = x(p[0]), py = y(q);
     if (!open) { d += `M${px},${py}`; open = true; } else d += `H${px}V${py}`;
   }
   return d;
 }
+function linePath(pts, k, x, y) {
+  let d = ""; for (const p of pts) if (p[k] !== null && p[k] !== undefined) d += (d ? "L" : "M") + x(p[0]) + "," + y(p[k]); return d;
+}
 function axes(svg, yt, y, W, H, fy, xt, x) {
   const grid = svgEl("g", { class: "grid" }), ax = svgEl("g", { class: "axis" });
-  for (const v of yt) {
-    const py = y(v); if (py < M.t - 1 || py > H - M.b + 1) continue;
+  for (const q of yt) {
+    const py = y(q); if (py < M.t - 1 || py > H - M.b + 1) continue;
     grid.append(svgEl("line", { x1: M.l, x2: W - M.r, y1: py, y2: py }));
-    const t = svgEl("text", { x: M.l - 8, y: py + 4, "text-anchor": "end" }); t.textContent = fy(v); ax.append(t);
+    const t = svgEl("text", { x: M.l - 8, y: py + 4, "text-anchor": "end" }); t.textContent = fy(q); ax.append(t);
   }
-  for (const v of xt) { const t = svgEl("text", { x: x(v), y: H - 4, "text-anchor": "middle" }); t.textContent = fmtClock(v); ax.append(t); }
+  for (const q of xt) { const px = x(q); if (px < M.l - 1 || px > W - M.r + 1) continue;
+    grid.append(svgEl("line", { x1: px, x2: px, y1: M.t, y2: H - M.b, class: "vgrid" }));
+    const t = svgEl("text", { x: px, y: H - 4, "text-anchor": "middle" }); t.textContent = fmtTick(q); ax.append(t); }
   svg.append(grid, ax);
 }
-function hover(e, svg, pts, x, tmax, W) {
-  const rect = svg.getBoundingClientRect();
-  const t = (e.clientX - rect.left - M.l) / (W - M.l - M.r) * tmax;
+function rowAt(pts, t) {
   let lo = 0, hi = pts.length - 1;
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (pts[mid][0] <= t) lo = mid; else hi = mid - 1; }
-  const p = pts[lo], px = x(p[0]);
+  return lo;
+}
+function hover(e, svg, pts, x, tAt, W, valueAt) {
+  const rect = svg.getBoundingClientRect(), px0 = e.clientX - rect.left;
+  const t = tAt(px0), i = rowAt(pts, t), p = pts[i], px = x(p[0]);
   document.querySelectorAll(".cross").forEach((c) => { c.setAttribute("x1", px); c.setAttribute("x2", px); c.setAttribute("visibility", "visible"); });
+  // node rate over ~10 s before this row
+  let j = i; while (j > 0 && p[0] - pts[j][0] < 10) j--;
+  const rate = p[0] > pts[j][0] ? (p[4] - pts[j][4]) / (p[0] - pts[j][0]) : null;
+  const evs = (S.series.events || []).filter((ev) => ev[0] <= p[0]);
+  const lastEv = evs[evs.length - 1];
   const tip = $("tooltip"), wrap = $("chart-wrap").getBoundingClientRect();
-  const row = (cls, value, label) => el("div", { class: "tt-row" }, cls ? el("i", { class: "line-key " + cls }) : null, el("b", { text: value }), el("span", { text: label }));
+  const row = (cls, value, label, color) => el("div", { class: "tt-row" },
+    cls ? el("i", { class: "line-key " + cls }) : color ? el("i", { class: "dot", style: `background:${color}` }) : el("i", { class: "line-key blank" }),
+    el("b", { text: value }), el("span", { text: label }));
+  const absGap = p[1] !== null && p[2] !== null ? Math.abs(p[2] - p[1]) : null;
+  const q = valueAt(e.clientY - rect.top);
   tip.replaceChildren(el("div", { class: "tt-time", text: fmtClock(p[0]) + " into the run" }),
-    row("key-inc", fmtNum(p[2]), "incumbent"), row("key-bound", fmtNum(p[1]), p[6] ? "bound (HiGHS)" : "bound"),
-    row(null, fmtPct(p[3]), "gap"), row(null, `${fmtInt(p[4])} / ${fmtInt(p[5])}`, "nodes / open"));
+    row("key-inc", fmtNum(p[2]), "incumbent"), row("key-bound", fmtNum(p[1]), p[6] ? "bound (from HiGHS)" : "bound"),
+    row(null, fmtPct(p[3]), "gap"), row(null, fmtNum(absGap, 4), "absolute gap"),
+    row(null, `${fmtInt(p[4])} / ${fmtInt(p[5])}`, "nodes / open"),
+    row(null, rate === null ? "—" : fmtInt(rate) + "/s", "node rate"),
+    lastEv ? row(null, fmtDur(p[0] - lastEv[0]), `since incumbent (${S.series.legend[lastEv[1]] || lastEv[1]})`, evColor(lastEv[1])) : null,
+    q !== null ? el("div", { class: "tt-cursor", text: "cursor " + fmtNum(q, 6) }) : null);
   tip.hidden = false;
   const left = e.clientX - wrap.left + 16;
-  tip.style.left = (left + 200 > wrap.width ? left - 230 : left) + "px";
+  tip.style.left = (left + 240 > wrap.width ? left - 270 : left) + "px";
   tip.style.top = Math.max(0, e.clientY - wrap.top - 40) + "px";
+}
+function renderStats(pts, vis, t0, t1) {
+  // what changed across the time in view
+  const a = pts[rowAt(pts, t0)], b = pts[rowAt(pts, t1)], sr = S.series;
+  const evs = sr.events.filter((ev) => ev[0] >= t0 && ev[0] <= t1);
+  const bySrc = {}; for (const ev of evs) bySrc[ev[1]] = (bySrc[ev[1]] || 0) + 1;
+  const dt = b[0] - a[0];
+  const stat = (label, value) => el("span", { class: "stat" }, el("span", { class: "muted", text: label }), el("b", { text: value }));
+  const move = (k) => (a[k] !== null && b[k] !== null ? fmtNum(b[k] - a[k], 4) : "—");
+  const kids = [
+    stat("View", `${fmtClock(t0)} – ${fmtClock(t1)}`),
+    stat("Bound moved", move(1)), stat("Incumbent moved", move(2)),
+    stat("Gap", `${fmtPct(a[3])} → ${fmtPct(b[3])}`),
+    stat("Nodes", dt > 0 ? `${fmtInt(b[4] - a[4])} (${fmtInt((b[4] - a[4]) / dt)}/s)` : fmtInt(b[4] - a[4])),
+    stat("Incumbents", String(evs.length)),
+  ];
+  for (const [src, n] of Object.entries(bySrc).sort((p, q) => q[1] - p[1]))
+    kids.push(el("span", { class: "stat stat-src" }, el("i", { class: "dot", style: `background:${evColor(src)}` }), el("span", { text: `${sr.legend[src] || src} ×${n}` })));
+  $("chart-stats").replaceChildren(...kids);
 }
 function renderSeriesTable(pts) {
   const host = $("series-table"); if (host.hidden) return;
@@ -941,8 +1109,9 @@ async function main() {
   $("agent-hide").addEventListener("click", () => setAgentHidden(true));
   $("agent-show").addEventListener("click", () => setAgentHidden(false));
   document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => selectTab(t.dataset.tab)));
-  document.querySelectorAll(".seg-btn").forEach((b) => b.addEventListener("click", () => {
-    S.range = b.dataset.range; document.querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("on", x === b)); drawCharts(); }));
+  $("zoom-reset").addEventListener("click", () => setView(null));
+  document.querySelectorAll("#legend [data-series]").forEach((b) => b.addEventListener("click", () => {
+    const k = b.dataset.series; S.hide.has(k) ? S.hide.delete(k) : S.hide.add(k); b.classList.toggle("off", S.hide.has(k)); drawCharts(); }));
   $("log-select").addEventListener("change", (e) => { S.log = e.target.value; pollSeries(); pollLog(); });
   $("table-toggle").addEventListener("click", () => { const h = $("series-table"); h.hidden = !h.hidden; $("table-toggle").textContent = h.hidden ? "Table" : "Hide table"; drawCharts(); });
   $("dir-form").addEventListener("submit", (e) => { e.preventDefault(); openDir($("dir-input").value); });
