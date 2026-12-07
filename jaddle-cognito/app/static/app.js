@@ -147,9 +147,9 @@ function renderState(st) {
   $("j-resume").parentElement.title = st.checkpoint ? `checkpoint.npz, ${ago(st.checkpoint.t)}` : "no checkpoint.npz yet";
   renderSettingsSummary(st);
   if ($("switchboard").open) sbFooter();
-  $("j-start").disabled = alive; $("j-stop").disabled = !alive;
+  $("j-stop").disabled = !alive;
   $("run-jaddle").disabled = alive;
-  $("run-jaddle").title = alive ? "Jaddle is running in this run folder" : "Start Jaddle in this run folder (resume and extra settings: Steer › Jaddle)";
+  $("run-jaddle").title = alive ? "Jaddle is running in this run folder" : "Start Jaddle in this run folder (resume from the checkpoint: Steer › Jaddle)";
   renderAgentForm(st);
 }
 
@@ -213,7 +213,7 @@ function renderNodes(st) {
     el("td", { text: n.id }), el("td", { class: "num", text: fmtNum(n.bound) }), el("td", { class: "num", text: n.depth ?? "—" }),
     el("td", { class: "muted", text: ago(n.t) }),
     el("td", { class: "act" }, el("button", { class: "btn", text: "Claim…", onclick: () => {
-      selectTab("claim"); $("claim-id").value = n.id; $("claim-bound").focus(); } }))));
+      showClaimForm(); $("claim-id").value = n.id; $("claim-bound").focus(); } }))));
   $("nodes-table").replaceChildren(el("thead", {}, head), el("tbody", {}, ...rows));
 }
 
@@ -564,9 +564,10 @@ async function pollLog() {
 }
 
 // ---------- steering ----------
-function selectTab(name) {
-  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.tab === name));
-  for (const n of ["setting", "claim", "jaddle"]) $("f-" + n).hidden = n !== name;
+function showClaimForm() {
+  const card = $("f-claim").closest(".card");
+  if (card.classList.contains("collapsed")) card._setCollapsed(false);
+  $("f-claim").scrollIntoView({ behavior: "smooth", block: "center" });
 }
 // ---------- switchboard: every live setting at its current value ----------
 // Groups by what the settings do (SettingsQueue's docstring); a name missing here lands in "Other".
@@ -706,10 +707,9 @@ function setupSettings() {
   const startJaddle = () => {
     if (!S.dir) { toast("Open a run folder first", true); $("dir-input").focus(); return; }
     const n = Object.keys(SS.edits).length;
-    post("/api/jaddle/start", { model_path: $("model-path").value.trim(), resume: $("j-resume").checked, extra: $("j-extra").value.trim(), solve_settings: SS.edits })
+    post("/api/jaddle/start", { model_path: $("model-path").value.trim(), resume: $("j-resume").checked, solve_settings: SS.edits })
       .then((r) => { toast(`Jaddle started${n ? ` with ${n} changed setting${n === 1 ? "" : "s"}` : ""}, logging to ${r.log}`); S.log = ""; setTimeout(refreshAll, 1500); }).catch((x) => toast(x.message, true));
   };
-  $("f-jaddle").addEventListener("submit", (e) => { e.preventDefault(); startJaddle(); });
   $("run-jaddle").addEventListener("click", startJaddle);
   $("j-stop").addEventListener("click", () => {
     if (!confirm("Send SIGINT to Jaddle? It writes its checkpoint and stops.")) return;
@@ -1211,7 +1211,6 @@ async function main() {
   pathComplete($("dir-input"), $("dir-ac"), { dirs: true, recent: recentDirs, onPick: openDir });
   $("agent-hide").addEventListener("click", () => setAgentHidden(true));
   $("agent-show").addEventListener("click", () => setAgentHidden(false));
-  document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => selectTab(t.dataset.tab)));
   $("zoom-reset").addEventListener("click", () => setView(null));
   document.querySelectorAll("#legend [data-series]").forEach((b) => b.addEventListener("click", () => {
     const k = b.dataset.series; S.hide.has(k) ? S.hide.delete(k) : S.hide.add(k); b.classList.toggle("off", S.hide.has(k)); drawCharts(); }));

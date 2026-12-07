@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.1
+
+### Added
+
+- **COGNITO console** (`jaddle-cognito`): a web app to monitor and steer a
+  solve. It has a Run button and settings switchboards, "Jump in" to join a
+  running solve, and an optional Claude panel. Bounds and node charts zoom
+  (hold Alt and scroll, or drag a box). Panels collapse and resize, and
+  Focus minimises them all. The Steer panel is a single page. It also
+  accepts CVXPY model scripts.
+- COGNITO command line: `--run MODEL` and `--orchestrate MODEL`; `-v` shows
+  the Jaddle log.
+
+### Changed
+
+- MIP: models are stored in float64 by default and LP tolerances are 1e-4.
+  A HiGHS feed that contradicts the search is distrusted.
+
+### Fixed
+
+- MIP log: a heartbeat line never shows a bound beyond the search's last
+  logged bound.
+- COGNITO: the seed script no longer repeats a setting that was commented
+  out (`SyntaxError: keyword argument repeated`).
+
 ## 0.5.0
 
 ### Added

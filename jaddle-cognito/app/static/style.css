@@ -396,3 +396,4 @@ body.resizing-x, body.resizing-x * { cursor: ew-resize !important; user-select: 
 @media (max-width: 1280px) { .split-agent { display: none; } }
 .card.sized > .card-body:has(> .log) { display: flex; flex-direction: column; overflow: hidden; }
 .card.sized > .card-body > .log { flex: 1 1 auto; min-height: 0; overflow: auto; }
+#f-claim > button[type="submit"] { justify-self: start; align-self: flex-start; }

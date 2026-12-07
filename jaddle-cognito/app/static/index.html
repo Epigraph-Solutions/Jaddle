@@ -107,14 +107,9 @@
       <div class="card">
         <div class="card-head">
           <h2>Steer</h2>
-          <div class="spacer"></div>
-          <div class="tabs" role="tablist">
-            <button type="button" class="tab on" data-tab="setting">Settings</button>
-            <button type="button" class="tab" data-tab="claim">Node claim</button>
-            <button type="button" class="tab" data-tab="jaddle">Jaddle</button>
-          </div>
         </div>
-        <div id="f-setting" class="tab-pane form">
+        <h3>Live settings</h3>
+        <div id="f-setting" class="form">
           <p class="hint">Jaddle's live settings at their current values. Change any of them in the switchboard and send them together; Jaddle applies them between batches. A setting that isn't live needs a restart from the checkpoint.</p>
           <div class="btn-row">
             <button type="button" class="btn btn-solid" id="sb-open">
@@ -124,7 +119,8 @@
             <span class="muted small" id="sb-summary"></span>
           </div>
         </div>
-        <form id="f-claim" autocomplete="off" class="tab-pane form" hidden>
+        <h3>Node claim</h3>
+        <form id="f-claim" autocomplete="off" class="form">
           <div class="row2">
             <label>Node id <input id="claim-id" inputmode="numeric" autocomplete="off"></label>
             <label>Proven bound <input id="claim-bound" autocomplete="off"></label>
@@ -133,15 +129,14 @@
           <p class="hint">Jaddle trusts claims without checking them. Claim only HiGHS's <code>mip_dual_bound</code> or a proven optimum.</p>
           <button class="btn btn-solid" type="submit">Submit to NodeQueue</button>
         </form>
-        <form id="f-jaddle" autocomplete="off" class="tab-pane form" hidden>
-          <label class="check"><input type="checkbox" id="j-resume"> Resume from <code>checkpoint.npz</code></label>
-          <label>Extra settings (JSON) <input id="j-extra" spellcheck="false" placeholder='{"cuts": false}'></label>
+        <h3>Jaddle</h3>
+        <div id="f-jaddle" class="form">
+          <label class="check"><input type="checkbox" id="j-resume"> Run resumes from <code>checkpoint.npz</code></label>
           <div class="btn-row">
-            <button class="btn btn-solid" type="submit" id="j-start">Start Jaddle</button>
             <button class="btn btn-danger" type="button" id="j-stop">Stop (SIGINT)</button>
           </div>
           <p class="hint">Stop sends SIGINT to the python process; Jaddle writes its checkpoint and prints <code>DONE</code>.</p>
-        </form>
+        </div>
         <h3>Recent inbox traffic</h3>
         <ul class="inbox-list" id="inbox-list"></ul>
       </div>
