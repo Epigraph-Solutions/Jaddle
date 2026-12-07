@@ -20,7 +20,7 @@ import jaddle.jaddle_mip as jm
 from jaddle import highs_helpers as hh
 
 # solve()'s defaults are tuned for large MIPs on a GPU (benchmarks/benchmark_mip.py):
-# loose LP tolerances, float32 node LPs, batched nodes and heuristics on
+# loose LP tolerances, batched nodes and heuristics on
 # background threads, so runs depend on timing. The tests run with the
 # settings those replaced: exact, serial and repeatable, so they can check
 # objectives tightly and which heuristic finds what. A test's own options
@@ -10278,6 +10278,33 @@ def test_highs_feed_passes_offered_point():
 
 def test_feed_highs_off_by_default():
     assert solve(knapsack())["highs_feed"] is None
+
+
+def test_feed_highs_infeasible_with_an_incumbent_is_not_a_proof(monkeypatch):
+    # HiGHS solving another MIP (the model rounded to float32: atlanta-ip)
+    # reported "Infeasible" while the search held a feasible point, and the
+    # search ended "optimal" with a 44% gap. A verdict that contradicts the
+    # incumbent is ignored, and so is HiGHS's bound.
+    monkeypatch.setattr(
+        jm._HighsFeed, "infeasible", lambda self: self.offered_value < np.inf
+    )
+    monkeypatch.setattr(jm._HighsFeed, "optimal", lambda self: False)
+    mip = knapsack(seed=3, n=60)
+    result = solve(mip, feed_highs=True)
+    assert result["status"] == "optimal"
+    assert result["objective"] == pytest.approx(reference(mip), rel=1e-4)
+    assert result["gap"] <= 1e-4
+    assert "infeasible" in result["highs_feed"]["contradiction"]
+
+
+def test_solve_defaults_to_float64():
+    # float32 rounds coefficients such as 0.028, and HiGHS's lanes then solve
+    # another MIP (atlanta-ip's rounded model is infeasible).
+    import inspect
+
+    params = inspect.signature(jm.solve).parameters
+    assert params["precision"].default == "float64"
+    assert params["node_precision"].default == "float64"
 
 
 class _FakeFeed:

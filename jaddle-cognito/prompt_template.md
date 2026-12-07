@@ -118,6 +118,8 @@ threading.Thread(target=bridge, daemon=True).start()
 settings = dict(
     presolve=False,  # the queues and the callback need the model's own columns
     device="gpu",
+    precision="float64",  # the model's exact numbers: float32 rounding can make HiGHS's lanes solve another MIP
+    node_precision="float64",
     feed_highs=True,
     batch_size=16,
     exact_nodes=0,  # see the notes: measure before turning the exact lane on

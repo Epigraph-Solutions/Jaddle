@@ -7944,6 +7944,8 @@ class _HighsFeed:
         self.solutions_fed = 0
         self.solutions_received = 0
         self.status = None  # HiGHS's model status name once it returns
+        # Why HiGHS's verdict is not trusted (``distrust``), or None.
+        self.contradiction = None
         self.thread = None
         self.highs.setCallback(self._callback, None)
         CT = highspy.cb.HighsCallbackType
@@ -8001,9 +8003,10 @@ class _HighsFeed:
         return points
 
     def bound(self):
-        """HiGHS's dual bound so far (min form, without the offset)."""
+        """HiGHS's dual bound so far (min form, without the offset);
+        ``-inf`` once distrusted."""
         with self.lock:
-            return self.dual_bound
+            return -np.inf if self.contradiction else self.dual_bound
 
     def start(self):
         def run():
@@ -8030,6 +8033,13 @@ class _HighsFeed:
     def infeasible(self):
         return self.done() and self.status == "Infeasible"
 
+    def distrust(self, reason):
+        """Stop using HiGHS's bound and verdict: they contradict what the
+        search has verified (``reason``)."""
+        with self.lock:
+            self.contradiction = reason
+            self.dual_bound = -np.inf
+
     def optimal(self):
         return self.done() and self.status == "Optimal"
 
@@ -8050,6 +8060,7 @@ class _HighsFeed:
             "bound": self.mip.sign * (self.bound() + self.mip.offset),
             "solutions_fed": self.solutions_fed,
             "solutions_received": self.solutions_received,
+            "contradiction": self.contradiction,
         }
 
 
@@ -12728,6 +12739,20 @@ class _BranchAndBound:
         proved optimality or infeasibility, or its bound reached the cutoff
         of the search's incumbent."""
         feed = self.highs_feed
+        if feed.contradiction is not None:
+            return False
+        if feed.infeasible() and self.incumbent is not None:
+            # The incumbent passed the feasibility check on the model, so
+            # HiGHS solved another one (a model stored at float32, its
+            # coefficients rounded: atlanta-ip). Its bound is no proof either.
+            reason = (
+                "HiGHS reports the MIP infeasible, but the search holds a"
+                " feasible point"
+            )
+            feed.distrust(reason)
+            if self.verbose:
+                print(f"feed_highs: {reason}; HiGHS's bound and verdict are ignored")
+            return False
         if feed.optimal() or feed.infeasible():
             return True
         return self.incumbent is not None and self.highs_floor() >= self.cutoff()
@@ -23797,7 +23822,7 @@ def solve(
     node_selection="hybrid",
     integrality_tolerance=1e-5,
     feasibility_tolerance=1e-6,
-    lp_tolerance=1e-3,
+    lp_tolerance=1e-4,
     node_max_epochs=None,
     root_max_epochs=None,
     infeasibility_tolerance=1e-8,
@@ -23838,7 +23863,7 @@ def solve(
     dual_polish_children=True,
     support_gate=True,
     support_gate_dives=True,
-    node_lp_tolerance=1e-3,
+    node_lp_tolerance=1e-4,
     heuristic_effort=0.3,
     reliability_threshold=8,
     strong_candidates=8,
@@ -23917,8 +23942,8 @@ def solve(
     verbose=False,
     log_every_seconds=1.0,
     device="auto",
-    precision="float32",
-    node_precision="float32",
+    precision="float64",
+    node_precision="float64",
     jump_backend="auto",
     parallel_heuristics=True,
     symmetry=True,
@@ -24592,11 +24617,17 @@ def solve(
       on an accelerator (flugpl: 3s on the CPU, 18s on a GPU).
       ``"cpu"``, ``"gpu"``, ``"tpu"`` or a ``jax.Device`` pick one;
       ``None`` keeps JAX's default device.
-    * **Precision** (``precision``). ``"float32"`` (default), ``"float64"``
-      or ``"float16"`` runs the whole search, node LPs included, at that
-      profile (see ``jaddle_optimisers.configure_jax``); ``None`` keeps the
-      global one. A ``MIP`` built at another precision is
-      converted. Propagation, cuts and feasibility checks stay in float64
+    * **Precision** (``precision``). ``"float64"`` (default), ``"float32"``
+      or ``"float16"`` runs the search at that profile (see
+      ``jaddle_optimisers.configure_jax``), node LPs aside
+      (``node_precision``); ``None`` keeps the global one. The model is
+      stored at this profile, and its host copies and every HiGHS model
+      built from it (``feed_highs``, the sub-MIP lanes, exact node LPs)
+      are its stored numbers: at float32, a coefficient such as 0.028 is
+      rounded, and on atlanta-ip (180,286 of 257,532 coefficients not
+      exact in float32) HiGHS proves the rounded model infeasible. A ``MIP``
+      built at another precision is converted (a float32 ``MIP`` stays
+      rounded: build it at float64, as ``load`` does by default). Propagation, cuts and feasibility checks stay in float64
       on the host either way. ``node_precision`` (or
       ``node_lp_options={"precision": ...}``) runs the node LPs at another
       profile: serial and batched node solves and strong branching's child
@@ -24604,8 +24635,10 @@ def solve(
       stay at ``precision``. Warm starts are cast between the two, and
       node bounds stay valid at any precision (they are Lagrangian bounds,
       computed in float64 from the node's duals). The defaults,
-      ``precision="float32", node_precision="float32"``, keep every LP
-      cheap; ``precision="float64"`` gets an accurate root; ``node_precision=None`` keeps the node LPs at
+      ``precision="float64", node_precision="float64"``, keep every LP at
+      the model's exact numbers; ``node_precision="float32"`` makes the
+      node LPs cheaper (laptop GPUs run float64 at a small fraction of
+      float32 speed), and ``node_precision=None`` keeps them at
       ``precision``.
     * **Branching** (``branching``): ``"auto"`` (default) is
       ``"pseudocost"``: PDHG's truncated child LPs make strong branching in
@@ -25223,7 +25256,7 @@ def solve(
     only, over ``lp_options`` and ``node_lp_tolerance``: serial node solves,
     batched ones (``jaddle_linear.make_solver`` options only; others raise)
     and strong branching's child LPs. Node LPs solve to ``node_lp_tolerance``
-    (default 1e-3; ``None``: ``lp_tolerance``, by default 1e-3; at 1e-3 with
+    (default 1e-4; ``None``: ``lp_tolerance``, by default 1e-4; at 1e-3 with
     float32 node LPs, small MIPs can end ``"unresolved"``) and check
     convergence every 64 iterations (``node_lp_options=None`` means
     ``{"iterations_per_epoch": 64}`` unless ``lp_options`` sets it; ``{}``:
