@@ -405,9 +405,10 @@ def bake_seed(seed_text, settings):
     for name, value in settings.items():
         entry = f"    {name}={value!r},"
         for i in range(start + 1, end):
-            if re.match(rf"    {re.escape(name)}=", lines[i]) and lines[i].rstrip().endswith((",", ")")):
-                comment = lines[i].split("  # ", 1)
-                lines[i] = entry + "  # set in the COGNITO console" + (f" (was {comment[0].strip().split('=', 1)[1].rstrip(',')})" if comment else "")
+            # the entry's code, without a trailing comment (``precision="float64",  # the model's ...``)
+            code = lines[i].split("  # ", 1)[0].rstrip()
+            if re.match(rf"    {re.escape(name)}=", code) and code.endswith((",", ")")):
+                lines[i] = entry + f"  # set in the COGNITO console (was {code.strip().split('=', 1)[1].rstrip(',')})"
                 break
         else:
             added.append(entry + "  # set in the COGNITO console")
