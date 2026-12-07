@@ -11711,3 +11711,25 @@ def test_no_search_threads_busy_after_solve():
         if thread.ident not in before and thread.name.startswith(lanes)
     ]
     assert alive == []
+
+
+def test_heartbeat_line_never_shows_more_than_the_search_bound(capsys):
+    # The heartbeat reads the lists while the search moves nodes between
+    # them: on buildingenergy a line caught a batch's nodes in no list and
+    # showed the bound at the incumbent, gap 0. In the tree it shows no more
+    # than the search thread's last line.
+    mip = knapsack()
+    search = jm._BranchAndBound(mip, **{**jm_settings(), "verbose": True})
+    search.objective_step = None
+    search.incumbent = (-5.0, np.zeros(mip.num_variables))
+    search.tree_started = True
+    search.log_header_printed = True
+    search.search_thread = threading.get_ident()
+    bounds = iter([-10.0, -5.0])  # the second read misses the nodes in transit
+    search.proven_bound = lambda: next(bounds)
+    search.log(" ", None, force=True)
+    beat = threading.Thread(target=search.log, args=(" ", None, True))
+    beat.start()
+    beat.join()
+    rows = [line.split() for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert [row[4] for row in rows[-2:]] == ["-10", "-10"]

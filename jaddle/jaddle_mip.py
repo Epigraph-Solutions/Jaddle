@@ -12485,6 +12485,11 @@ class _BranchAndBound:
         # (the solving report has begun) and ``log_paused`` (an inner
         # search logs instead, ``presolved_round``) silence it.
         self.log_lock = threading.RLock()
+        # The bound of the search thread's last line (``search_thread``),
+        # read where every node is in a list: a heartbeat line in the tree
+        # shows no more (``_log``).
+        self.search_thread = None
+        self.search_logged_bound = None
         self.log_closed = False
         self.log_paused = False
         self.tree_started = False  # for ``explored``
@@ -16251,6 +16256,17 @@ class _BranchAndBound:
             print()
         if bound is None:
             bound = self.proven_bound()
+            if threading.get_ident() == self.search_thread:
+                self.search_logged_bound = bound
+            elif self.tree_started and self.search_logged_bound is not None:
+                # The heartbeat reads the lists while the search moves nodes
+                # between them, and a node in none drops out of the bound:
+                # buildingenergy's line at 113.9 s caught a batch's 16 nodes
+                # between ``pending_children`` and the queue (in
+                # ``finish_branches``), and showed the bound at the
+                # incumbent, gap 0, until the next line. The bound never
+                # falls, so the search's last one is a floor that holds.
+                bound = min(bound, self.search_logged_bound)
         best = np.inf if self.incumbent is None else self.incumbent[0]
         # ``*``: the bound is HiGHS's (``feed_highs``), not the search's.
         highs = self.highs_floor()
@@ -16284,7 +16300,8 @@ class _BranchAndBound:
         round separated for 70 s with no line after the first incumbent's.
         It starts once the table has (its header printed) and stops at the
         solving report. The bound is read while the search runs, so a line
-        can catch a node between lists; an error skips the line."""
+        can catch a node between lists: in the tree it shows no more than
+        the search's last line (``_log``); an error skips the line."""
         interval = max(0.5, float(self.log_every))
         while not stop.wait(interval):
             if not self.log_header_printed or self.log_closed or self.log_paused:
@@ -22521,6 +22538,7 @@ class _BranchAndBound:
             except ValueError:  # not the main interpreter
                 pass
         heartbeat = heartbeat_stop = None
+        self.search_thread = threading.get_ident()
         if self.verbose:
             heartbeat_stop = threading.Event()
             heartbeat = threading.Thread(
