@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (branch potential-cupdlpx-integration)
+
+### Added
+
+- `jm.solve(tree="cupdlpx")` (experimental): the default tree with its node
+  LPs solved by cuPDLPx, one at a time (`batch_size=1`). Optional extra
+  `jaddle[cupdlpx]`; the result's `cupdlpx_nodes` reports its solves,
+  iterations and seconds.
+
 ## 0.5.1
 
 ### Added

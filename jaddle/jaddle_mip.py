@@ -9258,6 +9258,112 @@ def _highs_rows(mip):
     return highs
 
 
+# A primal-infeasible node's Farkas ray (cuPDLPx's ``Pi``) is scaled to this
+# largest entry, so its Lagrangian bound passes the cutoff as a diverging
+# PDHG node's does. Any duals give a valid bound, so the scale is safe.
+_CUPDLPX_RAY_SCALE = 1e8
+
+
+def _import_cupdlpx():
+    try:
+        import cupdlpx
+    except ImportError as error:
+        raise ImportError(
+            "tree='cupdlpx' needs the cupdlpx package: pip install 'jaddle[cupdlpx]'"
+        ) from error
+    return cupdlpx
+
+
+class _CupdlpxNodeLP:
+    """The tree's node LPs solved by cuPDLPx (``tree="cupdlpx"``): one
+    ``cupdlpx.Model`` holding the searched MIP's rows (equalities, then
+    ``<=`` rows, as ``_highs_rows``), rebuilt when the rows change (tree
+    cuts), its column bounds set per node and warm-started from the
+    parent's point. Duals come back in Jaddle's convention (cuPDLPx's ``Pi``
+    has HiGHS's sign: ``_jaddle_duals``)."""
+
+    def __init__(self):
+        self.cupdlpx = _import_cupdlpx()
+        self.model = None
+        self.key = None
+        self.seconds = 0.0
+        self.iterations = 0
+        self.solves = 0
+
+    def _model(self, mip, key):
+        if self.model is not None and self.key == key:
+            return self.model
+        A = sp.csr_matrix(mip.A, dtype=np.float64, copy=True)
+        A.eliminate_zeros()
+        A.sort_indices()
+        b = np.asarray(mip.b, np.float64)
+        model = self.cupdlpx.Model(
+            np.asarray(mip.c, np.float64),
+            A,
+            np.concatenate([b[: mip.n_eq], np.full(b.size - mip.n_eq, -np.inf)]),
+            b,
+            np.asarray(mip.lower, np.float64),
+            np.asarray(mip.upper, np.float64),
+        )
+        model.setParam("OutputFlag", False)
+        model.setParam("Presolve", False)
+        self.model, self.key = model, key
+        return model
+
+    def solve(self, mip, key, lower, upper, warm, seconds, tolerance):
+        """The LP of ``mip``'s rows over ``[lower, upper]``. ``warm`` is a
+        ``SaddleState`` (or ``None``) whose duals match ``mip``'s rows.
+        Returns ``(status, x, y_eq, y_ineq, iterations)``; ``status`` is
+        ``"optimal"``, ``"infeasible"`` (the duals are the scaled Farkas
+        ray), ``"time_limit"`` or ``"unconverged"``."""
+        model = self._model(mip, key)
+        model.setVariableLowerBound(np.asarray(lower, np.float64))
+        model.setVariableUpperBound(np.asarray(upper, np.float64))
+        if warm is not None and np.shape(warm.primal)[0] == mip.c.shape[0]:
+            y = np.concatenate(
+                [
+                    np.asarray(warm.dual_eq, np.float64)[: mip.n_eq],
+                    np.asarray(warm.dual_ineq, np.float64)[: mip.A.shape[0] - mip.n_eq],
+                ]
+            )
+            primal = np.asarray(warm.primal, np.float64)
+            if y.size == mip.A.shape[0]:
+                # Jaddle's duals to cuPDLPx's sign.
+                model.setWarmStart(primal=primal, dual=-y)
+            else:
+                model.setWarmStart(primal=primal, dual=None)
+        else:
+            model.clearWarmStart()
+        model.setParam("TimeLimit", max(float(seconds), 1e-3))
+        if tolerance is not None:
+            model.setParam("OptimalityTol", float(tolerance))
+            model.setParam("FeasibilityTol", float(tolerance))
+        started = time.perf_counter()
+        model.optimize()
+        self.seconds += time.perf_counter() - started
+        iterations = int(model.IterCount or 0)
+        self.iterations += iterations
+        self.solves += 1
+        PDLP = self.cupdlpx.PDLP
+        code = model.Status
+        pi = np.asarray(model.Pi, np.float64)
+        x = np.asarray(model.X, np.float64)
+        if code == PDLP.PRIMAL_INFEASIBLE:
+            peak = float(np.max(np.abs(pi))) if pi.size else 0.0
+            if peak > 0 and np.isfinite(peak):
+                pi = pi * (_CUPDLPX_RAY_SCALE / peak)
+            status = "infeasible"
+        elif code in (PDLP.OPTIMAL, PDLP.FEAS_POLISH_SUCCESS):
+            status = "optimal"
+        elif code == PDLP.TIME_LIMIT:
+            status = "time_limit"
+        else:
+            status = "unconverged"
+        y_eq = -pi[: mip.n_eq]
+        y_ineq = np.maximum(-pi[mip.n_eq :], 0.0)
+        return status, x, y_eq, y_ineq, iterations
+
+
 def _run_highs(highs):
     """Run ``highs``, falling back to HiGHS's existing thread pool.
 
@@ -11449,9 +11555,12 @@ class _BranchAndBound:
         # The solver of the first root LP (``root_lp``): Jaddle's PDHG, or HiGHS with
         # PDHG warm from its vertex (``highs_root_lp``); and its time.
         self.root_lp = _lp_solver(root_lp, "root_lp")
-        if tree not in ("jaddle", "lean"):
-            raise ValueError(f"tree must be 'jaddle' or 'lean', not {tree!r}")
+        if tree not in ("jaddle", "lean", "cupdlpx"):
+            raise ValueError(f"tree must be 'jaddle', 'lean' or 'cupdlpx', not {tree!r}")
         self.tree = tree
+        # ``tree="cupdlpx"``: Jaddle's tree, its node LPs solved by cuPDLPx
+        # one at a time (``solve_node_lp``); ``None`` otherwise.
+        self.cupdlpx_lp = _CupdlpxNodeLP() if tree == "cupdlpx" else None
         if lean_threads != "auto" and int(lean_threads) < 1:
             raise ValueError(f"lean_threads must be 'auto' or >= 1, not {lean_threads!r}")
         self.lean_threads = lean_threads
@@ -12156,6 +12265,10 @@ class _BranchAndBound:
         if int(batch_size) < 1:
             raise ValueError("batch_size must be at least 1")
         self.batch_size = int(batch_size)
+        if self.tree == "cupdlpx" and self.batch_size > 1:
+            raise ValueError(
+                "tree='cupdlpx' solves node LPs one at a time: it needs batch_size=1"
+            )
         self.batches = 0
         # Overlap the host's evaluation of one batch with the device's LPs
         # for the next (``pipelined_step``).
@@ -13550,6 +13663,8 @@ class _BranchAndBound:
         """A node's LP over its box by PDHG at ``node_precision``, with the
         node options (``node_lp_tolerance``, ``node_lp_options``) and, with
         ``node_bound_stop``, the bound target."""
+        if self.cupdlpx_lp is not None:
+            return self.solve_node_cupdlpx(lower, upper, warm)
         target = self.node_bound_target()
         return self.solve_lp(
             self.tree_lp(lower, upper),
@@ -13558,6 +13673,58 @@ class _BranchAndBound:
             **self.node_lp_kwargs,
             **({} if target is None else {"bound_target": target}),
         )
+
+    def solve_node_cupdlpx(self, lower, upper, warm):
+        """``solve_node_lp`` with ``tree="cupdlpx"``: the node's LP over its
+        box (``lp_lower``/``lp_upper``) by cuPDLPx at ``node_lp_tolerance``
+        (else ``lp_tolerance``), as a ``jl.solve`` result. Its duals give
+        the node's Lagrangian bound like PDHG's (valid at any duals); an
+        infeasible node's are its scaled Farkas ray, so its bound passes the
+        cutoff. ``epochs`` counts cuPDLPx iterations."""
+        if self.interrupt.is_set():
+            return {"stop_reason": "interrupted", "converged": False, "epochs": 0}
+        seconds = self.seconds_left()
+        if seconds is not None and seconds <= 0:
+            return {"stop_reason": "time_limit", "converged": False, "epochs": 0}
+        tolerance = self.node_lp_kwargs.get(
+            "primal_feasibility_tolerance",
+            self.lp_kwargs.get("primal_feasibility_tolerance"),
+        )
+        solution = None
+        if warm is not None and warm[0] is not None:
+            solution = warm[0]
+        key = (id(self.mip), self.mip.A.shape, self.cut_version)
+        status, x, y_eq, y_ineq, iterations = self.cupdlpx_lp.solve(
+            self.mip,
+            key,
+            self.lp_lower(lower),
+            self.lp_upper(upper),
+            solution,
+            1e9 if seconds is None else seconds,
+            tolerance,
+        )
+        if status == "time_limit" and self.out_of_time():
+            return {"stop_reason": "time_limit", "converged": False, "epochs": iterations}
+        dtype = _wide(self.node_dtype)
+        state = SaddleState(
+            primal=jnp.asarray(x, dtype),
+            dual_ineq=jnp.asarray(y_ineq, dtype),
+            dual_eq=jnp.asarray(y_eq, dtype),
+        )
+        stop = {
+            "optimal": "converged",
+            "infeasible": "max_epochs",
+            "time_limit": "max_epochs",
+            "unconverged": "max_epochs",
+        }[status]
+        self.lp_epochs += iterations
+        return {
+            "solution": state,
+            "opt_state": None,
+            "converged": status == "optimal",
+            "stop_reason": stop,
+            "epochs": iterations,
+        }
 
     def detect(self, lp, result, max_epochs):
         """``detect_infeasibility`` warm-started from a solve's last point."""
@@ -16877,6 +17044,15 @@ class _BranchAndBound:
             "infeasible_nodes": self.infeasible_nodes,
             "unresolved_nodes": self.unresolved_nodes,
             "lean_tree": self.lean_stats,
+            "cupdlpx_nodes": (
+                None
+                if self.cupdlpx_lp is None
+                else {
+                    "solves": self.cupdlpx_lp.solves,
+                    "iterations": self.cupdlpx_lp.iterations,
+                    "seconds": self.cupdlpx_lp.seconds,
+                }
+            ),
             "integral_splits": self.integral_splits,
             "near_integral": {
                 "tries": self.near_integral_tries,
@@ -24470,6 +24646,16 @@ def solve(
       vertices where asked: each Gomory cut round, ``root_crossover`` and
       ``node_crossover``. A node's bound is the Lagrangian bound of its
       duals, rigorous whatever their accuracy.
+    * **cuPDLPx tree** (``tree="cupdlpx"``, experimental; needs the
+      ``cupdlpx`` package, ``pip install 'jaddle[cupdlpx]'``). The default
+      tree, but each node LP is solved by cuPDLPx (GPU PDHG) over the
+      searched rows instead of Jaddle's PDHG, one node at a time
+      (``batch_size=1``), warm from the parent's point, to
+      ``node_lp_tolerance``. The root, cut rounds, strong branching, dives
+      and the HiGHS lanes are unchanged. Nodes are bounded by the
+      Lagrangian bound of cuPDLPx's duals (valid at any accuracy); an
+      infeasible node's are its scaled Farkas ray. The result's
+      ``cupdlpx_nodes`` counts its solves, iterations and seconds.
     * **Lean tree** (``tree``; default ``"jaddle"``, the tree described
       here). With ``tree="lean"`` the root is unchanged (propagation,
       probing, the root LP, cut rounds, root heuristics), and the tree is
@@ -25864,6 +26050,7 @@ def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):
             },
             "exact_plunges": {"plunges": 0, "nodes": 0, "max depth": 0, "seconds": 0.0},
             "block_decomposition": None,
+            "cupdlpx_nodes": None,
             "exact_nodes": {
                 "solved": 0,
                 "infeasible": 0,

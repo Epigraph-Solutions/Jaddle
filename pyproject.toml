@@ -59,6 +59,8 @@ fast = ["numba>=0.61"]
 gpu_jump = ["numba-cuda[cu13]>=0.30"]
 # Symmetry detection in jm.solve (symmetry_generators): igraph bundles bliss.
 symmetry = ["igraph>=0.11"]
+# Node LPs on cuPDLPx (jm.solve(tree="cupdlpx"), experimental).
+cupdlpx = ["cupdlpx>=0.4.1"]
 test = ["pytest>=8", "cvxpy>=1.6", "numba>=0.61", "igraph>=0.11"]
 dev = ["jaddle[examples,test]", "build", "twine"]
 
