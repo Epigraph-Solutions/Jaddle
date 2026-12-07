@@ -38,7 +38,11 @@ functions. On the QP route the tolerances are relative (as
 the compiled route absolute (as ``jaddle_convex.solve`` tests them).
 """
 
+import hashlib
+import json
+import re
 import time
+from typing import NamedTuple
 
 import cvxpy as cp
 import cvxpy.settings as s
@@ -181,6 +185,32 @@ class _EqualByType:
 # Route 1: a CVXPY QP solver
 
 
+_MIQP_MESSAGE = (
+    "JADDLE solves mixed-integer LPs only; this problem has a quadratic objective."
+)
+
+
+def _qp_arrays(data):
+    """``P``, ``q``, the column bounds and the rows of CVXPY's QP data, as
+    float64 numpy/scipy arrays."""
+    P, q = data[s.P], np.asarray(data[s.Q], dtype=np.float64)
+    n = q.shape[0]
+    lower, upper = data[s.LOWER_BOUNDS], data[s.UPPER_BOUNDS]
+    lower = np.full(n, -np.inf) if lower is None else np.asarray(lower, float)
+    upper = np.full(n, np.inf) if upper is None else np.asarray(upper, float)
+    problem = dict(
+        A_eq=sp.csc_matrix(data[s.A]),
+        b_eq=np.asarray(data[s.B], dtype=np.float64),
+        A_ineq=sp.csc_matrix(data[s.F]),
+        b_ineq=np.asarray(data[s.G], dtype=np.float64),
+    )
+    return P, q, lower, upper, problem
+
+
+def _is_lp(P):
+    return P is None or P.nnz == 0 or not np.any(P.data)
+
+
 class JaddleSolver(_EqualByType, QpSolver):
     """
     Jaddle as a CVXPY QP solver: ``prob.solve(solver=JaddleSolver(), **opts)``.
@@ -235,25 +265,13 @@ class JaddleSolver(_EqualByType, QpSolver):
         options["verbose"] = verbose
         presolve = options.pop("presolve", True)
 
-        P, q = data[s.P], np.asarray(data[s.Q], dtype=np.float64)
+        P, q, lower, upper, problem = _qp_arrays(data)
         n = q.shape[0]
-        lower, upper = data[s.LOWER_BOUNDS], data[s.UPPER_BOUNDS]
-        lower = np.full(n, -np.inf) if lower is None else np.asarray(lower, float)
-        upper = np.full(n, np.inf) if upper is None else np.asarray(upper, float)
-        problem = dict(
-            A_eq=sp.csc_matrix(data[s.A]),
-            b_eq=np.asarray(data[s.B], dtype=np.float64),
-            A_ineq=sp.csc_matrix(data[s.F]),
-            b_ineq=np.asarray(data[s.G], dtype=np.float64),
-        )
-        is_lp = P.nnz == 0 or not np.any(P.data)
+        is_lp = _is_lp(P)
 
         if data.get(s.BOOL_IDX) or data.get(s.INT_IDX):
             if not is_lp:
-                raise cp.error.SolverError(
-                    "JADDLE solves mixed-integer LPs only; this problem has a"
-                    " quadratic objective."
-                )
+                raise cp.error.SolverError(_MIQP_MESSAGE)
             return _solve_mip(
                 q, problem, lower, upper, data[s.BOOL_IDX], data[s.INT_IDX],
                 verbose, solver_opts,
@@ -352,6 +370,30 @@ class JaddleSolver(_EqualByType, QpSolver):
 _MIP_LIMITS = ("time_limit", "node_limit", "interrupted")
 
 
+def _mip_lp(q, problem, lower, upper, bool_idx, int_idx):
+    """The float64 ``LP`` and integrality mask of CVXPY's QP data for a
+    mixed-integer LP (a minimisation, offset excluded)."""
+    n = q.shape[0]
+    integrality = np.zeros(n, dtype=bool)
+    integrality[list(bool_idx)] = True
+    integrality[list(int_idx)] = True
+    # CVXPY leaves a boolean variable's 0/1 range to the solver.
+    bool_idx = np.asarray(bool_idx, dtype=int)
+    lower, upper = lower.copy(), upper.copy()
+    lower[bool_idx] = np.maximum(lower[bool_idx], 0.0)
+    upper[bool_idx] = np.minimum(upper[bool_idx], 1.0)
+    lp = LP(
+        q,
+        problem["A_eq"],
+        problem["b_eq"],
+        problem["A_ineq"],
+        problem["b_ineq"],
+        lower,
+        upper,
+    )
+    return lp, integrality
+
+
 def _solve_mip(q, problem, lower, upper, bool_idx, int_idx, verbose, solver_opts):
     """``JaddleSolver``'s route for a mixed-integer LP: ``jaddle_mip.solve``
     on CVXPY's QP data (a minimisation, offset excluded)."""
@@ -363,25 +405,7 @@ def _solve_mip(q, problem, lower, upper, bool_idx, int_idx, verbose, solver_opts
         options.setdefault("lp_tolerance", tol)
     options["verbose"] = verbose
 
-    n = q.shape[0]
-    integrality = np.zeros(n, dtype=bool)
-    integrality[list(bool_idx)] = True
-    integrality[list(int_idx)] = True
-    # CVXPY leaves a boolean variable's 0/1 range to the solver.
-    bool_idx = np.asarray(bool_idx, dtype=int)
-    lower, upper = lower.copy(), upper.copy()
-    lower[bool_idx] = np.maximum(lower[bool_idx], 0.0)
-    upper[bool_idx] = np.minimum(upper[bool_idx], 1.0)
-
-    lp = LP(
-        q,
-        problem["A_eq"],
-        problem["b_eq"],
-        problem["A_ineq"],
-        problem["b_ineq"],
-        lower,
-        upper,
-    )
+    lp, integrality = _mip_lp(q, problem, lower, upper, bool_idx, int_idx)
     start = time.time()
     result = jm.solve(jm.MIP(lp, integrality), **options)
     result["wall_seconds"] = time.time() - start
@@ -425,6 +449,237 @@ def _invert_mip(solver, results, inverse_data):
         {},
         attr,
     )
+
+
+# %%
+# A CVXPY mixed-integer LP as a jaddle_mip.MIP or an MPS file
+class CvxpyMIP(NamedTuple):
+    """``to_mip``'s result.
+
+    * ``mip``: the ``jaddle_mip.MIP``, in the problem's own sense:
+      ``mip.objective(x)`` is ``problem.value`` at ``x``, constant included.
+    * ``lp``: the float64 ``LP`` (CVXPY's minimisation form, constant
+      excluded) the ``MIP`` was built from.
+    * ``integrality``: the boolean mask of its integer columns.
+    * ``offset``: the constant of the minimisation form.
+    * ``maximise``: whether the problem is a ``Maximize``.
+    * ``columns``: one dict per problem variable: ``name`` (unique),
+      ``shape``, ``start``, ``size`` and ``var_id`` (the CVXPY variable's
+      ``id``, of this process only). Its columns are
+      ``x[start:start + size].reshape(shape, order="F")``. Columns no
+      problem variable owns are CVXPY's auxiliary variables.
+    * ``chain``, ``inverse_data``: CVXPY's reduction chain, for ``unpack``.
+    """
+
+    mip: object
+    lp: LP
+    integrality: np.ndarray
+    offset: float
+    maximise: bool
+    columns: list
+    chain: object
+    inverse_data: list
+
+
+def _column_map(problem, chain, inverse_data):
+    """``CvxpyMIP.columns``: where each of the problem's variables sits in
+    the stuffed problem's ``x``."""
+    stuffed = None
+    renamed = {}
+    for reduction, inverse in zip(chain.reductions, inverse_data):
+        if hasattr(inverse, "var_offsets"):
+            stuffed = inverse
+        if type(reduction).__name__ == "CvxAttr2Constr" and inverse:
+            # (original id -> variable, ...), or () when nothing changed: a
+            # variable whose attributes became constraints is replaced by a
+            # plain one.
+            renamed = {vid: var.id for vid, var in inverse[0].items()}
+    if stuffed is None:
+        raise RuntimeError("CVXPY's reduction chain has no variable offsets")
+    columns, taken = [], {}
+    for var in problem.variables():
+        vid = renamed.get(var.id, var.id)
+        if vid not in stuffed.var_offsets:
+            continue
+        size = int(np.prod(stuffed.var_shapes[vid], dtype=int))
+        if size != var.size:  # a structured variable (symmetric, diag, ...)
+            continue
+        name = var.name()
+        if name in taken:
+            name = f"{name}#{var.id}"
+        taken[name] = True
+        columns.append(
+            dict(
+                name=name,
+                shape=list(var.shape),
+                start=int(stuffed.var_offsets[vid]),
+                size=size,
+                var_id=var.id,
+            )
+        )
+    return sorted(columns, key=lambda c: c["start"])
+
+
+def to_mip(problem):
+    """
+    A ``CvxpyMIP`` for a CVXPY problem that is a mixed-integer LP: its
+    ``mip`` is a ``jaddle_mip.MIP`` for ``jaddle_mip.solve``, and
+    ``unpack(cm, problem, x)`` maps a point of it back onto the problem's
+    variables. CVXPY's own reductions build it (as for
+    ``prob.solve(solver=JaddleSolver())``), so any DCP problem with a linear
+    objective and linear constraints after canonicalisation works: ``abs``,
+    ``maximum``, ``norm1`` and the like add auxiliary columns. Parameters are
+    taken at their current values. A problem with no integer variables is a
+    MIP with none.
+
+    Raises ``cvxpy.error.SolverError`` for a quadratic objective, and CVXPY's
+    errors for a problem that is not DCP or needs cones.
+    """
+    import jaddle.jaddle_mip as jm
+
+    data, chain, inverse_data = problem.get_problem_data(solver=JaddleSolver())
+    P, q, lower, upper, rows = _qp_arrays(data)
+    if not _is_lp(P):
+        raise cp.error.SolverError(_MIQP_MESSAGE)
+    lp, integrality = _mip_lp(
+        q, rows, lower, upper, data.get(s.BOOL_IDX) or [], data.get(s.INT_IDX) or []
+    )
+    offset = float(np.asarray(inverse_data[-1].inverse_data[s.OFFSET]))
+    maximise = isinstance(problem.objective, cp.Maximize)
+    mip = jm.MIP(lp, integrality, offset=offset, maximise=maximise)
+    return CvxpyMIP(
+        mip=mip,
+        lp=lp,
+        integrality=integrality,
+        offset=offset,
+        maximise=maximise,
+        columns=_column_map(problem, chain, inverse_data),
+        chain=chain,
+        inverse_data=inverse_data,
+    )
+
+
+def unpack(cm, problem, x):
+    """
+    Put a point ``x`` of ``cm.mip`` (``cm = to_mip(problem)``; a
+    ``jaddle_mip.solve`` result's ``"x"``, a pool file, ...) into the
+    problem's variables, as a solve would: ``var.value`` is set,
+    ``problem.value`` is its objective (constant included) and
+    ``problem.status`` is ``OPTIMAL`` (whether ``x`` is optimal or not).
+    CVXPY rounds the values of integer and boolean variables. Returns
+    ``{name: value}`` for the variables, named as in ``cm.columns``.
+    """
+    x = np.asarray(x, dtype=np.float64).reshape(-1)
+    n = cm.lp.c.shape[0]
+    if x.shape[0] != n:
+        raise ValueError(f"x has {x.shape[0]} entries for {n} columns")
+    results = dict(
+        mip=True,
+        x=x,
+        status="optimal",
+        objective=float(np.asarray(cm.lp.c, dtype=np.float64) @ x),
+        wall_seconds=0.0,
+        nodes=0,
+    )
+    problem.unpack_results(results, cm.chain, cm.inverse_data)
+    by_id = {var.id: var for var in problem.variables()}
+    return {
+        col["name"]: np.asarray(by_id[col["var_id"]].value, dtype=np.float64)
+        for col in cm.columns
+    }
+
+
+def _mps_name(text):
+    return re.sub(r"\s+", "_", text) or "_"
+
+
+def column_names(cm):
+    """One name per column of ``cm.mip``: ``x`` for a scalar variable,
+    ``x[i]``/``x[i_j]`` for its entries (in CVXPY's column-major order),
+    ``_aux<j>`` for CVXPY's auxiliary columns."""
+    n = cm.lp.c.shape[0]
+    names = [f"_aux{j}" for j in range(n)]
+    for col in cm.columns:
+        base = _mps_name(col["name"])
+        shape = tuple(col["shape"])
+        for k in range(col["size"]):
+            if not shape:
+                names[col["start"] + k] = base
+            else:
+                idx = np.unravel_index(k, shape, order="F")
+                names[col["start"] + k] = f"{base}[{'_'.join(map(str, idx))}]"
+    return names
+
+
+def fingerprint(cm):
+    """A short hash of the model's numbers (objective, rows, bounds,
+    integrality, constant and sense): ``unpack`` checks a point's model
+    against the one an MPS file was written from."""
+    lp = cm.lp
+    h = hashlib.sha256()
+    for part in (
+        lp.c,
+        lp.b_eq,
+        lp.b_ineq,
+        lp.lower_bounds,
+        lp.upper_bounds,
+        cm.integrality,
+        [cm.offset, float(cm.maximise)],
+    ):
+        h.update(np.ascontiguousarray(np.asarray(part, dtype=np.float64)).tobytes())
+    for A in (lp.A_eq, lp.A_ineq):
+        A = sp.csr_matrix(A, dtype=np.float64)
+        A.sum_duplicates()
+        A.sort_indices()
+        for part in (A.data, A.indices, A.indptr, np.asarray(A.shape)):
+            h.update(np.ascontiguousarray(part).tobytes())
+    return h.hexdigest()[:16]
+
+
+def write_mps(problem, path, source=None):
+    """
+    Write a CVXPY mixed-integer LP (see ``to_mip``) to ``path`` as an MPS
+    file any MIP solver reads, its columns named after the problem's
+    variables (``column_names``), with its objective sense and constant.
+    Next to it, ``<path>.columns.json`` holds the column map
+    (``CvxpyMIP.columns``), the column count and the model's
+    ``fingerprint``, and ``source`` if given. Returns the ``CvxpyMIP``.
+    """
+    import highspy
+
+    from jaddle import highs_helpers as hh
+
+    cm = to_mip(problem)
+    model = hh.jaddle_lp_to_highs(cm.lp, cm.integrality)
+    if cm.maximise:
+        model.col_cost_ = -np.asarray(model.col_cost_)
+        model.offset_ = -cm.offset
+        model.sense_ = highspy.ObjSense.kMaximize
+    else:
+        model.offset_ = cm.offset
+    model.col_names_ = column_names(cm)
+    model.row_names_ = [f"r{i}" for i in range(model.num_row_)]
+    highs = highspy.Highs()
+    highs.setOptionValue("output_flag", False)
+    if highs.passModel(model) == highspy.HighsStatus.kError:
+        raise RuntimeError("HiGHS rejected the model")
+    path = str(path)
+    if highs.writeModel(path) == highspy.HighsStatus.kError:
+        raise RuntimeError(f"HiGHS could not write {path}")
+    meta = dict(
+        source=None if source is None else str(source),
+        n_columns=int(cm.lp.c.shape[0]),
+        n_integer=int(cm.integrality.sum()),
+        n_rows=int(model.num_row_),
+        sense="maximize" if cm.maximise else "minimize",
+        fingerprint=fingerprint(cm),
+        variables=[
+            {k: v for k, v in col.items() if k != "var_id"} for col in cm.columns
+        ],
+    )
+    with open(path + ".columns.json", "w") as fh:
+        json.dump(meta, fh, indent=1)
+    return cm
 
 
 # %%

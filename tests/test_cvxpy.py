@@ -454,3 +454,183 @@ def test_mip_solve_routes_to_branch_and_bound():
     jcv.solve(problem)
     assert problem.status == cp.OPTIMAL
     assert problem.value == pytest.approx(ref, rel=1e-6)
+
+
+# %%
+# A CVXPY MIP as a jaddle_mip.MIP or an MPS file (jaddle_cvxpy.to_mip,
+# write_mps, unpack; jaddle.cvxpy_import)
+
+
+def mixed_model():
+    """A Maximize with a constant, a matrix of integers, booleans, a nonneg
+    scalar, an unnamed free vector and an abs (an auxiliary column)."""
+    x = cp.Variable((2, 2), integer=True, name="x")
+    y = cp.Variable(2, boolean=True, name="y")
+    z = cp.Variable(nonneg=True, name="z")
+    w = cp.Variable(3)
+    problem = cp.Problem(
+        cp.Maximize(cp.sum(x) + 2 * cp.sum(y) + 5 - z + w[0] - cp.abs(w[1] - 0.5)),
+        [x <= 4, x >= 0, x[0, 0] + y[0] <= 3 + z, w <= 1, w >= -1, cp.sum(x) <= 11.5],
+    )
+    return problem, (x, y, z, w)
+
+
+def highs_on_mps(path):
+    import highspy
+
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    h.readModel(str(path))
+    h.run()
+    return h.getInfo().objective_function_value, np.array(h.getSolution().col_value)
+
+
+def test_write_mps_round_trip(tmp_path):
+    problem, variables = mixed_model()
+    ref = highs_value(problem)
+    ref_values = [np.copy(v.value) for v in variables]
+    path = tmp_path / "m.mps"
+    cm = jcv.write_mps(problem, path, source="m.py")
+
+    value, x = highs_on_mps(path)
+    assert value == pytest.approx(ref, abs=1e-6)
+    # The MIP is in the problem's own sense, constant included.
+    assert cm.maximise and cm.mip.objective(x) == pytest.approx(ref, abs=1e-6)
+
+    values = jcv.unpack(cm, problem, x)
+    assert problem.value == pytest.approx(ref, abs=1e-6)
+    assert list(values) == ["x", "y", "z", variables[3].name()]
+    # The optimum is not unique in w, so only the integer parts are compared.
+    np.testing.assert_allclose(values["x"].sum(), ref_values[0].sum(), atol=1e-6)
+    np.testing.assert_allclose(values["y"], ref_values[1], atol=1e-6)
+    assert values["x"].shape == (2, 2)
+
+    meta = __import__("json").loads((tmp_path / "m.mps.columns.json").read_text())
+    assert meta["source"] == "m.py" and meta["sense"] == "maximize"
+    assert meta["n_columns"] == cm.lp.c.shape[0] == len(jcv.column_names(cm))
+    assert meta["n_integer"] == 6
+    assert meta["fingerprint"] == jcv.fingerprint(jcv.to_mip(mixed_model()[0]))
+    assert [c["name"] for c in meta["variables"]][:3] == ["x", "y", "z"]
+    assert "var_id" not in meta["variables"][0]
+
+
+def test_column_names():
+    problem, _ = mixed_model()
+    names = jcv.column_names(jcv.to_mip(problem))
+    # Column-major, as CVXPY stacks a matrix variable.
+    assert names[:7] == ["x[0_0]", "x[1_0]", "x[0_1]", "x[1_1]", "y[0]", "y[1]", "z"]
+    assert names[-1].startswith("_aux")
+    assert len(set(names)) == len(names)
+
+
+def test_jaddle_mip_solves_a_cvxpy_problem():
+    import jaddle.jaddle_mip as jm
+
+    problem, x = mip_knapsack()
+    ref = highs_value(problem)
+    result = jm.solve(problem)
+    assert result["status"] == "optimal"
+    assert result["objective"] == pytest.approx(ref, rel=1e-6)
+    values = jcv.unpack(jcv.to_mip(problem), problem, result["x"])
+    assert problem.value == pytest.approx(ref, rel=1e-6)
+    assert_integral(x)
+    np.testing.assert_allclose(values[x.name()], x.value)
+
+
+def test_write_mps_solves_with_jaddle(tmp_path):
+    import jaddle.jaddle_mip as jm
+
+    problem, _ = mip_knapsack(seed=1)
+    ref = highs_value(problem)
+    jcv.write_mps(problem, tmp_path / "k.mps")
+    result = jm.solve(str(tmp_path / "k.mps"))
+    assert result["objective"] == pytest.approx(ref, rel=1e-6)
+
+
+def test_to_mip_quadratic_objective_raises():
+    y = cp.Variable(3, integer=True)
+    problem = cp.Problem(cp.Minimize(cp.sum_squares(y)), [y >= 0.5])
+    with pytest.raises(cp.error.SolverError, match="mixed-integer LPs only"):
+        jcv.to_mip(problem)
+
+
+MODEL_SCRIPT = """
+import cvxpy as cp
+import numpy as np
+v = np.array([4.0, 3.0, 5.0, 2.0])
+x = cp.Variable(4, boolean=True, name="pick")
+{BODY}
+"""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "problem = cp.Problem(cp.Maximize(v @ x), [cp.sum(x) <= 2])",
+        "knapsack = cp.Problem(cp.Maximize(v @ x), [cp.sum(x) <= 2])",
+        "def build():\n    return cp.Problem(cp.Maximize(v @ x), [cp.sum(x) <= 2])",
+        "problem = cp.Problem(cp.Maximize(v @ x), [cp.sum(x) <= 2])\n"
+        "other = cp.Problem(cp.Minimize(v @ x))",
+    ],
+    ids=["problem", "single", "build", "problem-wins"],
+)
+def test_load_problem_conventions(tmp_path, body):
+    from jaddle.cvxpy_import import load_problem
+
+    script = tmp_path / "model.py"
+    script.write_text(MODEL_SCRIPT.replace("{BODY}", body))
+    problem = load_problem(script)
+    assert problem.solve(solver=cp.HIGHS) == pytest.approx(9.0)
+
+
+@pytest.mark.parametrize(
+    "body, match",
+    [
+        ("pass", "defines no cvxpy.Problem"),
+        (
+            "a = cp.Problem(cp.Maximize(v @ x))\nb = cp.Problem(cp.Minimize(v @ x))",
+            "several",
+        ),
+        ("def build():\n    return 3", "not a cvxpy.Problem"),
+    ],
+)
+def test_load_problem_errors(tmp_path, body, match):
+    from jaddle.cvxpy_import import load_problem
+
+    script = tmp_path / "model.py"
+    script.write_text(MODEL_SCRIPT.replace("{BODY}", body))
+    with pytest.raises((ValueError, TypeError), match=match):
+        load_problem(script)
+
+
+def test_cvxpy_import_cli(tmp_path, capsys):
+    from jaddle import cvxpy_import
+
+    script = tmp_path / "model.py"
+    script.write_text(
+        MODEL_SCRIPT.replace(
+            "{BODY}", "problem = cp.Problem(cp.Maximize(v @ x + 1), [cp.sum(x) <= 2])"
+        )
+    )
+    run = tmp_path / "run"
+    cvxpy_import.main(["export", str(script), str(run / "model.mps")])
+    assert "4 columns (4 integer)" in capsys.readouterr().out
+    value, x = highs_on_mps(run / "model.mps")
+    assert value == pytest.approx(10.0)
+    np.save(run / "final_x.npy", x)
+
+    # The model.mps next to the point is found and checked.
+    cvxpy_import.main(["unpack", str(script), str(run / "final_x.npy")])
+    out = capsys.readouterr().out
+    assert "objective 10.0" in out
+    saved = np.load(run / "final_x_values.npz")
+    np.testing.assert_allclose(saved["pick"], [1, 0, 1, 0])
+    assert float(saved["_objective"]) == pytest.approx(10.0)
+
+    script.write_text(
+        MODEL_SCRIPT.replace(
+            "{BODY}", "problem = cp.Problem(cp.Maximize(v @ x + 1), [cp.sum(x) <= 3])"
+        )
+    )
+    with pytest.raises(ValueError, match="no longer builds"):
+        cvxpy_import.main(["unpack", str(script), str(run / "final_x.npy")])

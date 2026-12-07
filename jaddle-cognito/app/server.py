@@ -109,7 +109,8 @@ def run_dir_from(value):
     return path.resolve()
 
 
-MODEL_FILE = re.compile(r"\.(mps|lp|mof\.json)(\.(gz|bz2|xz|zst))?$", re.I)
+# Model files HiGHS reads, and CVXPY model scripts (see prepare_model).
+MODEL_FILE = re.compile(r"(\.(mps|lp|mof\.json)(\.(gz|bz2|xz|zst))?|\.py)$", re.I)
 
 
 def complete_path(text, dirs_only=False, limit=200):
@@ -507,6 +508,88 @@ def model_from_seed(run_dir):
 
 
 # ---------------------------------------------------------------------------
+# CVXPY models: a .py model script becomes the run folder's model.mps
+# ---------------------------------------------------------------------------
+CVXPY_EXPORT_SECONDS = 600
+
+# Added to the prompt when the model is a CVXPY script.
+CVXPY_NOTE = """## The model is a CVXPY script
+`{MODEL_PATH}` was generated from the CVXPY model script `{SOURCE}` (by `python -m jaddle.cvxpy_import export`). Treat the MPS file as the model, and don't edit or regenerate it while Jaddle runs. Its columns are named after the CVXPY variables: `x[i_j]` for entry (i, j) of `x`, in CVXPY's column-major order, and `_aux<j>` for the auxiliary columns CVXPY's canonicalisation adds. `{MODEL_PATH}.columns.json` maps each variable to its columns. Points (`pool/*.npy`, `final_x.npy`) are in these columns.
+When you report the final answer, also map it back onto the model's variables: `python -m jaddle.cvxpy_import unpack {SOURCE} final_x.npy` (or a pool file) prints the objective and every variable and saves them next to the point.
+"""
+
+
+def is_cvxpy_script(model_path):
+    return bool(model_path) and Path(model_path).suffix.lower() == ".py"
+
+
+def model_source(run_dir):
+    """The CVXPY script behind the run folder's model.mps, if that is the model its seed solves."""
+    try:
+        meta = json.loads((run_dir / "model_source.json").read_text())
+    except (OSError, ValueError):
+        return None
+    seeded = model_from_seed(run_dir)
+    return meta.get("source") if seeded in (None, meta.get("mps")) else None
+
+
+def shown_model(run_dir):
+    """The model to show for a run folder: the CVXPY script if there is one, else the seed's model file."""
+    return model_source(run_dir) or model_from_seed(run_dir)
+
+
+def solved_model(model_path, run_dir):
+    """The file Jaddle and the agent solve for a model path: itself, or the run folder's model.mps for a CVXPY script."""
+    if is_cvxpy_script(model_path):
+        return str(run_dir / "model.mps")
+    return str(Path(model_path).expanduser())
+
+
+def prepare_model(model_path, run_dir):
+    """Make the model file ready and return its path. A CVXPY model script (.py) is run once, in a
+    subprocess with Jaddle's Python, and its problem written to the run folder's model.mps (see
+    jaddle/cvxpy_import.py); this is skipped when model.mps is newer than the script."""
+    if not is_cvxpy_script(model_path):
+        return str(Path(model_path).expanduser())
+    src = Path(model_path).expanduser().resolve()
+    out = Path(solved_model(model_path, run_dir))
+    meta = Path(str(out) + ".columns.json")
+    fresh = False
+    if out.exists() and meta.exists():
+        try:
+            recorded = json.loads(meta.read_text()).get("source")
+        except ValueError:
+            recorded = None
+        fresh = recorded == str(src) and out.stat().st_mtime >= src.stat().st_mtime
+    if not fresh:
+        if out.exists() and jaddle_process(run_dir) is not None:
+            raise ValueError("Jaddle is running on this folder's model.mps: stop it before the CVXPY model is rebuilt")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        # On the CPU: the export needs no accelerator, and must not take memory from a solve.
+        env = dict(os.environ, JAX_PLATFORMS="cpu", XLA_PYTHON_CLIENT_PREALLOCATE="false")
+        try:
+            proc = subprocess.run(
+                [jaddle_python(), "-m", "jaddle.cvxpy_import", "export", str(src), str(out)],
+                cwd=str(src.parent), env=env, capture_output=True, text=True,
+                timeout=CVXPY_EXPORT_SECONDS, stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError(f"building the CVXPY model {src.name} took over {CVXPY_EXPORT_SECONDS} s") from None
+        if proc.returncode != 0:
+            tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-8:])
+            raise ValueError(f"could not build the CVXPY model {src.name}:\n{tail}")
+    (run_dir / "model_source.json").write_text(json.dumps({"source": str(src), "kind": "cvxpy", "mps": str(out)}, indent=1))
+    return str(out)
+
+
+def cvxpy_note(model_path, run_dir):
+    if not is_cvxpy_script(model_path):
+        return ""
+    src = str(Path(model_path).expanduser().resolve())
+    return "\n\n" + CVXPY_NOTE.replace("{MODEL_PATH}", solved_model(model_path, run_dir)).replace("{SOURCE}", src)
+
+
+# ---------------------------------------------------------------------------
 # Machine and processes
 # ---------------------------------------------------------------------------
 _gpu_cache = {"t": 0.0, "value": None}
@@ -838,7 +921,7 @@ def state(run_dir):
         "logs": log_files(run_dir),
         "alerts": alerts(status, status_age, procs, mach),
         "seed": (run_dir / "run_jaddle.py").exists(),
-        "model_path": model_from_seed(run_dir),
+        "model_path": shown_model(run_dir),
         "checkpoint": {"exists": ckpt.exists(), "t": ckpt.stat().st_mtime, "size": ckpt.stat().st_size} if ckpt.exists() else None,
         "agent": agent_state(run_dir),
     }
@@ -968,7 +1051,7 @@ def agent_start(body):
         raise ValueError("an agent session is already running for this run folder")
     model_path = (body.get("model_path") or "").strip()
     if not model_path and body.get("join") and run_dir.is_dir():
-        model_path = model_from_seed(run_dir) or ""
+        model_path = shown_model(run_dir) or ""
     if not model_path:
         raise ValueError("give the model path")
     if not Path(model_path).expanduser().exists():
@@ -979,13 +1062,15 @@ def agent_start(body):
         raise ValueError("the time budget and the cadence must be positive")
     run_dir.mkdir(parents=True, exist_ok=True)
     prompt, missing = console_prompt(body, {
-        "MODEL_PATH": str(Path(model_path).expanduser()),
+        # Joining a running solve never rebuilds its model.
+        "MODEL_PATH": solved_model(model_path, run_dir) if body.get("join") else prepare_model(model_path, run_dir),
         "TIME_BUDGET": human_minutes(minutes),
         "CADENCE": f"{cadence:g}",
         "LOG_DIR": str(run_dir),
     }, run_dir)
     if missing:
         raise ValueError("unfilled template fields: " + ", ".join(missing))
+    prompt += cvxpy_note(model_path, run_dir)
     agent_dir = run_dir / "agent"
     agent_dir.mkdir(exist_ok=True)
     if (agent_dir / "stream.jsonl").exists():  # keep earlier sessions' transcripts
@@ -1066,12 +1151,14 @@ def agent_stop(body):
 
 def agent_preview(body):
     run_dir = run_dir_from(body.get("dir"))
+    model_path = (body.get("model_path") or "").strip() or (shown_model(run_dir) if run_dir.is_dir() else None)
     prompt, missing = console_prompt(body, {
-        "MODEL_PATH": (body.get("model_path") or "").strip() or (model_from_seed(run_dir) if run_dir.is_dir() else None),
+        "MODEL_PATH": solved_model(model_path, run_dir) if model_path else None,
         "TIME_BUDGET": human_minutes(body["budget_minutes"]) if body.get("budget_minutes") else None,
         "CADENCE": f"{float(body['cadence']):g}" if body.get("cadence") else None,
         "LOG_DIR": str(run_dir),
     }, run_dir if body.get("join") else None)
+    prompt += cvxpy_note(model_path, run_dir)
     return {"prompt": prompt, "missing": missing}
 
 
@@ -1182,7 +1269,7 @@ def jaddle_start(body):
         if not model_path or not Path(model_path).expanduser().exists():
             raise ValueError("there is no run_jaddle.py yet: give an existing model path to write it")
         run_dir.mkdir(parents=True, exist_ok=True)
-        seed.write_text(bake_seed(seed_script(str(Path(model_path).expanduser()), run_dir), chosen))
+        seed.write_text(bake_seed(seed_script(prepare_model(model_path, run_dir), run_dir), chosen))
     # The Settings switchboard's choices go in as the seed's extra settings (so they hold for an
     # existing run_jaddle.py and on resume); the Jaddle tab's JSON field has the last word.
     extra = body.get("extra") or ""

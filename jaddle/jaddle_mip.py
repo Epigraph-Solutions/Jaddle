@@ -24025,7 +24025,11 @@ def solve(
 
     ``model`` is a ``MIP``, or anything ``from_highs`` reads: a path to a file
     HiGHS reads, a ``highspy.Highs`` with a model loaded or a
-    ``highspy.HighsLp``.
+    ``highspy.HighsLp``. It may also be a ``cvxpy.Problem`` that is a
+    mixed-integer LP (``jaddle_cvxpy.to_mip``): the result's ``"x"`` is then
+    in the columns of ``to_mip(problem).mip``, which
+    ``jaddle_cvxpy.unpack`` maps back onto the problem's variables (or solve
+    with ``problem.solve(solver=jaddle_cvxpy.JaddleSolver())``, which does).
 
     The search:
 
@@ -25697,6 +25701,10 @@ def solve(
 
 def _solve_model(model, presolve, precision, highs_options, feasibility_tolerance, settings):
     """The search of ``solve``, with or without HiGHS's presolve."""
+    if _is_cvxpy_problem(model):
+        from jaddle.jaddle_cvxpy import to_mip
+
+        model = to_mip(model).mip
     with jo.local_settings(precision=precision):
         if presolve:
             return _solve_with_presolve(
@@ -25718,6 +25726,15 @@ def _solve_model(model, presolve, precision, highs_options, feasibility_toleranc
         else:
             mip = from_highs(model, highs_options=highs_options)
         return _BranchAndBound(mip, **settings).run()
+
+
+def _is_cvxpy_problem(model):
+    """Whether ``model`` is a ``cvxpy.Problem``, without importing CVXPY
+    when it is not loaded (an optional dependency)."""
+    import sys
+
+    cvxpy = sys.modules.get("cvxpy")
+    return cvxpy is not None and isinstance(model, cvxpy.Problem)
 
 
 def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):

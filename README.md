@@ -989,6 +989,30 @@ and sends a wrap-up message when the time budget runs out. The transcript,
 cost and state are kept in `{LOG_DIR}/agent/`, and an ended session can be
 resumed. The console only accepts requests from the local machine.
 
+**CVXPY models.** The Model field also takes a CVXPY model script: a `.py`
+file that defines a global `problem` (a `cvxpy.Problem`), exactly one
+`cvxpy.Problem` under any name, or a function `build()` that returns one.
+The problem must be a mixed-integer LP once CVXPY has canonicalised it.
+Before the first Run or Orchestrate, the console runs the script once (in a
+subprocess, on the CPU) and writes its problem to the run folder's
+`model.mps`, together with `model.mps.columns.json`, the map from variables
+to columns. From then on Jaddle, the seed script and the agent's own workers
+all use that MPS file as an ordinary model. The script runs again only when
+it is newer than `model.mps`. Parameters are taken at the values the script
+gives them. The columns are named after the variables (`x[i_j]`, in CVXPY's
+column-major order), and the agent's prompt explains the mapping. To read a
+point (`final_x.npy`, or a pool file) as the model's variables:
+
+```bash
+python -m jaddle.cvxpy_import unpack model.py final_x.npy   # prints them, saves final_x_values.npz
+python -m jaddle.cvxpy_import export model.py out.mps       # the conversion on its own
+```
+
+Outside the console, `jaddle_cvxpy.to_mip(problem)` gives the `jm.MIP`,
+`jaddle_cvxpy.write_mps(problem, path)` writes the file, and
+`jm.solve(problem)` accepts the problem itself. In each case,
+`jaddle_cvxpy.unpack` maps the result's `"x"` back onto the variables.
+
 ## The convex programming solver
 
 ### Problem form
