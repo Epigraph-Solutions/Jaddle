@@ -982,28 +982,11 @@ function setupPanels() {
   });
   div.addEventListener("dblclick", () => { delete st.width; apply(); savePanels(); drawCharts(); });
 
-  // Focus: every panel minimised and the Claude panel hidden, the headline stats alone;
-  // a second click puts back what was open before
-  const cards = () => [...document.querySelectorAll(".card[data-panel]")];
-  const focusBtn = $("panels-focus");
-  const showFocus = () => { const on = !!panelState.focus; focusBtn.classList.toggle("on", on); focusBtn.textContent = on ? "Exit focus" : "Focus"; };
-  focusBtn.addEventListener("click", () => {
-    const f = panelState.focus;
-    if (f) {
-      for (const c of cards()) c._setCollapsed(f.collapsed.includes(c.dataset.panel));
-      setAgentHidden(f.agentHidden);
-      delete panelState.focus;
-    } else {
-      panelState.focus = { collapsed: cards().filter((c) => c.classList.contains("collapsed")).map((c) => c.dataset.panel),
-                           agentHidden: document.body.classList.contains("agent-hidden") };
-      for (const c of cards()) c._setCollapsed(true);
-      setAgentHidden(true);
-    }
-    savePanels(); showFocus();
-  });
-  showFocus();
-  // the app opens in focus; Exit focus brings back the layout of the last visit
-  if (!panelState.focus) focusBtn.click();
+  // Focus minimises every panel, leaving the headline stats; the app opens that way
+  const focus = () => { for (const c of document.querySelectorAll(".card[data-panel]")) c._setCollapsed(true); };
+  delete panelState.focus; savePanels();   // the old toggle's saved layout
+  $("panels-focus").addEventListener("click", focus);
+  focus();
 }
 
 function setAgentHidden(hidden) {
