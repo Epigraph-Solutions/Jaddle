@@ -10,6 +10,9 @@ Standard library only (numpy, when importable, adds node bounds and depths).
 
 Usage:
     python jaddle-cognito/app/server.py [--run-dir DIR] [--port 8765] [--open]
+    python jaddle-cognito/app/server.py --run MODEL [--run-dir DIR] [--settings JSON] [--resume] [--detach]
+    python jaddle-cognito/app/server.py --orchestrate MODEL [--run-dir DIR] [--budget MIN] [--detach] ...
+The last two work without the web console: see cli.py.
 then open http://127.0.0.1:8765 (--open does that for you, and only opens the
 browser if the console is already running on that port). --open uses a
 Chromium-family browser's app mode (a window with no tabs or address bar) when
@@ -1290,8 +1293,8 @@ def jaddle_start(body):
         n += 1
     log = run_dir / f"jaddle_run{n}.log"
     with open(log, "ab") as fh:
-        subprocess.Popen(args, cwd=str(run_dir), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-    return {"ok": True, "log": log.name}
+        proc = subprocess.Popen(args, cwd=str(run_dir), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    return {"ok": True, "log": log.name, "pid": proc.pid}
 
 
 def signal_process(body, roles=None):
@@ -1476,11 +1479,16 @@ def open_console(url: str) -> None:
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--run-dir", help="run folder to open first")
+    p.add_argument("--run-dir", help="run folder to open first (with --run or --orchestrate: the run folder, "
+                                     "default ./cognito_runs/<model name>)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--open", action="store_true", help="open the console in a browser window (app mode when possible)")
+    import cli  # the command-line modes: --run, --orchestrate
+    cli.add_arguments(p)
     args = p.parse_args()
+    if args.run or args.orchestrate:
+        sys.exit(cli.main(args))
     Handler.default_dir = str(Path(args.run_dir).expanduser().resolve()) if args.run_dir else None
     browse_host = "127.0.0.1" if args.host in ("", "0.0.0.0", "::") else args.host
     url = f"http://{browse_host}:{args.port}/"
