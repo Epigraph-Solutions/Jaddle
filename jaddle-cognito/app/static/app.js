@@ -251,8 +251,8 @@ function renderInbox(inbox) {
 }
 
 // ---------- charts ----------
-// Three charts share one time axis: bounds, gap (log) and nodes. Zoom with the wheel (time
-// around the cursor; Shift+wheel zooms the bounds value axis), drag a box on the bounds chart
+// Three charts share one time axis: bounds, gap (log) and nodes. Zoom with Alt+wheel (time
+// around the cursor; Alt+Shift+wheel zooms the bounds value axis; a plain wheel scrolls the page), drag a box on the bounds chart
 // to zoom into it, drag on the gap or nodes chart to pick a time span, Shift+drag (or Alt+drag) to pan,
 // double-click or "Reset zoom" to see everything again. While zoomed out the view follows the run.
 async function pollSeries() {
@@ -273,7 +273,7 @@ function timeTicks(t0, t1, n = 7) {
   for (let v = Math.ceil(t0 / step) * step; v <= t1 + 1e-9; v += step) out.push(+v.toPrecision(12)); return out;
 }
 const fmtTick = (s) => (s % 1 ? s.toFixed(1) + "s" : fmtClock(s));
-const M = { l: 92, r: 96, t: 10, b: 22 };
+const M = { l: 92, r: 96, t: 10, b: 22 };  // l is set per draw to fit the value labels
 const EV_COLORS = ["#e8730c", "#0f9d74", "#c2185b", "#7b5cd6", "#2a8fbd", "#9a6b00", "#d94e3a", "#4a7f2c"];
 const evColor = (src) => { const keys = Object.keys((S.series && S.series.legend) || {}).sort();
   let i = keys.indexOf(src); if (i < 0) i = [...src].reduce((a, c) => a + c.charCodeAt(0), 0); return EV_COLORS[i % EV_COLORS.length]; };
@@ -296,9 +296,6 @@ function drawCharts() {
   const tEnd = Math.max(pts[pts.length - 1][0], 1);
   const v = S.view || {};
   const t0 = v.t0 ?? 0, t1 = v.t1 ?? tEnd;
-  const pw = W - M.l - M.r;
-  const x = (t) => M.l + pw * (t - t0) / (t1 - t0);
-  const tAt = (px) => t0 + (px - M.l) / pw * (t1 - t0);
   // rows in view, plus the one before (step lines carry it in) and after
   let i0 = pts.findIndex((p) => p[0] >= t0); if (i0 < 0) i0 = pts.length - 1; i0 = Math.max(0, i0 - 1);
   let i1 = pts.findIndex((p) => p[0] > t1); if (i1 < 0) i1 = pts.length - 1;
@@ -321,6 +318,12 @@ function drawCharts() {
     lo = Math.min(...vals); hi = Math.max(...vals);
     const pad = (hi - lo) * 0.06 || Math.abs(hi) * 1e-6 || 1; lo -= pad; hi += pad;
   }
+  // the plot starts just right of its widest value label
+  const yTicks = niceTicks(lo, hi, 6);
+  M.l = Math.max(36, 10 + 6.6 * Math.max(...yTicks.map((q) => fmtNum(q, 5).length)));
+  const pw = W - M.l - M.r;
+  const x = (t) => M.l + pw * (t - t0) / (t1 - t0);
+  const tAt = (px) => t0 + (px - M.l) / pw * (t1 - t0);
   const ph = H - M.t - M.b;
   const y = (q) => M.t + ph * (1 - (q - lo) / (hi - lo));
   const yAt = (py) => lo + (1 - (py - M.t) / ph) * (hi - lo);
@@ -336,7 +339,7 @@ function drawCharts() {
   defs.append(grad); svgB.append(defs);
 
   const xt = timeTicks(t0, t1);
-  axes(svgB, niceTicks(lo, hi, 6), y, W, H, (q) => fmtNum(q, 5), xt, x);
+  axes(svgB, yTicks, y, W, H, (q) => fmtNum(q, 5), xt, x);
   const plot = svgEl("g", { "clip-path": "url(#clipB)" }); svgB.append(plot);
   // spans where HiGHS supplied the bound
   for (let i = 0; i < vis.length - 1; i++) if (vis[i][6]) {
@@ -371,7 +374,7 @@ function drawCharts() {
   inView.forEach(([q, cls, label], k) => { const t = svgEl("text", { x: W - M.r + 6, y: ys[k] + 4, class: "ref-label " + cls }); t.textContent = label + " " + fmtNum(q, 6); svgB.append(t); });
   if (clipped) {
     const t = svgEl("text", { x: M.l + 6, y: M.t + 12, class: "clip-note" });
-    t.textContent = `${clipped} value${clipped > 1 ? "s" : ""} off scale · Shift+wheel to zoom out`; svgB.append(t);
+    t.textContent = `${clipped} value${clipped > 1 ? "s" : ""} off scale · Alt+Shift+wheel to zoom out`; svgB.append(t);
   }
 
   // ---- gap, log scale
@@ -442,8 +445,10 @@ function drawCharts() {
     });
     hit.addEventListener("dblclick", () => setView(null));
     hit.addEventListener("wheel", (e) => {
+      if (!e.altKey) return;   // a plain wheel scrolls the page; Alt+wheel zooms
       e.preventDefault();
-      const [px, py] = local(e), f = Math.exp(Math.sign(e.deltaY) * 0.18);
+      // Shift turns some wheels sideways (deltaX), so read whichever moved
+      const [px, py] = local(e), f = Math.exp(Math.sign(e.deltaY || e.deltaX) * 0.18);
       if (box && e.shiftKey) {   // value axis
         const c = yAt(py); setView({ t0: v.t0 ?? null, t1: v.t1 ?? null, y0: c - (c - lo) * f, y1: c + (hi - c) * f });
       } else {
@@ -886,6 +891,121 @@ function setupAgent() {
 }
 
 // ---------- Claude panel visibility ----------
+// ---------- panels: collapse and resize ----------
+// Every card in the main column gets a collapse button in its head and a grip on its bottom edge
+// (drag for height, double-click to fit its content again). Cards side by side get a divider
+// between them, and the Claude panel one on its left edge. The layout is kept in localStorage.
+const PANELS_KEY = "cognito.panels";
+const panelState = (() => { try { return JSON.parse(localStorage.getItem(PANELS_KEY)) || {}; } catch { return {}; } })();
+const savePanels = () => localStorage.setItem(PANELS_KEY, JSON.stringify(panelState));
+const panelOf = (k) => (panelState[k] ||= {});
+
+function dragY(e, onMove, onDone) {
+  e.preventDefault(); document.body.classList.add("resizing-y");
+  const move = (ev) => onMove(ev.clientY);
+  const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
+    document.body.classList.remove("resizing-y"); onDone(); };
+  window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+}
+function dragX(e, onMove, onDone) {
+  e.preventDefault(); document.body.classList.add("resizing-x");
+  const move = (ev) => onMove(ev.clientX);
+  const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
+    document.body.classList.remove("resizing-x"); onDone(); };
+  window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+}
+
+function setupPanels() {
+  const chevron = '<svg viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg>';
+  for (const card of document.querySelectorAll(".col-main > .card, .col-main > .two > .card")) {
+    if (card.id === "empty") continue;
+    const head = card.querySelector(":scope > .card-head"); if (!head) continue;
+    const key = head.querySelector("h2").textContent.trim();
+    card.dataset.panel = key;
+    const st = panelOf(key);
+    // everything under the head in one body, which scrolls when the card is given a height
+    const body = el("div", { class: "card-body" });
+    body.append(...[...card.children].filter((c) => c !== head)); card.append(body);
+
+    const btn = el("button", { type: "button", class: "panel-collapse", title: "Minimise" }); btn.innerHTML = chevron;
+    head.prepend(btn);
+    const setCollapsed = (on) => {
+      card.classList.toggle("collapsed", on); btn.title = on ? "Expand" : "Minimise"; btn.setAttribute("aria-expanded", String(!on));
+      st.collapsed = on; savePanels(); if (!on && card.id === "bounds-card") drawCharts();
+    };
+    card._setCollapsed = setCollapsed;
+    btn.addEventListener("click", (e) => { e.stopPropagation(); setCollapsed(!card.classList.contains("collapsed")); });
+    head.addEventListener("dblclick", (e) => { if (e.target.closest("button, select, input, a, .seg")) return; setCollapsed(!card.classList.contains("collapsed")); });
+    if (st.collapsed) setCollapsed(true);
+
+    // height: the bounds card grows its main chart; the others scroll inside a fixed height
+    const grip = el("div", { class: "panel-grip", title: "Drag to resize · double-click to reset" }); card.append(grip);
+    const isBounds = card.id === "bounds-card";
+    const apply = () => {
+      if (isBounds) { $("chart-bounds").style.height = st.height ? st.height + "px" : ""; }
+      else { card.style.height = st.height ? st.height + "px" : ""; card.classList.toggle("sized", !!st.height); }
+    };
+    apply();
+    grip.addEventListener("pointerdown", (e) => {
+      if (card.classList.contains("collapsed")) return;
+      const y0 = e.clientY, h0 = isBounds ? $("chart-bounds").getBoundingClientRect().height : card.getBoundingClientRect().height;
+      dragY(e, (y) => { st.height = Math.max(isBounds ? 140 : 90, Math.round(h0 + y - y0)); apply(); if (isBounds) drawCharts(); },
+        () => { savePanels(); if (isBounds) drawCharts(); });
+    });
+    grip.addEventListener("dblclick", () => { delete st.height; apply(); savePanels(); if (isBounds) drawCharts(); });
+  }
+
+  // side-by-side pairs: a divider sets the split
+  document.querySelectorAll(".col-main > .two").forEach((row, i) => {
+    const key = "split:" + [...row.querySelectorAll(":scope > .card")].map((c) => c.dataset.panel).join("|");
+    const st = panelOf(key);
+    const div = el("div", { class: "split-x", title: "Drag to resize · double-click to reset" });
+    row.insertBefore(div, row.children[1]);
+    const apply = () => { const f = st.frac ?? 0.5; row.style.gridTemplateColumns = `minmax(0, ${f}fr) 8px minmax(0, ${1 - f}fr)`; };
+    apply();
+    div.addEventListener("pointerdown", (e) => {
+      const r = row.getBoundingClientRect();
+      dragX(e, (x) => { st.frac = Math.min(0.85, Math.max(0.15, (x - r.left) / r.width)); apply(); }, savePanels);
+    });
+    div.addEventListener("dblclick", () => { delete st.frac; apply(); savePanels(); });
+  });
+
+  // the Claude panel's width
+  const layout = document.querySelector(".layout"), agent = $("agent"), st = panelOf("agent");
+  const div = el("div", { class: "split-agent", title: "Drag to resize the Claude panel · double-click to reset" });
+  agent.prepend(div);
+  const apply = () => { layout.style.setProperty("--agent-w", (st.width || 440) + "px"); };
+  apply();
+  div.addEventListener("pointerdown", (e) => {
+    const x0 = e.clientX, w0 = agent.getBoundingClientRect().width;
+    dragX(e, (x) => { st.width = Math.round(Math.min(window.innerWidth * 0.6, Math.max(300, w0 + x0 - x))); apply(); drawCharts(); }, savePanels);
+  });
+  div.addEventListener("dblclick", () => { delete st.width; apply(); savePanels(); drawCharts(); });
+
+  // Focus: every panel minimised and the Claude panel hidden, the headline stats alone;
+  // a second click puts back what was open before
+  const cards = () => [...document.querySelectorAll(".card[data-panel]")];
+  const focusBtn = $("panels-focus");
+  const showFocus = () => { const on = !!panelState.focus; focusBtn.classList.toggle("on", on); focusBtn.textContent = on ? "Exit focus" : "Focus"; };
+  focusBtn.addEventListener("click", () => {
+    const f = panelState.focus;
+    if (f) {
+      for (const c of cards()) c._setCollapsed(f.collapsed.includes(c.dataset.panel));
+      setAgentHidden(f.agentHidden);
+      delete panelState.focus;
+    } else {
+      panelState.focus = { collapsed: cards().filter((c) => c.classList.contains("collapsed")).map((c) => c.dataset.panel),
+                           agentHidden: document.body.classList.contains("agent-hidden") };
+      for (const c of cards()) c._setCollapsed(true);
+      setAgentHidden(true);
+    }
+    savePanels(); showFocus();
+  });
+  showFocus();
+  // the app opens in focus; Exit focus brings back the layout of the last visit
+  if (!panelState.focus) focusBtn.click();
+}
+
 function setAgentHidden(hidden) {
   document.body.classList.toggle("agent-hidden", hidden);
   $("agent-show").hidden = !hidden;
@@ -1103,7 +1223,7 @@ async function main() {
   if (location.search) history.replaceState(null, "", location.pathname);
   try { S.config = await get("/api/config"); } catch (e) { setConn(false, "server unreachable"); return; }
   if (!S.config.claude) { $("a-start").disabled = $("a-join").disabled = true; $("a-hint").textContent = "The claude CLI was not found on the server's PATH."; }
-  setupSettings(); setupAgent(); setupSolveSettings();
+  setupSettings(); setupAgent(); setupSolveSettings(); setupPanels();
   pathComplete($("model-path"), $("model-ac"));
   pathComplete($("dir-input"), $("dir-ac"), { dirs: true, recent: recentDirs, onPick: openDir });
   $("agent-hide").addEventListener("click", () => setAgentHidden(true));

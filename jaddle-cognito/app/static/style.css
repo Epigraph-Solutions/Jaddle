@@ -80,7 +80,7 @@ h3 { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacin
 .dot.bad { background: var(--bad); }
 
 /* Layout */
-.layout { display: grid; grid-template-columns: minmax(0, 1fr) 440px; gap: 16px; padding: 16px 20px 32px; align-items: start; }
+.layout { display: grid; grid-template-columns: minmax(0, 1fr) var(--agent-w, 440px); gap: 16px; padding: 16px 20px 32px; align-items: start; }
 .col-main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 @media (max-width: 1280px) { .layout { grid-template-columns: 1fr; } .col-agent { position: static !important; height: 80vh !important; } }
@@ -365,3 +365,32 @@ dialog pre { margin: 0; padding: 16px; font-family: var(--mono); font-size: 12px
 #solve-dialog { overflow: hidden; }
 #solve-dialog .sb-body { max-height: calc(86vh - 185px); }
 .chart .clip-note { fill: var(--ink-3); font-size: 11px; font-style: italic; }
+
+/* Panels: collapse and resize */
+.card { position: relative; }
+.panel-collapse { flex: none; width: 22px; height: 22px; margin: 0 -6px 0 -6px; border: 0; background: none; border-radius: 5px; cursor: pointer; display: inline-grid; place-items: center; color: var(--ink-3); }
+.panel-collapse:hover { background: var(--line-2); color: var(--ink); }
+.panel-collapse svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; transition: transform 0.15s; }
+.card.collapsed .panel-collapse svg { transform: rotate(-90deg); }
+.card.collapsed > :not(.card-head) { display: none !important; }
+.card.collapsed > .card-head { margin-bottom: 0; }
+.card.collapsed { height: auto !important; }
+.card.sized { display: flex; flex-direction: column; overflow: hidden; }
+.card.sized > .card-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.card.sized > .card-body .log, .card.sized > .card-body .table-scroll { max-height: none; }
+.panel-grip { position: absolute; left: 0; right: 0; bottom: -5px; height: 10px; cursor: ns-resize; z-index: 3; }
+.panel-grip::after { content: ""; position: absolute; left: 50%; top: 4px; width: 36px; height: 3px; margin-left: -18px; border-radius: 2px; background: var(--line); opacity: 0; transition: opacity 0.15s; }
+.card:hover > .panel-grip::after, .panel-grip:hover::after { opacity: 1; }
+.two { align-items: start; }
+.split-x { cursor: ew-resize; align-self: stretch; border-radius: 4px; margin: 0 -8px; }
+.split-x:hover, .resizing-x .split-x:active { background: linear-gradient(90deg, transparent 45%, var(--line) 45%, var(--line) 55%, transparent 55%); }
+.split-agent { position: absolute; left: 0; top: 0; bottom: 0; width: 6px; cursor: ew-resize; z-index: 4; }
+.split-agent:hover { background: linear-gradient(90deg, transparent 40%, var(--line) 40%, var(--line) 60%, transparent 60%); }
+
+body.resizing-y, body.resizing-y * { cursor: ns-resize !important; user-select: none !important; }
+body.resizing-x, body.resizing-x * { cursor: ew-resize !important; user-select: none !important; }
+@media (max-width: 900px) { .two { grid-template-columns: 1fr !important; } .split-x { display: none; } }
+@media (max-width: 1280px) { .split-agent { display: none; } }
+.card.sized > .card-body:has(> .log) { display: flex; flex-direction: column; overflow: hidden; }
+.card.sized > .card-body > .log { flex: 1 1 auto; min-height: 0; overflow: auto; }
+#panels-focus.on { background: #e8f0fe; border-radius: 6px; font-weight: 600; }
