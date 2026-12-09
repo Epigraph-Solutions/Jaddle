@@ -129,6 +129,17 @@
           <p class="hint">Jaddle trusts claims without checking them. Claim only HiGHS's <code>mip_dual_bound</code> or a proven optimum.</p>
           <button class="btn btn-solid" type="submit">Submit to NodeQueue</button>
         </form>
+        <h3>Cuts</h3>
+        <form id="f-cuts" autocomplete="off" class="form">
+          <label>One cut per line, in the model's columns
+            <textarea id="cuts-text" rows="4" spellcheck="false" placeholder="x0 + x4 + x7 <= 2&#10;3 x2 - 1.5 x9 >= -4&#10;0 <= x1 - x3 <= 1"></textarea>
+          </label>
+          <p class="hint">Write terms as <code>coef x&lt;column&gt;</code>, then <code>&lt;=</code>, <code>&gt;=</code> or <code>=</code> and a number, or bound both sides. JSON rows (<code>{"idx": [...], "coef": [...], "upper": 2}</code>, or a list of them) work too. Jaddle trusts cuts: it checks only their shape and that the incumbent satisfies them. They go into the cut pool, which the tree's cut refreshes read, and the checkpoint keeps them.</p>
+          <div class="btn-row">
+            <button class="btn btn-solid" type="submit">Submit to CutQueue</button>
+            <span class="muted small" id="cuts-preview"></span>
+          </div>
+        </form>
         <h3>Jaddle</h3>
         <div id="f-jaddle" class="form">
           <label class="check"><input type="checkbox" id="j-resume"> Run resumes from <code>checkpoint.npz</code></label>

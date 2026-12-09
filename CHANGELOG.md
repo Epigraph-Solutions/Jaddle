@@ -14,7 +14,9 @@
   dropped. The result's `cut_queue` has the counts. Not with
   `presolve=True`. Checkpoints keep them (`external_*` arrays; older
   checkpoints still resume) and a resume puts them back in the pool. COGNITO's seed reads them from `inbox/cuts/*.json`, and
-  the console has a `/api/cuts` endpoint.
+  the console has a `/api/cuts` endpoint and a Cuts panel in Steer
+  (one `2 x3 - x7 <= 5` line per cut, or JSON rows); the Tree panel shows
+  the cut queue's counts.
 
 ## 0.5.1
 

@@ -175,6 +175,7 @@ function renderTree(s) {
     ["Parked", s.parked ? `yes (${fmtDur(s.parked_seconds)})` : "no"],
     ["Device wait share", s.time && s.time.device_wait_share != null ? fmtPct(s.time.device_wait_share * 100) : "—"],
     ["Incumbent queue", iq.received !== undefined ? `${iq.received} received · ${iq.accepted} accepted · ${iq.rejected} rejected` : "—"],
+    ["Cut queue", s.cut_queue && s.cut_queue.received !== undefined ? `${s.cut_queue.received} received · ${s.cut_queue.accepted} accepted · ${s.cut_queue.rejected} rejected · ${s.cut_queue.cut_off_incumbent} cut off the incumbent` : "—"],
     ["Node queue", nq.published !== undefined ? `${nq.published} published · ${nq.applied} applied · ${nq.nodes_pruned} pruned · ${nq.stale} stale` : "—"],
     ["Settings applied", (s.settings_applied || []).length ? (s.settings_applied || []).slice(-4).map((a) => `${a[1]}: ${a[2]}→${a[3]} @${fmtDur(+a[0])}`).join("; ") : "none"],
   ];
@@ -240,10 +241,10 @@ function renderProcesses(st) {
 
 function renderInbox(inbox) {
   const p = inbox.pending, items = [];
-  const waiting = p.inc + p.set + p.claims;
-  if (waiting) items.push(el("li", {}, el("span", { class: "k", text: "pending" }), el("span", { class: "v", text: `${p.inc} incumbents · ${p.set} settings · ${p.claims} claims waiting for the bridge` })));
+  const cuts = p.cuts || 0, waiting = p.inc + p.set + p.claims + cuts;
+  if (waiting) items.push(el("li", {}, el("span", { class: "k", text: "pending" }), el("span", { class: "v", text: `${p.inc} incumbents · ${p.set} settings · ${p.claims} claims · ${cuts} cut files waiting for the bridge` })));
   for (const r of inbox.recent) {
-    const kind = r.name.endsWith(".npy") ? "incumbent" : r.body && "id" in r.body ? "claim" : "setting";
+    const kind = r.name.endsWith(".npy") ? "incumbent" : r.name.includes("_cuts") || Array.isArray(r.body) ? "cuts" : r.body && "id" in r.body ? "claim" : "setting";
     items.push(el("li", {}, el("span", { class: "k", text: kind }),
       el("span", { class: "v", text: r.body ? JSON.stringify(r.body) : r.name, title: r.name }), el("span", { class: "t", text: ago(r.t) })));
   }
@@ -564,6 +565,42 @@ async function pollLog() {
 }
 
 // ---------- steering ----------
+// Cuts typed in the Cuts panel: JSON rows, or one "a x3 - b x7 <= c" line per cut
+// ("lo <= terms <= up" bounds both sides; "=" both at once). Throws on a line it can't read.
+function parseCuts(text) {
+  text = text.trim();
+  if (!text) return [];
+  if (text[0] === "[" || text[0] === "{") { const j = JSON.parse(text); return Array.isArray(j) ? j : [j]; }
+  const num = (s, line) => { const v = Number(s); if (s === "" || !Number.isFinite(v)) throw new Error(`not a number: "${s}" in "${line}"`); return v; };
+  return text.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")).map((line) => {
+    const parts = line.split(/(<=|>=|=)/).map((s) => s.trim());
+    let lhs, lower, upper;
+    if (parts.length === 3) {
+      lhs = parts[0]; const v = num(parts[2], line);
+      if (parts[1] === "<=") upper = v; else if (parts[1] === ">=") lower = v; else lower = upper = v;
+    } else if (parts.length === 5 && parts[1] === "<=" && parts[3] === "<=") {
+      lower = num(parts[0], line); lhs = parts[2]; upper = num(parts[4], line);
+    } else throw new Error(`can't read "${line}": use terms <= c, terms >= c, terms = c or lo <= terms <= up`);
+    const terms = new Map();
+    const re = /([+-])?\s*(\d*\.?\d+(?:e[+-]?\d+)?)?\s*\*?\s*x(\d+)/giy;
+    let rest = lhs.replace(/\s+/g, " "), at = 0, m;
+    re.lastIndex = 0;
+    while (at < rest.length) {
+      while (rest[at] === " ") at++;
+      if (at >= rest.length) break;
+      re.lastIndex = at; m = re.exec(rest);
+      if (!m || (at > 0 && !m[1])) throw new Error(`can't read the terms of "${line}": write them as 2 x3 - x7 + 0.5 x9`);
+      const j = Number(m[3]), c = (m[1] === "-" ? -1 : 1) * (m[2] ? Number(m[2]) : 1);
+      terms.set(j, (terms.get(j) || 0) + c);
+      at = re.lastIndex;
+    }
+    if (!terms.size) throw new Error(`no terms in "${line}"`);
+    const row = { idx: [...terms.keys()], coef: [...terms.values()] };
+    if (lower !== undefined) row.lower = lower;
+    if (upper !== undefined) row.upper = upper;
+    return row;
+  });
+}
 function showClaimForm() {
   const card = $("f-claim").closest(".card");
   if (card.classList.contains("collapsed")) card._setCollapsed(false);
@@ -702,6 +739,21 @@ function setupSettings() {
     if (!confirm(close ? `Close node ${id}? Jaddle will not check this.` : `Claim bound ${$("claim-bound").value} for node ${id}? Jaddle will not check this.`)) return;
     post("/api/claim", { id, close, bound: $("claim-bound").value })
       .then(() => { toast("Claim submitted to the NodeQueue"); pollSoon(); }).catch((x) => toast(x.message, true));
+  });
+  const cutsPreview = () => {
+    try { const n = parseCuts($("cuts-text").value).length; $("cuts-preview").textContent = n ? `${n} cut${n === 1 ? "" : "s"}` : ""; }
+    catch (x) { $("cuts-preview").textContent = x.message; }
+  };
+  $("cuts-text").addEventListener("input", cutsPreview);
+  $("f-cuts").addEventListener("submit", (e) => {
+    e.preventDefault();
+    let cuts;
+    try { cuts = parseCuts($("cuts-text").value); } catch (x) { toast(x.message, true); return; }
+    if (!cuts.length) { toast("No cuts to send", true); return; }
+    if (!confirm(`Send ${cuts.length} cut${cuts.length === 1 ? "" : "s"}? Jaddle trusts them: a wrong cut can cut off the optimum.`)) return;
+    post("/api/cuts", { cuts })
+      .then((r) => { toast(`${r.sent} cut${r.sent === 1 ? "" : "s"} submitted to the CutQueue`); $("cuts-text").value = ""; cutsPreview(); pollSoon(); })
+      .catch((x) => toast(x.message, true));
   });
   $("claim-close").addEventListener("change", (e) => ($("claim-bound").disabled = e.target.checked));
   const startJaddle = () => {
