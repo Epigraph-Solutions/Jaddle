@@ -5614,11 +5614,28 @@ def _cut_block(cuts, n, min_rows=0, min_nnz=0):
 
 # %%
 # Symmetry
-# The most nonzeros ``symmetry="auto"`` searches for symmetry: the coloured
-# graph has a vertex per column, row and distinct (row, coefficient), and
-# bliss cannot be stopped. bab5 (about 150k nonzeros) took 0.02 s; on
+# The most nonzeros symmetry detection searches with igraph's bliss (no
+# limit with dejavu): the coloured graph has a vertex per column, row and
+# distinct (row, coefficient), and bliss cannot be stopped. bab5 (about 150k nonzeros) took 0.02 s; on
 # zuck_small (6.7M nonzeros, about 6M vertices) it ran for minutes.
 _SYMMETRY_MAX_NNZ = 1_000_000
+
+
+# Which automorphism search symmetry detection uses (``_bliss``): "dejavu"
+# (the bundled ``jaddle._dejavu``, about the graph's size in memory),
+# "igraph" (bliss through igraph, a Python list per generator), or "auto":
+# dejavu when it was built, else igraph.
+_SYMMETRY_BACKEND = "auto"
+# With igraph: how much memory bliss may take, as a share of the memory
+# available, when it runs in its own process
+# (``_bliss.igraph_generators_capped``); and the most an in-process run may
+# take at worst (one 40-byte entry per vertex for up to one generator per
+# vertex): small graphs skip the process's start-up.
+_SYMMETRY_MEMORY_SHARE = 0.5
+_SYMMETRY_INPROCESS_BYTES = 256 * 2**20
+# Colour refinement rounds before bliss (``_refine``): a vertex alone in its
+# colour by then is fixed by every automorphism and leaves the graph.
+_SYMMETRY_REFINE_ROUNDS = 32
 
 
 def _colours(keys):
@@ -5627,143 +5644,404 @@ def _colours(keys):
     return [table.setdefault(key, len(table)) for key in keys]
 
 
-def symmetry_generators(mip, lower=None, upper=None):
-    """
-    Generators of a group of column permutations that map ``mip`` (with
-    the box ``[lower, upper]``, default its own bounds) to itself: costs,
-    bounds, integrality and every row (up to permuting the rows) kept
-    exactly. Found as the automorphisms of a coloured graph by bliss, through
-    igraph (``pip install jaddle[symmetry]``): a vertex per column (coloured
-    by cost, bounds and integrality), a vertex per row (by its bounds), and a
-    vertex per distinct coefficient of each row (by its value), joined to
-    its row and to the columns with that coefficient there. Each generator
-    found is checked exactly against the rows before it is returned.
-    Returns a list of permutations of the columns (``x → x[perm]`` keeps
-    the MIP), without the identity.
-
-    On bab5 the graph has 34,224 vertices, bliss takes 0.02 s, and 5
-    generators come back, each swapping two blocks of 440 or 446 binaries.
-    """
+def _available_memory():
+    """Bytes of memory available to a new process, or ``None``."""
     try:
-        import igraph
-    except ImportError as error:
-        raise ImportError(
-            "symmetry detection needs igraph: pip install jaddle[symmetry]"
-        ) from error
+        with open("/proc/meminfo") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    try:
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
+def _symmetry_graph(mip, lower, upper):
+    """
+    The coloured graph whose automorphisms are ``mip``'s symmetries over
+    the box: a vertex per column (coloured by cost, bounds and
+    integrality), a vertex per row (by its bounds), and a vertex per
+    distinct coefficient of each row (by its value), joined to its row and
+    to the columns with that coefficient there. A row whose coefficients
+    are all equal has no coefficient vertices: its columns join the row,
+    and the row's colour holds the coefficient. Returns ``(vertices, edges,
+    colours)``; columns are vertices ``0..n-1`` and rows ``n..n+m-1``.
+    """
+    A = sp.csr_matrix(mip.A)
+    A.sort_indices()
+    m, n = A.shape
+    rows = np.repeat(np.arange(m), np.diff(A.indptr))
+    values = A.data.astype(np.float64)
+    pairs, slot = np.unique(
+        np.stack([rows, values.view(np.int64)]), axis=1, return_inverse=True
+    )
+    slot = slot.ravel()
+    pair_row = pairs[0]
+    pair_value = pairs[1].view(np.float64)
+    uniform = np.bincount(pair_row, minlength=m)[pair_row] == 1
+    aux = np.flatnonzero(~uniform)
+    pair_vertex = np.where(uniform, n + pair_row, -1)
+    pair_vertex[aux] = n + m + np.arange(aux.size)
+    row_coef = np.full(m, np.nan)
+    row_coef[pair_row[uniform]] = pair_value[uniform]
+    edges = np.concatenate(
+        [
+            np.stack([n + pair_row[aux], pair_vertex[aux]], axis=1),
+            np.stack([A.indices.astype(np.int64), pair_vertex[slot]], axis=1),
+        ]
+    )
+    keys = (
+        [("column", *key) for key in zip(mip.c, lower, upper, mip.integrality)]
+        + [
+            ("row", lo, up, None if np.isnan(v) else v)
+            for lo, up, v in zip(mip.row_lower, mip.row_upper, row_coef)
+        ]
+        + [("coefficient", value) for value in pair_value[aux]]
+    )
+    return n + m + aux.size, edges, np.asarray(_colours(keys), np.int64)
+
+
+def _refine(vertices, edges, colours, rounds=_SYMMETRY_REFINE_ROUNDS):
+    """Colour refinement: each round splits the colours by the multiset of
+    the neighbours' colours (summed random 64-bit labels; a collision only
+    leaves two colours merged, which is safe). Every round's colouring is
+    kept by every automorphism, so a vertex alone in its colour is fixed by
+    all of them. Returns the refined colours."""
+    adjacency = sp.csr_matrix(
+        (
+            np.ones(2 * len(edges), np.uint64),
+            (
+                np.concatenate([edges[:, 0], edges[:, 1]]),
+                np.concatenate([edges[:, 1], edges[:, 0]]),
+            ),
+        ),
+        shape=(vertices, vertices),
+    )
+    rng = np.random.default_rng(0)
+    count = int(colours.max()) + 1 if colours.size else 0
+    for _ in range(rounds):
+        labels = rng.integers(1, 2**63, size=count, dtype=np.uint64)
+        with np.errstate(over="ignore"):
+            signature = adjacency @ labels[colours]
+        _, refined = np.unique(
+            np.stack([colours.astype(np.uint64), signature.astype(np.uint64)]),
+            axis=1,
+            return_inverse=True,
+        )
+        refined = refined.ravel().astype(np.int64)
+        new_count = int(refined.max()) + 1 if refined.size else 0
+        colours = refined
+        if new_count == count:
+            break
+        count = new_count
+    return colours
+
+
+def _without_fixed(vertices, edges, colours):
+    """The graph without the vertices refinement fixes (``_refine``):
+    each kept vertex's colour also records which fixed vertices it touches,
+    so the kept graph's automorphisms, extended by the identity, are the
+    whole graph's. Returns ``(kept vertices, edges, colours, kept)`` with
+    ``kept`` the original ids of the kept vertices."""
+    refined = _refine(vertices, edges, colours)
+    fixed = np.bincount(refined)[refined] == 1
+    kept = np.flatnonzero(~fixed)
+    index = np.full(vertices, -1, np.int64)
+    index[kept] = np.arange(kept.size)
+    a, b = edges[:, 0], edges[:, 1]
+    inner = ~fixed[a] & ~fixed[b]
+    # (kept vertex, fixed neighbour) pairs, both directions of each edge.
+    touch = np.concatenate(
+        [
+            np.stack([a[~fixed[a] & fixed[b]], b[~fixed[a] & fixed[b]]], axis=1),
+            np.stack([b[fixed[a] & ~fixed[b]], a[fixed[a] & ~fixed[b]]], axis=1),
+        ]
+    )
+    touch = touch[np.lexsort((touch[:, 1], touch[:, 0]))]
+    starts = np.searchsorted(touch[:, 0], kept)
+    ends = np.searchsorted(touch[:, 0], kept, side="right")
+    neighbours = touch[:, 1]
+    keys = [
+        (int(colours[v]), neighbours[s:e].tobytes())
+        for v, s, e in zip(kept.tolist(), starts.tolist(), ends.tolist())
+    ]
+    return (
+        kept.size,
+        np.stack([index[a[inner]], index[b[inner]]], axis=1),
+        np.asarray(_colours(keys), np.int64),
+        kept,
+    )
+
+
+def _symmetry_backend():
+    """The automorphism search to use (``_SYMMETRY_BACKEND``), or ``None``
+    when neither dejavu nor igraph is there."""
+    from jaddle import _bliss
+
+    if _SYMMETRY_BACKEND not in ("auto", "dejavu", "igraph"):
+        raise ValueError(f"_SYMMETRY_BACKEND must be auto, dejavu or igraph, not {_SYMMETRY_BACKEND!r}")
+    if _SYMMETRY_BACKEND in ("auto", "dejavu") and _bliss.dejavu_available():
+        return "dejavu"
+    if _SYMMETRY_BACKEND == "dejavu":
+        return None
+    try:
+        import igraph  # noqa: F401
+    except ImportError:
+        return None
+    return "igraph"
+
+
+_SYMMETRY_MISSING = (
+    "symmetry detection needs jaddle's bundled dejavu (in the wheels) or "
+    "igraph: pip install jaddle[symmetry]"
+)
+
+
+def _sparse_symmetry_generators(mip, lower=None, upper=None, memory_limit=None):
+    """
+    ``symmetry_generators`` as ``(moved, image)`` column pairs (the columns
+    each generator moves, ascending, and their images), never a full
+    permutation per generator. Returns ``(generators, stats)``; generators
+    is ``None`` when the search failed or ran out of memory
+    (``stats["skipped"]`` says why). dejavu runs in process. igraph's bliss
+    runs in its own process, capped at ``memory_limit`` bytes (default:
+    ``_SYMMETRY_MEMORY_SHARE`` of the memory available), unless the graph
+    is small enough that it cannot need more than
+    ``_SYMMETRY_INPROCESS_BYTES``. ``stats["backend"]`` names the one used.
+    """
+    from jaddle import _bliss
+
     A = sp.csr_matrix(mip.A)
     A.sort_indices()
     m, n = A.shape
     lower = mip.lower if lower is None else np.asarray(lower, np.float64)
     upper = mip.upper if upper is None else np.asarray(upper, np.float64)
-    rows = np.repeat(np.arange(m), np.diff(A.indptr))
-    values = A.data.astype(np.float64)
-    # One vertex per distinct (row, coefficient).
-    pairs, slot = np.unique(
-        np.stack([rows, values.view(np.int64)]), axis=1, return_inverse=True
-    )
-    slot = slot.ravel()
-    n_aux = pairs.shape[1]
-    keys = (
-        [("column", *key) for key in zip(mip.c, lower, upper, mip.integrality)]
-        + [("row", *key) for key in zip(mip.row_lower, mip.row_upper)]
-        + [("coefficient", value) for value in pairs[1].view(np.float64)]
-    )
-    edges = np.concatenate(
-        [
-            np.stack([n + pairs[0], n + m + np.arange(n_aux)], axis=1),
-            np.stack([A.indices, n + m + slot], axis=1),
-        ]
-    )
-    graph = igraph.Graph(n=n + m + n_aux, edges=edges.tolist())
-    found = graph.automorphism_group(color=_colours(keys))
+    vertices, edges, colours = _symmetry_graph(mip, lower, upper)
+    small, small_edges, small_colours, kept = _without_fixed(vertices, edges, colours)
+    backend = _symmetry_backend()
+    if backend is None:
+        raise ImportError(_SYMMETRY_MISSING)
+    stats = {"vertices": int(vertices), "vertices_searched": int(small), "backend": backend}
+    if small == 0:
+        return [], stats
+    worst = 48 * small * small
+    if backend == "dejavu":
+        try:
+            found, info = _bliss.dejavu_generators(small, small_edges, small_colours)
+        except RuntimeError as error:
+            stats["skipped"] = str(error)
+            return None, stats
+        stats.update(info)
+    elif worst <= _SYMMETRY_INPROCESS_BYTES:
+        found = _bliss.igraph_generators(small, small_edges, small_colours)
+    else:
+        if memory_limit is None:
+            available = _available_memory()
+            memory_limit = (
+                None if available is None else int(_SYMMETRY_MEMORY_SHARE * available)
+            )
+        found, reason = _bliss.igraph_generators_capped(
+            small, small_edges, small_colours, memory_limit
+        )
+        if found is None:
+            stats["skipped"] = reason
+            return None, stats
+    At = sp.csc_matrix(A)
+    # Every nonzero's position as one sorted key (row · n + column), to look
+    # up where a generator sends it.
+    entry_rows = np.repeat(np.arange(m, dtype=np.int64), np.diff(A.indptr))
+    keys = entry_rows * n + A.indices.astype(np.int64)  # ascending: CSR, sorted
+    row_length = np.diff(A.indptr)
     out = []
-    for perm in found:
-        perm = np.asarray(perm, np.int64)
-        columns, row_map = perm[:n], perm[n : n + m] - n
-        if np.all(columns == np.arange(n)):
+    columns = np.arange(n)
+    row_map = np.arange(m)
+    for moved, image in found:
+        moved, image = kept[moved], kept[image]
+        on = moved < n + m  # coefficient vertices are not needed
+        moved, image = moved[on], image[on]
+        col = moved < n
+        if not np.any(col):
             continue
-        # The exact check: row i, column j of A is row row_map[i], column
-        # columns[j] of A again.
-        image = sp.csr_matrix(
-            (values, (row_map[rows], columns[A.indices])), shape=(m, n)
+        moved_cols, image_cols = moved[col], image[col]
+        moved_rows, image_rows = moved[~col] - n, image[~col] - n
+        columns[moved_cols] = image_cols
+        row_map[moved_rows] = image_rows
+        # The exact check: every nonzero the generator moves (one in a moved
+        # column or a moved row) lands on a nonzero of the same value, and
+        # moved rows keep their lengths. The map on nonzeros is one-to-one,
+        # and the others stay put, so A maps onto itself. One whole-matrix
+        # check per generator cost 6,000 × 1.2M nonzeros on a large bin
+        # packing; slicing the touched rows still sorted every bin's
+        # capacity row for each swap of two items.
+        entries = np.concatenate(
+            [np.arange(At.indptr[j], At.indptr[j + 1]) for j in moved_cols.tolist()]
+            + [np.zeros(0, np.int64)]
         )
-        image.sort_indices()
+        from_cols_r = At.indices[entries].astype(np.int64)
+        from_cols_c = np.repeat(moved_cols, np.diff(At.indptr)[moved_cols])
+        from_cols_v = At.data[entries]
+        in_rows = np.concatenate(
+            [np.arange(A.indptr[i], A.indptr[i + 1]) for i in moved_rows.tolist()]
+            + [np.zeros(0, np.int64)]
+        )
+        r = np.concatenate([from_cols_r, entry_rows[in_rows]])
+        c = np.concatenate([from_cols_c, A.indices[in_rows].astype(np.int64)])
+        v = np.concatenate([from_cols_v, A.data[in_rows]])
+        target = row_map[r] * n + columns[c]
+        at = np.searchsorted(keys, target)
+        at_ok = np.minimum(at, max(keys.size - 1, 0))
         same = (
-            image.nnz == A.nnz
-            and np.array_equal(image.indptr, A.indptr)
-            and np.array_equal(image.indices, A.indices)
-            and np.array_equal(image.data, A.data)
+            np.array_equal(row_length[image_rows], row_length[moved_rows])
+            and bool(np.all((at < keys.size) & (keys[at_ok] == target)))
+            and np.array_equal(A.data[at_ok], v)
         )
-        kept = (
-            np.array_equal(mip.c[columns], mip.c)
-            and np.array_equal(lower[columns], lower)
-            and np.array_equal(upper[columns], upper)
-            and np.array_equal(mip.integrality[columns], mip.integrality)
-            and np.array_equal(mip.row_lower[row_map], mip.row_lower)
-            and np.array_equal(mip.row_upper[row_map], mip.row_upper)
+        kept_all = (
+            np.array_equal(mip.c[image_cols], mip.c[moved_cols])
+            and np.array_equal(lower[image_cols], lower[moved_cols])
+            and np.array_equal(upper[image_cols], upper[moved_cols])
+            and np.array_equal(mip.integrality[image_cols], mip.integrality[moved_cols])
+            and np.array_equal(mip.row_lower[image_rows], mip.row_lower[moved_rows])
+            and np.array_equal(mip.row_upper[image_rows], mip.row_upper[moved_rows])
         )
-        if same and kept:
-            out.append(columns)
+        if same and kept_all:
+            out.append((moved_cols, image_cols))
+        columns[moved_cols] = moved_cols  # back to the identity
+        row_map[moved_rows] = moved_rows
+    return out, stats
+
+
+def symmetry_generators(mip, lower=None, upper=None):
+    """
+    Generators of a group of column permutations that map ``mip`` (with
+    the box ``[lower, upper]``, default its own bounds) to itself: costs,
+    bounds, integrality and every row (up to permuting the rows) kept
+    exactly. Found as the automorphisms of a coloured graph
+    (``_symmetry_graph``) by the bundled dejavu (``jaddle._dejavu``), or by
+    bliss through igraph (``pip install jaddle[symmetry]``) where it was
+    not built, after colour refinement has taken out the vertices every
+    automorphism fixes (``_without_fixed``). Each generator found is
+    checked exactly against the rows before it is returned.
+    Returns a list of permutations of the columns (``x → x[perm]`` keeps
+    the MIP), without the identity. The search itself keeps generators
+    sparse (``_sparse_symmetry_generators``); raises ``MemoryError`` if
+    bliss ran out of memory.
+
+    On bab5 the graph has 34,224 vertices, bliss takes 0.02 s, and 5
+    generators come back, each swapping two blocks of 440 or 446 binaries.
+    """
+    found, stats = _sparse_symmetry_generators(mip, lower, upper)
+    if found is None:
+        raise MemoryError(stats["skipped"])
+    n = mip.num_variables
+    out = []
+    for moved, image in found:
+        perm = np.arange(n)
+        perm[moved] = image
+        out.append(perm)
     return out
+
+
+def _as_sparse(generator, n):
+    """A generator as ``(moved, image)``, from a full permutation or
+    already so."""
+    if isinstance(generator, tuple):
+        return generator
+    perm = np.asarray(generator, np.int64)
+    moved = np.flatnonzero(perm != np.arange(n))
+    return moved, perm[moved]
+
+
+def _apply(generator, columns):
+    """The images of ``columns`` under a sparse generator, and which of
+    them it moves."""
+    moved, image = generator
+    at = np.searchsorted(moved, columns)
+    at_ok = np.minimum(at, max(moved.size - 1, 0))
+    hit = (at < moved.size) & (moved[at_ok] == columns) if moved.size else np.zeros(columns.shape, bool)
+    return np.where(hit, image[at_ok] if moved.size else columns, columns), hit
 
 
 def orbitopes(generators, n):
     """
     Full orbitopes among ``generators`` (column permutations of ``n``
-    columns): matrices of columns (rows × p, an ``int`` array) whose p
-    matrix columns the generators permute in every way, row by row. They
-    are built from the generators that swap two blocks of columns
-    elementwise (involutions): one gives two matrix columns; another that
-    swaps a matrix column already found with a new block adds that block,
-    its row ``r`` the image of the column's row ``r``. Each added swap joins
-    the new column to the others, so the swaps generate every permutation
-    of the matrix columns. Orbitopes act on disjoint columns, so breaking
-    each separately is valid for all at once. Generators that fit no
-    orbitope are left out (breaking a subgroup's symmetry is still valid).
+    columns, full or as ``(moved, image)`` pairs): matrices of columns
+    (rows × p, an ``int`` array) whose p matrix columns the generators
+    permute in every way, row by row. They are built from the generators
+    that swap two blocks of columns elementwise (involutions): one gives
+    two matrix columns; another that swaps a matrix column already found
+    with a new block adds that block, its row ``r`` the image of the
+    column's row ``r``. Each added swap joins the new column to the others,
+    so the swaps generate every permutation of the matrix columns.
+    Orbitopes act on disjoint columns, so breaking each separately is valid
+    for all at once. Generators that fit no orbitope are left out (breaking
+    a subgroup's symmetry is still valid).
+
+    Every swap not yet in one seeds a candidate, and the candidates are
+    then kept largest first (most entries) among those disjoint from the
+    ones kept. Taking them in the generators' order instead depends on the
+    generating set: on a bin packing, dejavu listed a swap of two identical
+    items first, whose 3 × 2 orbitope took the columns of the 7 × 3 one of
+    the bins that igraph's set gave.
     """
-    ident = np.arange(n)
     swaps = []
-    for perm in generators:
-        perm = np.asarray(perm)
-        if np.array_equal(perm[perm], ident) and np.any(perm != ident):
-            swaps.append(perm)
+    for generator in generators:
+        moved, image = _as_sparse(generator, n)
+        if not moved.size:
+            continue
+        back, _ = _apply((moved, image), image)
+        if np.array_equal(back, moved):  # an involution
+            swaps.append((moved, image))
     used = [False] * len(swaps)
-    taken = np.zeros(n, bool)
-    out = []
-    for i, perm in enumerate(swaps):
+    # The swaps by each column they move: a swap can add a block only if
+    # it moves the first entry of a matrix column.
+    by_column = collections.defaultdict(list)
+    for j, (moved, _) in enumerate(swaps):
+        for column in moved.tolist():
+            by_column[column].append(j)
+    found = []
+    member = np.zeros(n, bool)  # the current candidate's columns
+    for i, (moved, image) in enumerate(swaps):
         if used[i]:
             continue
-        first = np.flatnonzero((perm != ident) & (ident < perm))
-        if np.any(taken[first]) or np.any(taken[perm[first]]):
-            used[i] = True
-            continue
-        columns = [first, perm[first]]
+        first = moved[moved < image]
+        second = image[moved < image]
         used[i] = True
+        columns = [first, second]
+        member[first] = member[second] = True
         grown = True
         while grown:
             grown = False
-            members = np.concatenate(columns)
-            for j, other in enumerate(swaps):
-                if used[j]:
-                    continue
-                moved = other != ident
-                if moved.sum() != 2 * first.size:
+            # The lowest-numbered unused swap that fits a column, as a scan
+            # of every swap would find it.
+            candidates = sorted(
+                {j for column in columns for j in by_column.get(int(column[0]), ())}
+            )
+            for j in candidates:
+                other = swaps[j]
+                if used[j] or other[0].size != 2 * first.size:
                     continue
                 for column in columns:
-                    image = other[column]
-                    if (
-                        np.all(moved[column])
-                        and not np.any(np.isin(image, members))
-                        and not np.any(taken[image])
-                    ):
-                        columns.append(image)
+                    image_j, hit = _apply(other, column)
+                    if np.all(hit) and not np.any(member[image_j]):
+                        columns.append(image_j)
+                        member[image_j] = True
                         used[j] = grown = True
                         break
                 if grown:
                     break
         matrix = np.stack(columns, axis=1)
-        taken[matrix.ravel()] = True
-        out.append(matrix)
+        member[matrix.ravel()] = False
+        found.append(matrix)
+    taken = np.zeros(n, bool)
+    out = []
+    for k in sorted(range(len(found)), key=lambda k: (-found[k].size, k)):
+        matrix = found[k]
+        if not np.any(taken[matrix.ravel()]):
+            taken[matrix.ravel()] = True
+            out.append(matrix)
     return out
 
 
@@ -5797,7 +6075,15 @@ def _packing_rows(mip, matrix, lower):
     return True
 
 
-def symmetry_rows(mip, matrices, lower, upper):
+# The fewest nonzeros the packing orbitopes' rows may have in all
+# (``symmetry_rows``); the budget is the larger of this and the MIP's own.
+# An orbitope of r rows and p columns has about p·r²/2: bin packing with
+# 1,000 items and 20 bins gave 9.5 million on a 40,000-nonzero MIP, rows
+# every node LP then carried.
+_SYMMETRY_ROWS_MIN_NNZ = 100_000
+
+
+def symmetry_rows(mip, matrices, lower, upper, max_nnz=None):
     """
     Symmetry-breaking rows and fixings for orbitopes (``orbitopes``) of
     ``mip`` over the box ``[lower, upper]``, each valid for at least one
@@ -5815,10 +6101,20 @@ def symmetry_rows(mip, matrices, lower, upper):
       ``Σ_r x[r, j+1] − Σ_r x[r, j] <= 0`` (a column permutation sorts any
       solution's columns so, at the same cost). On bab5 that is one row for
       each of its 5 two-column orbitopes.
+
+    A packing orbitope's rows grow with the square of its rows: they stop
+    once all the rows have ``max_nnz`` nonzeros (default: the larger of
+    ``_SYMMETRY_ROWS_MIN_NNZ`` and the MIP's), top rows first. The fixings
+    all stay. Any subset of the rows still keeps the lexicographically
+    largest optimum, so it stays valid. Returns ``(A_rows, b_rows, upper,
+    dropped)``, ``dropped`` the rows left out.
     """
+    if max_nnz is None:
+        max_nnz = max(_SYMMETRY_ROWS_MIN_NNZ, int(mip.A.nnz))
     n = mip.num_variables
     upper = np.asarray(upper, np.float64).copy()
     data, indices, indptr, rhs = [], [], [0], []
+    dropped = 0
 
     def add(cols, coefs):
         indices.append(np.asarray(cols, np.int64))
@@ -5834,6 +6130,8 @@ def symmetry_rows(mip, matrices, lower, upper):
                 for j in range(1, p):
                     if j > i:
                         upper[matrix[i, j]] = 0.0
+                    elif i > 0 and indptr[-1] + i + 1 > max_nnz:
+                        dropped += 1
                     elif i > 0:
                         add(
                             np.concatenate([[matrix[i, j]], matrix[:i, j - 1]]),
@@ -5846,12 +6144,12 @@ def symmetry_rows(mip, matrices, lower, upper):
                     np.concatenate([np.ones(rows), -np.ones(rows)]),
                 )
     if not rhs:
-        return sp.csr_matrix((0, n)), np.zeros(0), upper
+        return sp.csr_matrix((0, n)), np.zeros(0), upper, dropped
     A_rows = sp.csr_matrix(
         (np.concatenate(data), np.concatenate(indices), np.asarray(indptr)),
         shape=(len(rhs), n),
     )
-    return A_rows, np.asarray(rhs), upper
+    return A_rows, np.asarray(rhs), upper, dropped
 
 
 # %%
@@ -23331,27 +23629,33 @@ class _BranchAndBound:
         incumbents are still checked against the MIP as given, and every
         feasible point keeps its objective value, so the search stays
         exact. Returns the box with the fixings, propagated, or ``None``
-        when it is empty. With ``symmetry="auto"`` and no igraph, nothing
-        happens; nor over ``_SYMMETRY_MAX_NNZ`` nonzeros, as bliss has no
-        time limit (raise it to search larger models).
+        when it is empty. With ``symmetry="auto"`` and neither dejavu nor
+        igraph, nothing happens; nor, with igraph, over ``_SYMMETRY_MAX_NNZ``
+        nonzeros, as bliss has no time limit (raise it to search larger
+        models). dejavu searches any size.
         """
         started = time.time()
-        if mip.A.nnz > _SYMMETRY_MAX_NNZ:
+        backend = _symmetry_backend()
+        if backend == "igraph" and mip.A.nnz > _SYMMETRY_MAX_NNZ:
             self.symmetry_stats = {"skipped": f"{mip.A.nnz} nonzeros > {_SYMMETRY_MAX_NNZ}"}
             if self.verbose:
                 print(
                     f"Symmetry: skipped ({mip.A.nnz:,} nonzeros, over"
-                    f" _SYMMETRY_MAX_NNZ = {_SYMMETRY_MAX_NNZ:,})"
+                    f" _SYMMETRY_MAX_NNZ = {_SYMMETRY_MAX_NNZ:,}, with igraph)"
                 )
             return lower, upper
-        try:
-            generators = symmetry_generators(mip, lower, upper)
-        except ImportError:
+        if backend is None:
             if self.symmetry is True:
-                raise
+                raise ImportError(_SYMMETRY_MISSING)
+            return lower, upper
+        generators, graph = _sparse_symmetry_generators(mip, lower, upper)
+        if generators is None:
+            self.symmetry_stats = dict(graph, seconds=time.time() - started)
+            if self.verbose:
+                print(f"Symmetry: skipped ({graph['skipped']})")
             return lower, upper
         matrices = orbitopes(generators, mip.num_variables)
-        A_rows, b_rows, fixed_upper = symmetry_rows(mip, matrices, lower, upper)
+        A_rows, b_rows, fixed_upper, dropped = symmetry_rows(mip, matrices, lower, upper)
         fixed = int(np.count_nonzero(fixed_upper < upper))
         if A_rows.shape[0]:
             self.base = mip.with_rows(A_rows, b_rows)
@@ -23361,7 +23665,12 @@ class _BranchAndBound:
             "generators": len(generators),
             "orbitopes": [tuple(int(v) for v in m.shape) for m in matrices],
             "rows": int(A_rows.shape[0]),
+            "rows_nnz": int(A_rows.nnz),
+            "rows_dropped": int(dropped),
             "fixed": fixed,
+            "vertices": graph["vertices"],
+            "vertices_searched": graph["vertices_searched"],
+            "backend": graph["backend"],
             "seconds": time.time() - started,
         }
         if self.verbose and generators:
@@ -23369,7 +23678,9 @@ class _BranchAndBound:
             print(
                 f"Symmetry: {len(generators)} generators, {len(matrices)} orbitopes"
                 + (f" ({shapes})" if shapes else "")
-                + f", {A_rows.shape[0]} rows, {fixed} fixed, "
+                + f", {A_rows.shape[0]} rows"
+                + (f" ({dropped} over the nonzero budget left out)" if dropped else "")
+                + f", {fixed} fixed, "
                 f"{self.symmetry_stats['seconds']:.2f}s"
             )
         if self.propagator is not None and (fixed or A_rows.shape[0]):
@@ -24962,11 +25273,12 @@ def solve(
       limit, an infeasible root LP runs until ``max_seconds``. The checks
       between that call's chunks of doubling length cost a feasible root
       about 2.5× (bab5's: 0.8 s and 24 epochs against 0.3 s and 17).
-    * **Symmetry** (``symmetry``, on by default; ``"auto"``: on when
-      igraph is installed, ``pip install jaddle[symmetry]``; ``True``
-      requires it).
+    * **Symmetry** (``symmetry``, on by default; ``"auto"``: on when the
+      bundled dejavu was built or igraph is installed, ``pip install
+      jaddle[symmetry]``; ``True`` requires one).
       After coefficient tightening, the column symmetries of the MIP over
-      the propagated root box are found as graph automorphisms by bliss
+      the propagated root box are found as graph automorphisms by dejavu,
+      or by bliss through igraph where the wheel's extension is missing
       (``symmetry_generators``, each checked exactly), the ones that swap
       blocks of columns are assembled into orbitopes (``orbitopes``), and
       each orbitope is broken at the root (``symmetry_rows``), keeping one
@@ -24975,6 +25287,16 @@ def solve(
       Σ_{k<i} x[k, j−1]`` (lexicographic column order), others by ordering
       the columns' sums. The rows join the searched MIP as coefficient
       tightening's do; incumbents are checked against the MIP as given.
+      Colour refinement first drops the vertices every automorphism fixes.
+      dejavu keeps each generator as the vertices it moves (26 MB where
+      igraph took 8 GB). With igraph, a graph whose generators could need
+      more than 256 MB is searched in a child Python capped at half the
+      memory available: if bliss needs more (it holds every generator as a
+      list of one int per vertex), symmetry is skipped instead of the run
+      running out of memory. ``result["symmetry"]["backend"]`` names the
+      search used. A packing
+      orbitope's rows (about ``p·r²/2`` nonzeros) stop at the larger of
+      100,000 nonzeros and the MIP's own (``result["symmetry"]["rows_dropped"]``).
       ``result["symmetry"]`` gives the generators, the orbitopes' shapes,
       the rows, the fixings and the time. On bab5 bliss takes 0.02 s and
       finds 5 two-column orbitopes (440 or 446 binaries a column, 4,412

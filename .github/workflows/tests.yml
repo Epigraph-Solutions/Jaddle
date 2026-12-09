@@ -16,6 +16,8 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
     env:
       JAX_PLATFORMS: cpu
+      # The editable install compiles jaddle._dejavu: fail if it did not.
+      JADDLE_REQUIRE_DEJAVU: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,3 +41,8 @@ jobs:
           python -m pip install build twine
           python -m build
           python -m twine check --strict dist/*
+      - name: The wheel holds the compiled dejavu
+        run: |
+          unzip -l dist/*.whl | grep -q "jaddle/_dejavu" || { echo "jaddle._dejavu missing from the wheel"; exit 1; }
+          unzip -l dist/*.whl | grep -q "abi3" || { echo "the wheel is not abi3"; exit 1; }
+          tar -tzf dist/*.tar.gz | grep -q "csrc/dejavu/dejavu.h" || { echo "csrc missing from the sdist"; exit 1; }

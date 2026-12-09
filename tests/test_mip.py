@@ -1,5 +1,6 @@
 """Tests for the branch-and-bound MIP solver, jaddle.jaddle_mip."""
 
+import collections
 import heapq
 import threading
 import time
@@ -11153,16 +11154,31 @@ def test_load_cache_round_trips_and_follows_the_file(tmp_path):
     assert changed.c[0] == pytest.approx(first.c[0] + 1.0)
 
 
-def test_symmetry_is_skipped_on_large_models(monkeypatch):
+@pytest.mark.parametrize("backend", ["igraph", "dejavu"])
+def test_symmetry_size_limit_is_igraph_only(monkeypatch, backend):
+    # Over _SYMMETRY_MAX_NNZ igraph's bliss is skipped (it cannot be
+    # stopped); dejavu searches any size.
+    from jaddle import _bliss
+
+    if backend == "igraph":
+        pytest.importorskip("igraph")
+    elif not _bliss.dejavu_available():
+        pytest.skip("jaddle._dejavu was not built")
     mip = facility_location()
+    monkeypatch.setattr(jm, "_SYMMETRY_BACKEND", backend)
     monkeypatch.setattr(jm, "_SYMMETRY_MAX_NNZ", mip.A.nnz - 1)
     called = []
+    real = jm._sparse_symmetry_generators
     monkeypatch.setattr(
-        jm, "symmetry_generators", lambda *a, **k: called.append(1) or []
+        jm, "_sparse_symmetry_generators", lambda *a, **k: called.append(1) or real(*a, **k)
     )
     result = jm.solve(mip, batch_size=4, symmetry=True)
     assert_solved(result, mip, reference(mip))
-    assert not called and "skipped" in result["symmetry"]
+    if backend == "igraph":
+        assert not called and "skipped" in result["symmetry"]
+    else:
+        assert called and "skipped" not in result["symmetry"]
+        assert result["symmetry"]["backend"] == "dejavu"
 
 
 def test_root_time_limit_keeps_the_cut_rounds_best_bound(monkeypatch):
@@ -11956,3 +11972,143 @@ def test_checkpoint_keeps_external_cuts(tmp_path):
     if again.exists():  # carried on to the next checkpoint
         assert jm.load_checkpoint(again)["external_rhs"].size == 2
     assert_solved(solve(mip, resume_from=path), mip, ref)
+
+
+def test_symmetry_in_a_child_process_matches(monkeypatch):
+    # Forced out of process (``_bliss.sparse_generators_capped``): the same
+    # generators as in process.
+    pytest.importorskip("igraph")
+    monkeypatch.setattr(jm, "_SYMMETRY_BACKEND", "igraph")
+    mip = identical_machines()
+    inside, _ = jm._sparse_symmetry_generators(mip)
+    monkeypatch.setattr(jm, "_SYMMETRY_INPROCESS_BYTES", 0)
+    outside, stats = jm._sparse_symmetry_generators(mip)
+    assert "skipped" not in stats
+    key = lambda gens: sorted((m.tolist(), i.tolist()) for m, i in gens)
+    assert key(inside) == key(outside) and inside
+
+
+def test_symmetry_is_skipped_when_bliss_runs_out_of_memory(monkeypatch):
+    pytest.importorskip("igraph")
+    monkeypatch.setattr(jm, "_SYMMETRY_BACKEND", "igraph")
+    mip = identical_machines()
+    monkeypatch.setattr(jm, "_SYMMETRY_INPROCESS_BYTES", 0)
+    monkeypatch.setattr(jm, "_available_memory", lambda: 40 * 2**20)  # cap 20 MB
+    result = solve(mip, symmetry=True)
+    assert_solved(result, mip, reference(mip))
+    assert "bliss" in result["symmetry"]["skipped"]
+
+
+def test_packing_orbitope_rows_keep_to_the_budget(monkeypatch):
+    pytest.importorskip("igraph")
+    mip = identical_machines()
+    full = solve(mip, symmetry=True)["symmetry"]
+    monkeypatch.setattr(jm, "_SYMMETRY_ROWS_MIN_NNZ", 0)
+    matrices = jm.orbitopes(jm.symmetry_generators(mip), mip.num_variables)
+    A, _, _, dropped = jm.symmetry_rows(mip, matrices, mip.lower, mip.upper, max_nnz=6)
+    assert A.nnz <= 6 and dropped > 0
+    assert A.shape[0] + dropped == full["rows"]
+    result = solve(mip, symmetry=True)
+    assert_solved(result, mip, reference(mip))
+
+
+def test_dejavu_is_built_where_required():
+    # CI sets JADDLE_REQUIRE_DEJAVU: an editable install there must have
+    # compiled jaddle._dejavu, not fallen back to igraph without a word.
+    import os
+    from jaddle import _bliss
+
+    if os.environ.get("JADDLE_REQUIRE_DEJAVU"):
+        assert _bliss.dejavu_available()
+    elif not _bliss.dejavu_available():
+        pytest.skip("jaddle._dejavu was not built")
+
+
+@pytest.mark.parametrize("make", [identical_machines, bin_packing])
+def test_dejavu_and_igraph_find_the_same_symmetry(make, monkeypatch):
+    from jaddle import _bliss
+
+    pytest.importorskip("igraph")
+    if not _bliss.dejavu_available():
+        pytest.skip("jaddle._dejavu was not built")
+    mip = make()
+    shapes, orbits = {}, {}
+    for backend in ("dejavu", "igraph"):
+        monkeypatch.setattr(jm, "_SYMMETRY_BACKEND", backend)
+        found, stats = jm._sparse_symmetry_generators(mip)
+        assert stats["backend"] == backend
+        shapes[backend] = sorted(m.shape for m in jm.orbitopes(found, mip.num_variables))
+        # The orbits of the group the generators span.
+        parent = list(range(mip.num_variables))
+
+        def root(v):
+            while parent[v] != v:
+                parent[v] = parent[parent[v]]
+                v = parent[v]
+            return v
+
+        for moved, image in found:
+            for a, b in zip(moved.tolist(), image.tolist()):
+                parent[root(a)] = root(b)
+        groups = collections.defaultdict(set)
+        for v in range(mip.num_variables):
+            groups[root(v)].add(v)
+        orbits[backend] = sorted(sorted(g) for g in groups.values())
+    assert shapes["dejavu"] == shapes["igraph"] and shapes["dejavu"]
+    assert orbits["dejavu"] == orbits["igraph"]
+
+
+def test_dejavu_generators_of_a_cycle():
+    # The 6-cycle's automorphisms: the dihedral group of order 12.
+    from jaddle import _bliss
+
+    if not _bliss.dejavu_available():
+        pytest.skip("jaddle._dejavu was not built")
+    edges = np.array([[i, (i + 1) % 6] for i in range(6)])
+    found, info = _bliss.dejavu_generators(6, edges, np.zeros(6, np.int64))
+    assert found and info["deterministic"]
+    assert 10 ** info["group_order_log10"] == pytest.approx(12)
+    edge_set = {frozenset(e) for e in edges.tolist()}
+    for moved, image in found:
+        perm = np.arange(6)
+        perm[moved] = image
+        assert {frozenset((perm[a], perm[b])) for a, b in edges} == edge_set
+
+
+def test_symmetry_check_rejects_false_generators(monkeypatch):
+    # The exact check looks only at the rows a generator touches: it must
+    # still turn away permutations that are not symmetries, and keep a
+    # real one. The search is replaced by a fixed list (graph ids: columns
+    # 0..n-1, then rows).
+    from jaddle import _bliss
+
+    mip = identical_machines(items=7, machines=3)
+    n, m = mip.num_variables, mip.A.shape[0]
+    monkeypatch.setattr(jm, "_SYMMETRY_BACKEND", "dejavu")
+    monkeypatch.setattr(_bliss, "dejavu_available", lambda: True)
+    monkeypatch.setattr(jm, "_without_fixed", lambda v, e, c: (v, e, c, np.arange(v)))
+    A = mip.A.tocsr()
+    # Machines 0 and 1 swapped for every item: their capacity rows swap too.
+    cap = [i for i in range(m) if A.getrow(i).nnz == 7]  # one row per machine
+    machine_of_row = {i: int(A.getrow(i).indices[0] % 3) for i in cap}
+    row0 = next(i for i in cap if machine_of_row[i] == 0)
+    row1 = next(i for i in cap if machine_of_row[i] == 1)
+    real_cols = np.array([3 * i + j for i in range(7) for j in (0, 1)])
+    real_img = np.array([3 * i + (1 - j) for i in range(7) for j in (0, 1)])
+    real = (
+        np.concatenate([real_cols, [n + row0, n + row1]]),
+        np.concatenate([real_img, [n + row1, n + row0]]),
+    )
+    order = np.argsort(real[0])
+    real = (real[0][order], real[1][order])
+    false = [
+        (np.array([0, 1]), np.array([1, 0])),  # one item's machines, rows kept
+        (real_cols, real_img),  # all items' machines, capacity rows not swapped
+        (np.array([0, 3]), np.array([3, 0])),  # two items with different costs
+    ]
+    monkeypatch.setattr(
+        _bliss, "dejavu_generators", lambda v, e, c: (false + [real], {"deterministic": True})
+    )
+    found, _ = jm._sparse_symmetry_generators(mip)
+    assert len(found) == 1
+    assert np.array_equal(found[0][0], np.sort(real_cols))

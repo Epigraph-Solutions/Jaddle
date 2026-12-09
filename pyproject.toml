@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,7 @@ version = "0.5.1"
 description = "First-order primal-dual solvers for large-scale linear and convex programs, written in JAX"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE.txt"]
+license-files = ["LICENSE.txt", "csrc/dejavu/LICENSE"]
 authors = [{ name = "Brendan van Rooyen" }]
 requires-python = ">=3.11"
 keywords = [
@@ -57,7 +57,9 @@ cvxpy = ["cvxpy>=1.6"]
 fast = ["numba>=0.61"]
 # Feasibility jump chains on a CUDA GPU (jaddle._jump_cuda, solve(gpu_jump=True)).
 gpu_jump = ["numba-cuda[cu13]>=0.30"]
-# Symmetry detection in jm.solve (symmetry_generators): igraph bundles bliss.
+# Symmetry detection in jm.solve (symmetry_generators) uses the bundled
+# dejavu (jaddle._dejavu, in the wheels); igraph's bliss is the fallback
+# where it could not be built.
 symmetry = ["igraph>=0.11"]
 # Node LPs on cuPDLPx (jm.solve(tree="cupdlpx"), experimental).
 cupdlpx = ["cupdlpx>=0.4.1"]

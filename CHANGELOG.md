@@ -18,6 +18,35 @@
   (one `2 x3 - x7 <= 5` line per cut, or JSON rows); the Tree panel shows
   the cut queue's counts.
 
+### Changed
+
+- Symmetry detection uses dejavu (Markus Anders, MIT; `csrc/dejavu`),
+  compiled into `jaddle._dejavu` and shipped in platform wheels (one abi3
+  wheel each for manylinux x86_64, manylinux aarch64 and macOS arm64). It
+  keeps each generator as the vertices it moves. On a graph of 85,000
+  vertices with 2,020 generators, it used 26 MB where igraph used 8 GB, and
+  its search took 0.04 s against 5 s. igraph remains the fallback where the
+  extension isn't built: the sdist compiles it if a C++14 compiler is there
+  and installs without it otherwise. `result["symmetry"]["backend"]` names
+  the search used. The 1,000,000-nonzero limit on symmetry detection now
+  applies to igraph only: dejavu searches models of any size. The exact
+  check of each generator now looks only at the nonzeros it moves. On a
+  1.2M-nonzero model with 6,080 generators, detection plus orbitopes went
+  from 69 s to 11 s. Orbitopes are
+  now chosen largest first, so the choice
+  doesn't depend on the order of the generators.
+- Symmetry detection uses much less memory. On a 160,000-nonzero
+  model, bliss took the solver from 1.2 GB to 9.5 GB, because igraph returns
+  each generator as a full Python list. Large graphs now run in a child
+  Python capped at half the memory available, and symmetry is skipped
+  (`result["symmetry"]["skipped"]`) rather than running the machine out of
+  memory. Colour refinement drops fixed vertices before bliss, rows with one
+  coefficient get no coefficient vertices, and generators are kept sparse.
+- Packing orbitope rows grow as `p·r²/2` (9.5 million nonzeros on a
+  40,000-nonzero bin packing). They now stop at the larger of 100,000
+  nonzeros and the MIP's own; the fixings all stay. `result["symmetry"]`
+  reports `rows_nnz`, `rows_dropped`, `vertices` and `vertices_searched`.
+
 ## 0.5.1
 
 ### Added

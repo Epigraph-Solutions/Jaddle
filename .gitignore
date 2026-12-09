@@ -16,3 +16,7 @@ __pycache__
 *.gif
 *.txt
 !/jaddle-cognito/app/static/*.png
+
+# Compiled dejavu (setup.py, csrc/)
+jaddle/_dejavu*.so
+jaddle/_dejavu*.pyd
