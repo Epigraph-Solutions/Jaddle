@@ -464,6 +464,45 @@ class BoundPropagator:
         self.row_upper = np.asarray(row_upper, dtype=np.float64)
         self.is_int = np.asarray(integrality, dtype=bool)
         self.tol = tol
+        self._row_ptr = None  # the rows in CSR, for ``propagate_changed``
+
+    def propagate_changed(self, lower, upper, changed, seed_rows=None, max_work=None):
+        """``__call__`` for a box that differs from an already propagated one
+        only in the columns ``changed``: propagation from those columns'
+        rows (and ``seed_rows``) alone, each tightening applied at once
+        (``jaddle._propagate_numba.propagate_changed``), within ``max_work``
+        entry visits (default 20·nnz). The bounds it finds are as valid as
+        ``__call__``'s but may differ from them. Without numba, ``__call__``."""
+        if self._kernel is None or self.vals.size == 0:
+            return self(lower, upper)
+        if self._row_ptr is None:
+            csr = sp.csc_matrix(
+                (self.vals, self.rows, self.col_ptr), shape=(self.m, self.n)
+            ).tocsr()
+            csr.sort_indices()
+            self._row_ptr = csr.indptr.astype(np.int64)
+            self._row_cols = csr.indices.astype(np.int64)
+            self._row_vals = csr.data.astype(np.float64)
+        lower, upper, infeasible = self._kernel.propagate_changed(
+            self.rows,
+            self.vals,
+            self.positive,
+            self.col_ptr,
+            self._row_ptr,
+            self._row_cols,
+            self._row_vals,
+            self.row_lower,
+            self.row_upper,
+            self.is_int,
+            np.array(lower, dtype=np.float64),
+            np.array(upper, dtype=np.float64),
+            np.asarray(changed, np.int64),
+            np.asarray([] if seed_rows is None else seed_rows, np.int64),
+            int(20 * self.vals.size if max_work is None else max_work),
+            self.tol,
+            _ROUND_SLACK,
+        )
+        return lower, upper, bool(infeasible)
 
     def _activities(self, lower, upper):
         """Per-entry extreme contributions and per-row extreme activities."""
@@ -618,6 +657,19 @@ class CutoffPropagator(BoundPropagator):
             value + 1e-9 * (1.0 + abs(value)) if np.isfinite(value) else np.inf
         )
         return super().__call__(lower, upper, max_passes)
+
+    def _refresh_cutoff(self):
+        value = float(self.cutoff())
+        self.row_upper[-1] = (
+            value + 1e-9 * (1.0 + abs(value)) if np.isfinite(value) else np.inf
+        )
+
+    def propagate_changed(self, lower, upper, changed, seed_rows=None, max_work=None):
+        """``BoundPropagator.propagate_changed`` with the objective row at the
+        current cutoff, always among the rows it starts from."""
+        self._refresh_cutoff()
+        seeds = [self.m - 1] if seed_rows is None else list(seed_rows) + [self.m - 1]
+        return super().propagate_changed(lower, upper, changed, seeds, max_work)
 
 
 def _propagation_data(A, row_lower, row_upper, integrality, nnz_capacity=None):
@@ -2089,6 +2141,13 @@ _SIGN_FIX_ROOT_SECONDS = 30.0
 _CHILD_POLISH_SWEEPS = 2
 _CHILD_POLISH_TRIAL = 200
 _CHILD_POLISH_SHARE = 0.01
+# Polish pays (``polish_pays``) while it is new (its first tries, or within
+# a share of the tree's time) or while the LPs of the boxes it closed are
+# worth the time it took; when it does not, it still runs at every
+# ``_POLISH_RECHECK``-th node, so it can come back as the cutoff tightens.
+_POLISH_GRACE_TRIES = 20
+_POLISH_GRACE_SHARE = 0.02
+_POLISH_RECHECK = 200
 
 
 class DualPolish:
@@ -6649,6 +6708,171 @@ class _JumpRows:
         self.num_variables = keep.size
 
 
+def _numba_local_search():
+    """``jaddle._local_search_numba``, or ``None`` without numba."""
+    try:
+        from jaddle import _local_search_numba
+    except ImportError:
+        return None
+    return _local_search_numba
+
+
+def local_mip(
+    mip,
+    x0,
+    lower=None,
+    upper=None,
+    tol=1e-6,
+    max_iterations=None,
+    deadline=None,
+    seed=0,
+    cutoff=None,
+):
+    """
+    The feasibility search of Local-MIP (Lin, Zou & Cai, CP 2024; AIJ
+    2025), an LP-free local search for a point that meets ``mip``'s rows,
+    from ``x0``: tight moves from sampled violated rows, scored by the drop
+    in weighted violation, with a tabu on reversing a move and row
+    weighting when stuck (``jaddle._local_search_numba.local_mip``). Needs
+    numba. Runs in chunks of moves (doubling from 1,000 to
+    ``_JUMP_CHUNK_MAX``), with ``deadline`` checked between them. With a
+    ``cutoff``, also the row ``c·x <= cutoff``. ``max_iterations`` defaults
+    to ``max(100000, 50·(n + m))``. Returns ``(x, feasible, moves)``, as
+    ``feasibility_jump``; the caller should still check the point.
+    """
+    ls = _numba_local_search()
+    if ls is None:
+        raise ImportError("local_mip needs numba: pip install jaddle[fast]")
+    lower = mip.lower if lower is None else np.asarray(lower, np.float64)
+    upper = mip.upper if upper is None else np.asarray(upper, np.float64)
+    n, m = mip.num_variables, mip.A.shape[0]
+    if max_iterations is None:
+        max_iterations = max(100_000, 50 * (n + m))
+    is_int = np.asarray(mip.integrality, bool)
+    x = np.clip(np.asarray(x0, np.float64), lower, upper)
+    x[is_int] = np.clip(np.round(x[is_int]), lower[is_int], upper[is_int])
+    A, row_lower, row_upper, row_tol, _ = _jump_rows(mip, tol, cutoff)
+    C = A.tocsc()
+    w = np.ones(A.shape[0])
+    steps, size, chunk = 0, 1000, 0
+    best, best_count = x.copy(), np.inf
+    while steps < max_iterations:
+        if deadline is not None and time.time() >= deadline:
+            break
+        size = int(min(size, max_iterations - steps))
+        moves, found = ls.local_mip(
+            x, w,
+            A.indptr, A.indices, A.data, C.indptr, C.indices, C.data,
+            row_lower, row_upper, row_tol, lower, upper, is_int,
+            size, (seed * 1_000_003 + chunk) % 2**32,
+        )
+        steps += int(moves)
+        chunk += 1
+        if found:
+            return x, True, steps
+        count = _violated_rows(mip, x, tol).size
+        if count < best_count:
+            best, best_count = x.copy(), count
+        size = min(2 * size, _JUMP_CHUNK_MAX)
+    return best, False, steps
+
+
+def shift_and_propagate(
+    mip, lower, upper, propagator, tol=1e-6, chunks=20, max_propagations=200
+):
+    """
+    Shift-and-propagate (Berthold & Hendel, 2014), an LP-free start
+    heuristic: from the box point nearest zero, each integer in turn shifts
+    to the value in its box that leaves the fewest of its rows violated
+    (``jaddle._local_search_numba.shift_values``), and is fixed there; bound
+    propagation (``propagator``, a ``BoundPropagator``) runs after each of
+    ``chunks`` chunks, so later integers shift within what earlier fixings
+    left. Integers go by decreasing column length. A chunk that propagation
+    rejects is split in half and shifted again; a single integer that is
+    rejected tries its other bound, and if that fails too the heuristic
+    gives up. At most ``max_propagations`` propagations run. Needs numba.
+
+    Returns the point with every integer fixed and the continuous variables
+    shifted too (the caller re-solves them), or ``None``.
+    """
+    ls = _numba_local_search()
+    if ls is None:
+        raise ImportError("shift_and_propagate needs numba: pip install jaddle[fast]")
+    lower, upper, infeasible = propagator(
+        np.asarray(lower, np.float64), np.asarray(upper, np.float64)
+    )
+    if infeasible:
+        return None
+    is_int = np.asarray(mip.integrality, bool)
+    A, row_lower, row_upper, row_tol, _ = _jump_rows(mip, tol)
+    C = A.tocsc()
+    x = np.clip(np.zeros(mip.num_variables), lower, upper)
+    x[is_int] = np.clip(np.round(x[is_int]), lower[is_int], upper[is_int])
+    length = np.diff(C.indptr)
+    ints = np.flatnonzero(is_int)
+    ints = ints[np.argsort(-length[ints], kind="stable")]
+    conts = np.flatnonzero(~is_int)
+    budget = [max_propagations]
+
+    def shift(cols, lo, up):
+        x[:] = np.clip(x, lo, up)  # propagation may have moved others
+        act = A @ x
+        ls.shift_values(
+            np.asarray(cols, np.int64), x, act,
+            C.indptr, C.indices, C.data, row_lower, row_upper, row_tol,
+            lo, up, is_int,
+        )
+
+    def attempt(cols, values, lo, up):
+        if budget[0] <= 0:
+            return None
+        budget[0] -= 1
+        lo, up = lo.copy(), up.copy()
+        lo[cols] = up[cols] = values
+        lo, up, infeasible = propagator(lo, up)
+        return None if infeasible else (lo, up)
+
+    def fix(cols, lo, up):
+        cols = cols[lo[cols] < up[cols]]
+        x[cols] = np.clip(x[cols], lo[cols], up[cols])
+        if cols.size == 0:
+            return lo, up
+        shift(cols, lo, up)
+        fixed = attempt(cols, x[cols], lo, up)
+        if fixed is not None:
+            return fixed
+        if cols.size == 1:
+            j = cols[0]
+            for other in (lo[j], up[j]):
+                if other != x[j] and np.isfinite(other):
+                    fixed = attempt(cols, np.array([other]), lo, up)
+                    if fixed is not None:
+                        x[j] = other
+                        return fixed
+            return None
+        half = cols.size // 2
+        first = fix(cols[:half], lo, up)
+        if first is None:
+            return None
+        return fix(cols[half:], *first)
+
+    box = (lower, upper)
+    for piece in np.array_split(ints, max(int(chunks), 1)):
+        if piece.size == 0:
+            continue
+        box = fix(piece, *box)
+        if box is None:
+            return None
+        lo, up = box
+        x[is_int] = np.clip(x[is_int], lo[is_int], up[is_int])
+        if conts.size:
+            shift(conts, lo, up)
+    lo, up = box
+    x[conts] = np.clip(x[conts], lo[conts], up[conts])
+    x[is_int] = lo[is_int]
+    return x
+
+
 def feasibility_jump(
     mip,
     x0,
@@ -7624,6 +7848,45 @@ _LIVE_SETTINGS = {
     "heuristic_every": ("heuristic_every", int, 0, False),
 }
 
+def kernel_buckets(x, reduced, binary, layers=10):
+    """
+    Kernel Pump's buckets of binaries (Assunção, Urrutia & Santos, 2026),
+    from the root LP point ``x`` and its reduced costs ``reduced`` (or
+    ``None``): rank the binaries by fractionality ``|round(x) - x|``
+    ascending, ties by reduced cost; split the key range into ``layers``
+    equal-width layers, and each layer by the sign of the reduced cost.
+    The first bucket is the kernel, which also takes every binary at 0.5 or
+    more in ``x`` so the first restriction keeps the LP point's support.
+    Returns a list of index arrays that partition the binaries.
+    """
+    index = np.flatnonzero(binary)
+    if index.size == 0:
+        return []
+    value = np.asarray(x, np.float64)[index]
+    key = np.abs(np.round(value) - value)
+    rc = np.zeros(index.size) if reduced is None else np.asarray(reduced, np.float64)[index]
+    order = np.lexsort((rc, key))
+    index, key, rc, value = index[order], key[order], rc[order], value[order]
+    layers = max(int(layers), 1)
+    width = (key[-1] - key[0]) / layers
+    if width > 0:
+        layer = np.minimum(((key - key[0]) // width).astype(np.int64), layers - 1)
+    else:
+        layer = np.zeros(index.size, np.int64)
+    sign = np.sign(rc).astype(np.int64)
+    buckets = []
+    for l in range(layers):
+        for s in (-1, 0, 1):
+            group = index[(layer == l) & (sign == s)]
+            if group.size:
+                buckets.append(group)
+    support = index[value >= 0.5]
+    if support.size:
+        rest = [b[~np.isin(b, support)] for b in buckets[1:]]
+        buckets = [np.union1d(buckets[0], support)] + [b for b in rest if b.size]
+    return buckets
+
+
 # The primal heuristics ``SettingsQueue`` can switch off and on: name -> the
 # attributes of ``_BranchAndBound`` that gate it (``switch_heuristic``). Off
 # sets them to ``False``/0 and keeps their values; on puts them back. A
@@ -7637,6 +7900,9 @@ _LIVE_HEURISTICS = {
     "feasibility_jump": ("use_jump",),
     "repair": ("use_repair",),
     "feasibility_pump": ("use_pump",),
+    "kernel_pump": ("use_kernel_pump",),
+    "local_mip": ("use_local_mip",),
+    "shift_and_propagate": ("use_shift_propagate",),
     "projected_pdhg": ("use_projected_pdhg",),
     "trivial_heuristic": ("use_trivial",),
     "block_decomposition": ("use_block_decomposition",),
@@ -8626,6 +8892,7 @@ _LOG_SOURCES = (
     ("D", "Dive"),
     ("E", "RENS"),
     ("F", "Feasibility pump"),
+    ("O", "Kernel pump"),
     ("G", "Dual-guided fixing"),
     ("H", "Rounding"),
     ("I", "Integer-projected PDHG"),
@@ -8648,6 +8915,8 @@ _LOG_SOURCES = (
     ("W", "GPU feasibility jump"),
     ("A", "User incumbent"),
     ("1", "1-opt"),
+    ("l", "Local-MIP"),
+    ("s", "Shift-and-propagate"),
 )
 
 
@@ -11159,6 +11428,7 @@ class _BranchAndBound:
         dual_polish=True,
         dual_polish_sweeps=_DUAL_POLISH_SWEEPS,
         dual_polish_children=True,
+        incremental_propagation=True,
         support_gate=True,
         support_gate_dives=True,
         node_lp_tolerance=None,
@@ -11177,6 +11447,13 @@ class _BranchAndBound:
         round_repair_seconds=10.0,
         pump_jump_iterations=None,
         pump_jump_share=0.2,
+        kernel_pump=False,
+        kernel_pump_layers=10,
+        tree_kernel_pump_every=100,
+        tree_kernel_pump_share=0.1,
+        local_mip=False,
+        local_mip_iterations=None,
+        shift_and_propagate=False,
         probing=True,
         probing_seconds=None,
         probing_max_variables=None,
@@ -11829,13 +12106,19 @@ class _BranchAndBound:
         self.dual_polish_stats = collections.Counter(
             tried=0, improved=0, closed=0, made_rigorous=0, gain=0.0, seconds=0.0,
             child_tried=0, child_improved=0, child_closed=0, child_gain=0.0,
-            child_seconds=0.0,
+            child_seconds=0.0, node_skipped=0, child_skipped=0,
         )
         # Children's bounds polished over their own boxes before their LPs
         # (``polish_child``), from the duals behind the parent's terms.
         self.child_polish = bool(dual_polish_children) and self.dual_polish_sweeps > 0
         self.child_polish_sweeps = min(self.dual_polish_sweeps, _CHILD_POLISH_SWEEPS)
         self.polished_duals = None
+        # Children propagated from their changed columns only
+        # (``child_propagate``).
+        self.incremental_propagation = bool(incremental_propagation)
+        self.incremental_propagations = 0
+        self._incremental_base = None  # (propagator, root box, fixed point?)
+        self.child_propagate_seconds = 0.0
         # Roundings of an LP point skipped when propagation shows they hold
         # no solution (``lp_support_empty``, ``support_gate``).
         self.use_support_gate = bool(support_gate)
@@ -12385,6 +12668,33 @@ class _BranchAndBound:
         self.pump_jump_share = float(pump_jump_share)
         self.pump_jumps = 0
         self.pump_jump_finds = 0
+        # Kernel Pump (``kernel_pump``): the pump over growing kernels of
+        # binaries, ``kernel_pump_layers`` LP-ranked layers.
+        self.use_kernel_pump = bool(kernel_pump)
+        self.kernel_pump_layers = int(kernel_pump_layers)
+        self.kernel_pump_buckets = 0
+        self.kernel_pump_finds = 0
+        # In the tree while there is no incumbent: every
+        # ``tree_kernel_pump_every`` nodes (0: never), within
+        # ``tree_kernel_pump_share`` of the elapsed time.
+        self.tree_kernel_pump_every = int(tree_kernel_pump_every or 0)
+        self.tree_kernel_pump_share = float(tree_kernel_pump_share)
+        self.tree_kernel_pump_calls = 0
+        self.tree_kernel_pump_seconds = 0.0
+        # The LP-free root heuristics Local-MIP (``local_mip``, moves:
+        # ``local_mip_iterations``, None: its default) and
+        # shift-and-propagate (``shift_and_propagate``); both need numba.
+        if (local_mip or shift_and_propagate) and _numba_local_search() is None:
+            raise ImportError(
+                "local_mip and shift_and_propagate need numba: pip install jaddle[fast]"
+            )
+        self.use_local_mip = bool(local_mip)
+        self.local_mip_iterations = local_mip_iterations
+        self.local_mip_calls = 0
+        self.local_mip_finds = 0
+        self.use_shift_propagate = bool(shift_and_propagate)
+        self.shift_propagate_calls = 0
+        self.shift_propagate_finds = 0
         # Root probing (``probe``), its budget (``None``: 5% of the time
         # limit up to 30 s, 10 s without one) and what it found.
         self.use_probing = bool(probing)
@@ -13874,6 +14184,20 @@ class _BranchAndBound:
                     terms, raw, rigorous = new_terms, new_raw, new_rigorous
                     y = adopted = repaired
             stats["seconds"] += time.perf_counter() - started
+        if (
+            polisher is not None
+            and raw < self.cutoff()
+            and rigorous
+            and not self.polish_pays(
+                self.dual_polish_stats["closed"],
+                self.dual_polish_stats["seconds"],
+                self.dual_polish_stats["tried"],
+            )
+        ):
+            # Not worth it here; a bound that is not rigorous yet is always
+            # polished, as the polish is what makes it rigorous.
+            self.dual_polish_stats["node_skipped"] += 1
+            polisher = None
         if polisher is not None and raw < self.cutoff():
             started = time.perf_counter()
             target = self.node_bound_target()
@@ -13914,7 +14238,8 @@ class _BranchAndBound:
         """Whether a child's bound from its parent's duals is polished over
         its own box before its LP (``dual_polish_children``): not one that
         closes already, and, past the first ``_CHILD_POLISH_TRIAL`` tries,
-        only while ``_CHILD_POLISH_SHARE`` of them close their child. It
+        only while ``_CHILD_POLISH_SHARE`` of them close their child, and
+        throughout only while it pays (``polish_pays``). It
         raises nearly every child's bound, but at about the cost of the
         node's own polish for each child, which only the LPs it saves
         repay: over 40 s, timtab1, pg5_34 and mas76 closed 1 or 2 of
@@ -13926,10 +14251,39 @@ class _BranchAndBound:
             return False
         stats = self.dual_polish_stats
         tried = stats["child_tried"]
-        return (
+        # The trial and close-rate rule, and payback on top: on slow-node
+        # models (rmine11, 0.2 s a polish) the 200-try trial alone was
+        # longer than the whole tree run.
+        due = (
             tried < _CHILD_POLISH_TRIAL
             or stats["child_closed"] >= _CHILD_POLISH_SHARE * tried
+        ) and self.polish_pays(stats["child_closed"], stats["child_seconds"], tried)
+        if not due:
+            stats["child_skipped"] += 1
+        return due
+
+    def mean_node_lp_seconds(self):
+        """The mean time of a node's LP so far: the one-at-a-time LPs and the
+        batches' device waits, over the nodes."""
+        spent = self.loop_seconds.get("node_lp", 0.0) + getattr(
+            self, "batch_wait_seconds", 0.0
         )
+        return spent / max(self.nodes, 1)
+
+    def polish_pays(self, closed, seconds, tried):
+        """Whether a dual polish (of nodes or children, by its counts) is
+        worth running: in its grace (``_POLISH_GRACE_TRIES`` tries, or
+        within ``_POLISH_GRACE_SHARE`` of the tree's time), while the LPs
+        of the boxes it closed (``closed`` times ``mean_node_lp_seconds``)
+        are worth the ``seconds`` it took, and at every
+        ``_POLISH_RECHECK``-th node regardless."""
+        if tried < _POLISH_GRACE_TRIES:
+            return True
+        if seconds < _POLISH_GRACE_SHARE * self.tree_elapsed():
+            return True
+        if closed * self.mean_node_lp_seconds() >= seconds:
+            return True
+        return self.nodes % _POLISH_RECHECK == 0
 
     def polish_child(self, terms, warm, lower, upper, raw, rigorous):
         """A child's ``(terms, raw, rigorous)`` from dual ascent over its
@@ -13971,6 +14325,59 @@ class _BranchAndBound:
                 terms, raw, rigorous = new_terms, new_raw, new_rigorous
         stats["child_seconds"] += time.perf_counter() - started
         return terms, raw, rigorous
+
+    def child_propagate(self, lower, upper):
+        """``self.propagator`` on a child's box. With
+        ``incremental_propagation`` (and numba), only from the rows of the
+        columns whose bounds differ from the root box, through
+        ``propagate_changed``: when the root box is a fixed point of this
+        propagator (``incremental_base_ok``), rows that touch none of those
+        columns imply nothing new, so it reaches what the full propagation
+        would. The objective row (``CutoffPropagator``) is always among the
+        rows it starts from, as the cutoff moves. Falls back to the full
+        propagation otherwise, or when a quarter or more of the columns
+        changed."""
+        prop = self.propagator
+        started = time.perf_counter()
+        try:
+            if not (self.incremental_propagation and self.incremental_base_ok(prop)):
+                return prop(lower, upper)
+            changed = np.flatnonzero(
+                (lower != self.root_lower) | (upper != self.root_upper)
+            )
+            if changed.size * 4 >= lower.shape[0]:
+                return prop(lower, upper)
+            self.incremental_propagations += 1
+            return prop.propagate_changed(lower, upper, changed)
+        finally:
+            self.child_propagate_seconds += time.perf_counter() - started
+
+    def incremental_base_ok(self, prop):
+        """Whether the root box is a fixed point of ``prop`` (its rows other
+        than the objective row): checked once per propagator and root box,
+        by propagating the root box in full."""
+        root_lower = getattr(self, "root_lower", None)
+        root_upper = getattr(self, "root_upper", None)
+        if root_lower is None or not hasattr(prop, "propagate_changed"):
+            return False
+        held = self._incremental_base
+        if held is not None and held[0] is prop and held[1] is root_lower and held[2] is root_upper:
+            return held[3]
+        if isinstance(prop, CutoffPropagator):
+            # The objective row is seeded at every call; test the rest.
+            keep = prop.row_upper[-1]
+            prop.row_upper[-1] = np.inf
+            lo, up, infeasible = BoundPropagator.__call__(prop, root_lower, root_upper, 50)
+            prop.row_upper[-1] = keep
+        else:
+            lo, up, infeasible = prop(root_lower, root_upper, 50)
+        ok = (
+            not infeasible
+            and np.array_equal(lo, root_lower)
+            and np.array_equal(up, root_upper)
+        )
+        self._incremental_base = (prop, root_lower, root_upper, ok)
+        return ok
 
     def reduced_cost_fix(self, terms, lower, upper):
         """``reduced_cost_tightening`` of a box against ``proof_cutoff`` (the
@@ -15738,7 +16145,7 @@ class _BranchAndBound:
                 self.branch_children[side, var] += 1
                 if self.propagator is not None:
                     branched = (lo, up)
-                    lo, up, infeasible = self.propagator(lo, up)
+                    lo, up, infeasible = self.child_propagate(lo, up)
                     if infeasible:
                         self.infeasible_nodes += 1
                         self.branch_cutoffs[side, var] += 1
@@ -16175,6 +16582,11 @@ class _BranchAndBound:
             if bound >= self.cutoff():
                 self.close(bound, rigorous, node.proven)
                 return
+        if not root and self.tree_kernel_pump_due():
+            self.tree_kernel_pump(lower, upper, result, terms)
+            if bound >= self.cutoff():
+                self.close(bound, rigorous, node.proven)
+                return
         if not root and self.round_repair_due():
             self.round_repair(x, lower, upper, warm)
             if bound >= self.cutoff():
@@ -16374,6 +16786,9 @@ class _BranchAndBound:
             or bool(self.gpu_dive_every and self.batch_size > 1),
             "E": bool(self.rens_seconds),
             "F": bool(self.use_pump),
+            "O": bool(self.use_kernel_pump),
+            "l": bool(self.use_local_mip),
+            "s": bool(self.use_shift_propagate),
             "G": bool(self.dual_fix_seconds and self.submip_lane is not None),
             "I": self.use_projected_pdhg,
             "H": bool(self.heuristic_every),
@@ -17210,6 +17625,16 @@ class _BranchAndBound:
             "round_repair_seconds": self.round_repair_seconds,
             "pump_jumps": self.pump_jumps,
             "pump_jump_finds": self.pump_jump_finds,
+            "incremental_propagations": self.incremental_propagations,
+            "child_propagate_seconds": self.child_propagate_seconds,
+            "kernel_pump_buckets": self.kernel_pump_buckets,
+            "kernel_pump_finds": self.kernel_pump_finds,
+            "tree_kernel_pump_calls": self.tree_kernel_pump_calls,
+            "tree_kernel_pump_seconds": self.tree_kernel_pump_seconds,
+            "local_mip_calls": self.local_mip_calls,
+            "local_mip_finds": self.local_mip_finds,
+            "shift_propagate_calls": self.shift_propagate_calls,
+            "shift_propagate_finds": self.shift_propagate_finds,
             "probing": dict(self.probing_stats),
             "batch_requeues": self.batch_requeues,
             "batched_children": self.batched_children,
@@ -19090,7 +19515,7 @@ class _BranchAndBound:
         self.set_mip(base.with_rows(*self.tree_block()), rows_only=True)
         return replaced, added
 
-    def feasibility_pump(self, lower, upper, result, deadline):
+    def feasibility_pump(self, lower, upper, result, deadline, source="F"):
         """
         The objective feasibility pump (Achterberg & Berthold) from the root
         LP point, fused with the feasibility jump as in cuOpt's extended pump
@@ -19172,7 +19597,7 @@ class _BranchAndBound:
 
             candidate = x.copy()
             candidate[ints] = rounded[ints]
-            if self.try_incumbent(candidate, "F", warm):
+            if self.try_incumbent(candidate, source, warm):
                 return True
             if (
                 self.use_jump
@@ -19194,7 +19619,7 @@ class _BranchAndBound:
                 )
                 jump_seconds += time.time() - jumped
                 self.pump_jumps += 1
-                if feasible and self.try_incumbent(point, "F", warm):
+                if feasible and self.try_incumbent(point, source, warm):
                     self.pump_jump_finds += 1
                     return True
                 near_miss = point
@@ -19233,16 +19658,92 @@ class _BranchAndBound:
                         x, lower, upper, ints, self.row_propagator
                     )
                     if candidate is not None and self.try_incumbent(
-                        candidate, "F", warm
+                        candidate, source, warm
                     ):
                         return True
                 if self.use_bulk_rounding:
                     for point in self.bulk_round(
                         [x] * self.bulk_starts, lower, upper, deadline, seed=iteration
                     ):
-                        if point is not None and self.try_incumbent(point, "F", warm):
+                        if point is not None and self.try_incumbent(point, source, warm):
                             return True
         return False
+
+    def kernel_pump(self, lower, upper, result, deadline, reduced=None):
+        """
+        Kernel Pump (Assunção, Urrutia & Santos, Math. Prog. Comp. 2026):
+        the feasibility pump on a sequence of restrictions that fix the
+        binaries outside a kernel to 0, releasing them in buckets ranked by
+        the root LP (``kernel_buckets``). Every bucket joins the kernel after
+        its pump, found or not; each pump gets ``time_left / (buckets_left +
+        1)`` and the last all that is left. Its finds log as ``O``. Runs at
+        the root, and in the tree from a node's LP point while there is no
+        incumbent (``tree_kernel_pump``). ``reduced``: the reduced costs to
+        rank by (default the root's). Returns whether it found an incumbent.
+        """
+        ints = self.is_int
+        binary = ints & (lower >= 0) & (upper <= 1) & (upper > lower)
+        if not binary.any():
+            return False
+        x = np.asarray(result["solution"].primal, np.float64)
+        terms = getattr(self, "root_terms", None)
+        if reduced is None and terms is not None and terms[1] is not None:
+            reduced = terms[1]
+        if reduced is not None:
+            reduced = np.asarray(reduced, np.float64)
+        buckets = kernel_buckets(x, reduced, binary, self.kernel_pump_layers)
+        restricted = upper.copy()
+        restricted[binary] = 0.0
+        restricted = np.maximum(restricted, lower)
+        for k, bucket in enumerate(buckets):
+            now = time.time()
+            if now >= deadline or self.out_of_time() or self.incumbent is not None:
+                break
+            restricted[bucket] = upper[bucket]
+            left = len(buckets) - k
+            own = deadline
+            if np.isfinite(deadline) and left > 1:
+                own = now + (deadline - now) / (left + 1)
+            self.kernel_pump_buckets += 1
+            if self.feasibility_pump(lower, restricted, result, own, source="O"):
+                self.kernel_pump_finds += 1
+                return True
+        return False
+
+    def tree_kernel_pump_due(self):
+        """Whether Kernel Pump runs at this tree node: on, no incumbent yet,
+        every ``tree_kernel_pump_every`` nodes, and within
+        ``tree_kernel_pump_share`` of the elapsed time."""
+        return (
+            self.use_kernel_pump
+            and self.tree_kernel_pump_every > 0
+            and self.incumbent is None
+            and self.tree_kernel_pump_seconds
+            < self.tree_kernel_pump_share * (time.time() - self.start)
+            and not self.out_of_time()
+            and self.heuristic_due("kernel_pump", self.tree_kernel_pump_every)
+        )
+
+    def tree_kernel_pump(self, lower, upper, result, terms):
+        """Kernel Pump from a tree node's LP point, in the node box, ranked
+        by the node's reduced costs. Each call stops once it uses up the
+        share left (at least ``_TREE_HEURISTIC_MIN_SECONDS``)."""
+        started = time.time()
+        allowance = (
+            self.tree_kernel_pump_share * (started - self.start)
+            - self.tree_kernel_pump_seconds
+        )
+        deadline = started + max(allowance, _TREE_HEURISTIC_MIN_SECONDS)
+        if self.deadline is not None:
+            deadline = min(deadline, self.deadline)
+        reduced = None
+        if terms is not None and terms[1] is not None:
+            reduced = terms[1]
+        self.tree_kernel_pump_calls += 1
+        try:
+            self.kernel_pump(lower, upper, result, deadline, reduced=reduced)
+        finally:
+            self.tree_kernel_pump_seconds += time.time() - started
 
     def rins(self, x, warm):
         """RINS around the incumbent and the node LP point ``x``. With the
@@ -21008,6 +21509,39 @@ class _BranchAndBound:
             self.jump_gap_share, self.jump_gap_max, improved
         )
 
+    def local_mip_search(self, start, lower, upper, warm, deadline, seed):
+        """``local_mip`` on the MIP as given from ``start``; a point it finds
+        goes through ``try_incumbent`` (marked ``"l"``)."""
+        self.local_mip_calls += 1
+        x, feasible, _ = local_mip(
+            self.base,
+            start,
+            lower,
+            upper,
+            tol=self.feas_tol,
+            max_iterations=self.local_mip_iterations,
+            deadline=None if not np.isfinite(deadline) else deadline,
+            seed=seed,
+            cutoff=None if self.incumbent is not None else self.jump_cutoff(),
+        )
+        if feasible and self.try_incumbent(x, "l", warm):
+            self.local_mip_finds += 1
+            return True
+        return False
+
+    def shift_propagate(self, lower, upper, warm):
+        """``shift_and_propagate`` on the MIP as given; a point it finds goes
+        through ``try_incumbent`` (marked ``"s"``)."""
+        self.shift_propagate_calls += 1
+        propagator = BoundPropagator(
+            self.base.A, self.base.row_lower, self.base.row_upper, self.is_int
+        )
+        x = shift_and_propagate(self.base, lower, upper, propagator, tol=self.feas_tol)
+        if x is not None and self.try_incumbent(x, "s", warm):
+            self.shift_propagate_finds += 1
+            return True
+        return False
+
     def jump(self, start, lower, upper, warm, deadline, seed):
         """``feasibility_jump`` on the MIP as given from ``start``; a point it
         finds goes through ``try_incumbent`` (which re-solves continuous
@@ -21154,11 +21688,16 @@ class _BranchAndBound:
         # academictimetablesmall, bulk rounding and before it the device
         # jump from the LP point took the whole budget, though a jump from
         # zero finds a point in under a second.
+        if self.use_shift_propagate and self.incumbent is None:
+            # LP-free and cheap: before the stages that share the time.
+            self.shift_propagate(lower, upper, warm)
         stages = [
-            int(self.use_bulk_rounding)
+            int(self.use_local_mip)
+            + int(self.use_bulk_rounding)
             + 2 * int(self.use_jump)
             + int(self.use_projected_pdhg)
             + int(self.use_pump)
+            + int(self.use_kernel_pump)
         ]
 
         def stage_deadline():
@@ -21169,6 +21708,9 @@ class _BranchAndBound:
             stages[0] -= 1
             return own
 
+        if self.use_local_mip and self.incumbent is None:
+            # From the rounded LP point.
+            self.local_mip_search(x, lower, upper, warm, stage_deadline(), seed=0)
         if self.use_bulk_rounding and self.incumbent is None:
             # Several bulk roundings of the LP point at once: they succeed on
             # other models than the classic one.
@@ -21198,6 +21740,8 @@ class _BranchAndBound:
             ):
                 # Its least violated point: integral, near feasible.
                 self.jump(self.projected_last, lower, upper, warm, own, seed=4)
+        if self.use_kernel_pump and self.incumbent is None:
+            self.kernel_pump(lower, upper, result, stage_deadline())
         if self.use_pump and self.incumbent is None:
             self.feasibility_pump(lower, upper, result, deadline)
             if (
@@ -23050,6 +23594,9 @@ class _BranchAndBound:
             or self.use_bulk_rounding
             or self.use_jump
             or self.use_pump
+            or self.use_kernel_pump
+            or self.use_local_mip
+            or self.use_shift_propagate
             or self.use_projected_pdhg
         )
         cut_loop_due = (
@@ -24055,6 +24602,7 @@ def solve(
     dual_polish=True,
     dual_polish_sweeps=_DUAL_POLISH_SWEEPS,
     dual_polish_children=True,
+    incremental_propagation=True,
     support_gate=True,
     support_gate_dives=True,
     node_lp_tolerance=1e-4,
@@ -24100,6 +24648,13 @@ def solve(
     pump_tolerance=1e-4,
     pump_jump_iterations=3000,
     pump_jump_share=0.2,
+    kernel_pump=False,
+    kernel_pump_layers=10,
+    tree_kernel_pump_every=100,
+    tree_kernel_pump_share=0.1,
+    local_mip=False,
+    local_mip_iterations=None,
+    shift_and_propagate=False,
     probing=False,
     probing_seconds=None,
     probing_max_variables=None,
@@ -25010,7 +25565,18 @@ def solve(
       (default 3000; ``None``: 3000 with JAX; with numba, whose steps are
       single moves, ``5·(n + m)`` and at least 10,000),
       within ``pump_jump_share`` of the pump's time, and when the pump
-      cycles the jump's near miss becomes its next rounding. They
+      cycles the jump's near miss becomes its next rounding. Kernel Pump
+      (``kernel_pump``, off by default) runs the pump first on restrictions
+      that fix all binaries outside an LP-ranked kernel to 0, releasing
+      them in ``kernel_pump_layers`` layers (log mark ``O``); while there is
+      no incumbent it also runs in the tree from the node LP, every
+      ``tree_kernel_pump_every`` (100) nodes within ``tree_kernel_pump_share``
+      (0.1) of the elapsed time. Local-MIP (``local_mip``, off by default;
+      log mark ``l``) and shift-and-propagate (``shift_and_propagate``, off
+      by default; mark ``s``) are LP-free root heuristics (both need
+      numba): Local-MIP's tight-move local search from the rounded LP point
+      (``local_mip_iterations`` moves, ``None``: ``max(100000, 50·(n + m))``),
+      and shift-and-propagate first, before the other stages. They
       share ``heuristic_seconds`` (default 10; ``None``: 20% of
       ``max_seconds``, or no time limit without one). In the tree, fix-and-propagate also runs at
       every ``heuristic_every``-th node where plain rounding fails. Their
@@ -25756,6 +26322,13 @@ def solve(
         pump_tolerance=pump_tolerance,
         pump_jump_iterations=pump_jump_iterations,
         pump_jump_share=pump_jump_share,
+        kernel_pump=kernel_pump,
+        kernel_pump_layers=kernel_pump_layers,
+        tree_kernel_pump_every=tree_kernel_pump_every,
+        tree_kernel_pump_share=tree_kernel_pump_share,
+        local_mip=local_mip,
+        local_mip_iterations=local_mip_iterations,
+        shift_and_propagate=shift_and_propagate,
         probing=probing,
         probing_seconds=probing_seconds,
         probing_max_variables=probing_max_variables,
@@ -25821,6 +26394,7 @@ def solve(
         dual_polish=dual_polish,
         dual_polish_sweeps=dual_polish_sweeps,
         dual_polish_children=dual_polish_children,
+        incremental_propagation=incremental_propagation,
         support_gate=support_gate,
         support_gate_dives=support_gate_dives,
         node_lp_tolerance=node_lp_tolerance,

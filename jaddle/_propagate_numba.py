@@ -157,3 +157,148 @@ def propagate(
     if _rows_missed(min_act, max_act, n_min_inf, n_max_inf, row_lower, row_upper, tol):
         return lower, upper, True
     return lower, upper, False
+
+
+@nb.njit(cache=True, inline="always")
+def _contributions(a, positive, lo, up):
+    if positive:
+        return a * lo, a * up
+    return a * up, a * lo
+
+
+@nb.njit(cache=True)
+def _move_bounds(
+    j, new_lo, new_up, lower, upper, rows, vals, positive, col_ptr,
+    min_act, max_act, n_min_inf, n_max_inf, queued, queue, tail, m,
+):
+    """Set variable ``j``'s box to ``[new_lo, new_up]``, updating its rows'
+    activities and queueing them (``queue`` is a ring of length ``m``).
+    Returns the new tail."""
+    old_lo, old_up = lower[j], upper[j]
+    lower[j], upper[j] = new_lo, new_up
+    for k in range(col_ptr[j], col_ptr[j + 1]):
+        i = rows[k]
+        o_min, o_max = _contributions(vals[k], positive[k], old_lo, old_up)
+        c_min, c_max = _contributions(vals[k], positive[k], new_lo, new_up)
+        if math.isfinite(o_min):
+            min_act[i] -= o_min
+        else:
+            n_min_inf[i] -= 1
+        if math.isfinite(c_min):
+            min_act[i] += c_min
+        else:
+            n_min_inf[i] += 1
+        if math.isfinite(o_max):
+            max_act[i] -= o_max
+        else:
+            n_max_inf[i] -= 1
+        if math.isfinite(c_max):
+            max_act[i] += c_max
+        else:
+            n_max_inf[i] += 1
+        if not queued[i]:
+            queued[i] = True
+            queue[tail % m] = i
+            tail += 1
+    return tail
+
+
+@nb.njit(cache=True)
+def propagate_changed(
+    rows, vals, positive, col_ptr, row_ptr, row_cols, row_vals,
+    row_lower, row_upper, is_int, lower, upper, changed, seed_rows,
+    max_work, tol, round_slack,
+):
+    """Bound propagation from the rows of the ``changed`` columns (and
+    ``seed_rows``) only, for a box that differs from an already propagated
+    one in those columns. The same bound rules as ``propagate``, but each
+    tightening is applied at once (its rows' activities updated
+    incrementally and requeued) instead of a pass at a time. Stops when no
+    row is queued, on infeasibility, or after ``max_work`` entry visits.
+    ``row_ptr``/``row_cols``/``row_vals`` are the rows in CSR. Returns new
+    ``(lower, upper, infeasible)``; the inputs are not changed."""
+    lower = lower.copy()
+    upper = upper.copy()
+    m = row_lower.shape[0]
+    for j in range(lower.shape[0]):
+        if lower[j] > upper[j] + tol * (1.0 + abs(upper[j])):
+            return lower, upper, True
+    min_act, max_act, n_min_inf, n_max_inf = _activities(
+        rows, vals, positive, col_ptr, lower, upper, m
+    )
+    queued = np.zeros(m, np.bool_)
+    queue = np.empty(max(m, 1), np.int64)
+    head, tail = 0, 0
+    for j in changed:
+        for k in range(col_ptr[j], col_ptr[j + 1]):
+            i = rows[k]
+            if not queued[i]:
+                queued[i] = True
+                queue[tail % m] = i
+                tail += 1
+    for i in seed_rows:
+        if not queued[i]:
+            queued[i] = True
+            queue[tail % m] = i
+            tail += 1
+    work = 0
+    while head < tail and work < max_work:
+        i = queue[head % m]
+        head += 1
+        queued[i] = False
+        ru, rl = row_upper[i], row_lower[i]
+        if n_min_inf[i] == 0 and min_act[i] > ru + tol * (1.0 + abs(ru)):
+            return lower, upper, True
+        if n_max_inf[i] == 0 and max_act[i] < rl - tol * (1.0 + abs(rl)):
+            return lower, upper, True
+        for p in range(row_ptr[i], row_ptr[i + 1]):
+            work += 1
+            j = row_cols[p]
+            a = row_vals[p]
+            if a == 0.0:
+                continue
+            pos = a > 0
+            lo, up = lower[j], upper[j]
+            min_c, max_c = _contributions(a, pos, lo, up)
+            nmin, nmax = n_min_inf[i], n_max_inf[i]
+            if not math.isfinite(min_c):
+                rest_min = min_act[i] if nmin == 1 else -np.inf
+            else:
+                rest_min = min_act[i] - min_c if nmin == 0 else -np.inf
+            if not math.isfinite(max_c):
+                rest_max = max_act[i] if nmax == 1 else np.inf
+            else:
+                rest_max = max_act[i] - max_c if nmax == 0 else np.inf
+            from_upper = (ru - rest_min) / a
+            from_lower = (rl - rest_max) / a
+            sign = 1.0 if a > 0 else -1.0
+            if math.isnan(from_upper):
+                from_upper = np.inf * sign
+            if math.isnan(from_lower):
+                from_lower = -np.inf * sign
+            if pos:
+                ub, lb = from_upper, from_lower
+            else:
+                ub, lb = from_lower, from_upper
+            if is_int[j]:
+                ub = np.floor(ub + round_slack)
+                lb = np.ceil(lb - round_slack)
+            new_lo, new_up = lo, up
+            if abs(ub) < 1e12 and (not math.isfinite(up) or ub < up - tol * (1.0 + abs(up))):
+                new_up = ub
+            if abs(lb) < 1e12 and (not math.isfinite(lo) or lb > lo + tol * (1.0 + abs(lo))):
+                new_lo = lb
+            if new_lo == lo and new_up == up:
+                continue
+            if new_lo > new_up:
+                if is_int[j] or new_lo > new_up + tol * (1.0 + abs(new_up)):
+                    lower[j], upper[j] = new_lo, new_up
+                    return lower, upper, True
+                mid = 0.5 * (new_lo + new_up)
+                new_lo, new_up = mid, mid
+            tail = _move_bounds(
+                j, new_lo, new_up, lower, upper, rows, vals, positive, col_ptr,
+                min_act, max_act, n_min_inf, n_max_inf, queued, queue, tail, m,
+            )
+    # Every row whose activity changed was queued, and checked when taken.
+    return lower, upper, False

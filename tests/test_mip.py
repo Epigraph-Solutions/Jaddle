@@ -1236,6 +1236,156 @@ def test_feasibility_pump_alone():
     assert result["history"][0]["source"] == "F"
 
 
+def test_kernel_pump_alone():
+    mip = generalised_assignment(5)
+    result = solve(
+        mip,
+        max_nodes=1,
+        cuts=False,
+        fix_and_propagate=False,
+        feasibility_jump=False,
+        kernel_pump=True,
+    )
+    assert result["x"] is not None and mip.is_feasible(result["x"])
+    assert result["kernel_pump_buckets"] >= 1
+
+
+def test_kernel_pump_runs_in_the_tree(monkeypatch):
+    import jaddle.jaddle_mip as jm
+
+    # No root heuristics: the first incumbent must come from the tree.
+    monkeypatch.setattr(jm._BranchAndBound, "root_heuristics", lambda self, *a, **k: None)
+    mip = generalised_assignment(5)
+    result = solve(
+        mip,
+        max_nodes=50,
+        cuts=False,
+        fix_and_propagate=False,
+        feasibility_jump=False,
+        feasibility_pump=False,
+        kernel_pump=True,
+        tree_kernel_pump_every=1,
+        tree_kernel_pump_share=1.0,
+        heuristic_every=0,
+    )
+    assert result["tree_kernel_pump_calls"] >= 1
+    assert result["x"] is not None and mip.is_feasible(result["x"])
+    assert result["history"][0]["source"] == "O"
+
+
+def test_local_mip_finds_a_point():
+    from jaddle.jaddle_mip import local_mip
+
+    pytest.importorskip("numba")
+    for seed in (3, 5, 7):
+        mip = generalised_assignment(seed)
+        x, feasible, _ = local_mip(mip, np.zeros(mip.num_variables), seed=seed)
+        assert feasible and mip.is_feasible(x)
+
+
+def test_shift_and_propagate_finds_a_point():
+    from jaddle.jaddle_mip import BoundPropagator, shift_and_propagate
+
+    pytest.importorskip("numba")
+    # At the default tightness (0.8) the greedy shift runs out of room on
+    # every seed; at 1.0 it should find each one.
+    found = 0
+    for seed in (3, 5, 7):
+        mip = generalised_assignment(seed, tightness=1.0)
+        propagator = BoundPropagator(mip.A, mip.row_lower, mip.row_upper, mip.integrality)
+        x = shift_and_propagate(mip, mip.lower, mip.upper, propagator)
+        if x is not None:
+            assert np.all(x >= mip.lower) and np.all(x <= mip.upper)
+            found += mip.is_feasible(x)
+    assert found == 3
+
+
+@pytest.mark.parametrize("setting, mark", [("local_mip", "l"), ("shift_and_propagate", "s")])
+def test_lp_free_heuristics_in_the_solve(setting, mark):
+    pytest.importorskip("numba")
+    mip = generalised_assignment(5, tightness=1.0)
+    result = solve(
+        mip,
+        max_nodes=1,
+        cuts=False,
+        fix_and_propagate=False,
+        feasibility_jump=False,
+        feasibility_pump=False,
+        **{setting: True},
+    )
+    assert result["x"] is not None and mip.is_feasible(result["x"])
+    assert result["history"][0]["source"] == mark
+
+
+def test_propagate_changed_keeps_every_point_and_matches_the_fixed_point():
+    import itertools
+
+    pytest.importorskip("numba")
+    rng = np.random.default_rng(1)
+    cases = 0
+    for _ in range(200):
+        n, m = int(rng.integers(3, 6)), int(rng.integers(2, 5))
+        A = sp.random(
+            m, n, density=0.6, random_state=int(rng.integers(1e9)),
+            data_rvs=lambda k: rng.integers(-4, 5, k).astype(float),
+        ).tocsr()
+        act = A @ rng.integers(0, 3, n).astype(float)
+        rl = np.where(rng.random(m) < 0.5, act - rng.integers(0, 3, m), -np.inf)
+        ru = np.where(rng.random(m) < 0.7, act + rng.integers(0, 3, m), np.inf)
+        prop = jm.BoundPropagator(A, rl, ru, np.ones(n, bool))
+        lo, up, infeasible = prop(np.zeros(n), np.full(n, 3.0), max_passes=50)
+        j = int(rng.integers(n))
+        if infeasible or lo[j] == up[j]:
+            continue
+        up2 = up.copy()
+        up2[j] = float(rng.integers(lo[j], up[j]))
+        full = prop(lo, up2, max_passes=50)
+        inc = prop.propagate_changed(lo, up2, [j])
+        cases += 1
+        assert full[2] == inc[2]
+        if not inc[2]:
+            np.testing.assert_array_equal(full[0], inc[0])
+            np.testing.assert_array_equal(full[1], inc[1])
+        for point in itertools.product(*[range(int(lo[k]), int(up2[k]) + 1) for k in range(n)]):
+            p = np.array(point, float)
+            if np.all(A @ p >= rl - 1e-9) and np.all(A @ p <= ru + 1e-9):
+                assert not inc[2]
+                assert np.all(p >= inc[0]) and np.all(p <= inc[1])
+    assert cases > 100
+
+
+def test_polish_pays_gates_by_payback():
+    import types
+
+    def fake(nodes, tree, lp):
+        return types.SimpleNamespace(
+            nodes=nodes, tree_elapsed=lambda: tree, mean_node_lp_seconds=lambda: lp
+        )
+
+    pays = jm._BranchAndBound.polish_pays
+    # In its grace: the first tries, or a small share of the tree's time.
+    assert pays(fake(1, 100.0, 1.0), 0, 5.0, 5)
+    assert pays(fake(1, 1000.0, 1.0), 0, 5.0, 50)
+    # Past it: on only while the closed boxes' LPs cover its time.
+    assert not pays(fake(1, 100.0, 1.0), 2, 30.0, 50)
+    assert pays(fake(1, 100.0, 1.0), 40, 30.0, 50)
+    # Off, it still runs at every recheck node.
+    assert pays(fake(jm._POLISH_RECHECK, 100.0, 1.0), 2, 30.0, 50)
+
+
+def test_kernel_buckets_partition_the_binaries():
+    from jaddle.jaddle_mip import kernel_buckets
+
+    x = np.array([0.0, 1.0, 0.3, 0.5, 0.05, 2.5, 0.0, 0.9])
+    reduced = np.array([1.0, -1.0, 0.0, 0.0, 2.0, 0.0, -3.0, 0.0])
+    binary = np.array([True, True, True, True, True, False, True, True])
+    buckets = kernel_buckets(x, reduced, binary, layers=4)
+    joined = np.concatenate(buckets)
+    assert sorted(joined.tolist()) == np.flatnonzero(binary).tolist()
+    assert len(set(joined.tolist())) == joined.size
+    assert {1, 3, 7} <= set(buckets[0].tolist())
+
+
 def test_heuristics_keep_the_optimum():
     mip = generalised_assignment(3)
     assert_solved(solve(mip), mip, reference(mip))
