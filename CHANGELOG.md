@@ -8,6 +8,13 @@
   LPs solved by cuPDLPx, one at a time (`batch_size=1`). Optional extra
   `jaddle[cupdlpx]`; the result's `cupdlpx_nodes` reports its solves,
   iterations and seconds.
+- `jm.CutQueue` and `solve(cut_queue=...)`: cuts sent while the search runs
+  go into the global cut pool (family `"external"`). They are trusted to be
+  valid; a cut the incumbent violates, or one of the wrong shape, is
+  dropped. The result's `cut_queue` has the counts. Not with
+  `presolve=True`. Checkpoints keep them (`external_*` arrays; older
+  checkpoints still resume) and a resume puts them back in the pool. COGNITO's seed reads them from `inbox/cuts/*.json`, and
+  the console has a `/api/cuts` endpoint.
 
 ## 0.5.1
 

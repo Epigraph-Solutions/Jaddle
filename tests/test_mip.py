@@ -11883,3 +11883,76 @@ def test_heartbeat_line_never_shows_more_than_the_search_bound(capsys):
     beat.join()
     rows = [line.split() for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert [row[4] for row in rows[-2:]] == ["-10", "-10"]
+
+
+def _cover_cut(mip):
+    """A cover cut of ``knapsack``: its heaviest items past the capacity."""
+    w = mip.A.toarray()[0]
+    cap = mip.row_upper[0]
+    order = np.argsort(-w)
+    k = int(np.searchsorted(np.cumsum(w[order]), cap, side="right")) + 1
+    cover = np.sort(order[:k])
+    return cover, np.ones(k), k - 1
+
+
+def test_cut_queue_valid_cuts_keep_the_optimum():
+    mip = knapsack(seed=3, n=40)
+    queue = jm.CutQueue()
+    cover, coef, rhs = _cover_cut(mip)
+    queue.put(cover, coef, upper=rhs)
+    queue.put(np.arange(mip.num_variables), mip.A.toarray()[0], upper=mip.row_upper[0])
+    queue.put([0], [1.0], lower=0.0, upper=1.0)  # two sides
+    result = solve(mip, cut_queue=queue)
+    assert_solved(result, mip, reference(mip))
+    assert result["cut_queue"] == {
+        "received": 3, "accepted": 4, "rejected": 0, "cut_off_incumbent": 0,
+    }
+
+
+def test_cut_queue_rejects_bad_cuts():
+    mip = knapsack()
+    n = mip.num_variables
+    queue = jm.CutQueue()
+    queue.put([0, 1], [1.0])  # lengths differ
+    queue.put([n], [1.0], upper=0.0)  # column out of range
+    queue.put([0, 0], [1.0, 1.0], upper=1.0)  # repeated column
+    queue.put([0], [np.nan], upper=1.0)
+    queue.put([0], [1.0])  # neither side finite
+    x = _reference_x(mip)
+    ones = np.flatnonzero(x > 0.5)
+    queue_off = jm.CutQueue()
+    queue_off.put(ones, np.ones(ones.size), upper=ones.size - 1)  # cuts the optimum off
+    result = solve(mip, cut_queue=queue)
+    assert_solved(result, mip, reference(mip))
+    assert result["cut_queue"]["rejected"] == 5 and result["cut_queue"]["accepted"] == 0
+    result = solve(mip, cut_queue=queue_off, mip_start=x)
+    assert_solved(result, mip, reference(mip))
+    assert result["cut_queue"]["cut_off_incumbent"] == 1
+
+
+def test_cut_queue_not_with_presolve():
+    with pytest.raises(ValueError, match="cut_queue needs presolve=False"):
+        solve(knapsack(), cut_queue=jm.CutQueue(), presolve=True)
+
+
+def test_checkpoint_keeps_external_cuts(tmp_path):
+    mip = general_integer(seed=4, n=20, m_eq=3, m_ineq=14)
+    ref = reference(mip)
+    A = mip.A.tocsr()
+    i = int(np.flatnonzero(np.isfinite(mip.row_upper))[0])
+    row = A.getrow(i)
+    queue = jm.CutQueue()
+    queue.put(row.indices, row.data, upper=mip.row_upper[i])  # a model row: valid
+    queue.put([0], [1.0], upper=mip.upper[0] - 0.5)  # x0 integer: below its bound
+    path = tmp_path / "tree.npz"
+    first = _checkpointed(mip, path, cut_queue=queue)
+    assert first is not None and first["cut_queue"]["accepted"] == 2
+    state = jm.load_checkpoint(path)
+    assert state["external_rhs"].size == 2
+    again = tmp_path / "again.npz"
+    resumed = solve(mip, resume_from=path, max_nodes=4, checkpoint=again,
+                    heuristic_effort=0, rins_every=0)
+    assert resumed["resumed"]["external_cuts"] == 2
+    if again.exists():  # carried on to the next checkpoint
+        assert jm.load_checkpoint(again)["external_rhs"].size == 2
+    assert_solved(solve(mip, resume_from=path), mip, ref)

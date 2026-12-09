@@ -7823,6 +7823,82 @@ class IncumbentQueue:
         }
 
 
+class CutQueue:
+    """Cuts sent to a running search (``solve(cut_queue=...)``). Any thread
+    may call ``put`` while ``solve`` runs; the search takes the cuts at its
+    next poll and puts them in its global cut pool (family
+    ``"external"``), from which the tree takes those a node's LP point
+    violates back into the LP.
+
+    A cut ``lower <= coef·x[idx] <= upper`` is in the model's columns and
+    is **trusted** to hold at every feasible point of the model, as
+    ``NodeQueue`` claims are: a wrong cut can cut off the optimum. The only
+    check is against the incumbent: a cut it violates is rejected
+    (``cut_off_incumbent``). A cut of the wrong shape, with NaN, or with a
+    column out of range is rejected too (``rejected``). The pool is read
+    by the tree's cut refreshes, so cuts have no effect with
+    ``tree_cuts=False`` or ``tree_pool_every=0``."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = []
+        self.received = 0  # rows taken by the search
+        self.accepted = 0  # ``<=`` cuts put in the pool
+        self.rejected = 0  # bad shape, NaN, columns out of range, round-off
+        self.cut_off_incumbent = 0  # violated by the incumbent
+
+    def put(self, idx, coef, lower=-np.inf, upper=np.inf):
+        """Send the row ``lower <= coef·x[idx] <= upper``. Thread-safe and
+        non-blocking."""
+        row = (
+            np.array(idx).reshape(-1),
+            np.array(coef, dtype=np.float64).reshape(-1),
+            float(lower),
+            float(upper),
+        )
+        with self.lock:
+            self.pending.append(row)
+
+    def poll(self):
+        with self.lock:
+            rows, self.pending = self.pending, []
+        self.received += len(rows)
+        return rows
+
+    def stats(self):
+        return {
+            "received": self.received,
+            "accepted": self.accepted,
+            "rejected": self.rejected,
+            "cut_off_incumbent": self.cut_off_incumbent,
+        }
+
+
+def _external_cuts(row, n):
+    """The ``<=`` cuts ``(idx, coef, rhs)`` of a ``CutQueue`` row, or
+    ``None`` if it is malformed: columns not integers in ``[0, n)`` or
+    repeated, lengths differing, NaN, or neither side finite."""
+    idx, coef, lower, upper = row
+    if idx.size == 0 or idx.size != coef.size or not np.all(np.isfinite(coef)):
+        return None
+    if np.isnan(lower) or np.isnan(upper) or lower > upper:
+        return None
+    if not np.issubdtype(idx.dtype, np.integer):
+        if not np.issubdtype(idx.dtype, np.floating) or np.any(idx != np.round(idx)):
+            return None
+    idx = idx.astype(np.int64)
+    if idx.min() < 0 or idx.max() >= n or np.unique(idx).size != idx.size:
+        return None
+    order = np.argsort(idx)
+    idx, coef = idx[order], coef[order]
+    cuts = []
+    if np.isfinite(upper):
+        cuts.append((idx, coef, upper))
+    if np.isfinite(lower):
+        cuts.append((idx, -coef, -lower))
+    return cuts or None
+
+
 # The settings ``SettingsQueue`` can change: name -> (attribute of
 # ``_BranchAndBound``, type, least value, may be None).
 _LIVE_SETTINGS = {
@@ -11572,6 +11648,7 @@ class _BranchAndBound:
         gpu_jump_chains=128,
         gpu_jump_moves=2000,
         incumbent_queue=None,
+        cut_queue=None,
         incumbent_callback=None,
         settings_queue=None,
         checkpoint=None,
@@ -11644,6 +11721,12 @@ class _BranchAndBound:
         # Points the user sends during the run (``incumbent_queue``),
         # outermost search only.
         self.incumbent_queue = incumbent_queue if interrupt is None else None
+        # Cuts the user sends during the run (``cut_queue``), outermost
+        # search only.
+        self.cut_queue = cut_queue if interrupt is None else None
+        # Every external cut taken (``cut_queue`` or a checkpoint's), by
+        # key: the pool may evict them, the checkpoint keeps them all.
+        self.external_cuts = {}
         # Settings the user changes during the run (``settings_queue``),
         # outermost search only.
         self.settings_queue = settings_queue if interrupt is None else None
@@ -13280,6 +13363,7 @@ class _BranchAndBound:
         if self.highs_feed is not None:
             for x in self.highs_feed.poll():
                 self.try_incumbent(x, "M", None)
+        self.collect_cut_queue()
         queue = self.incumbent_queue
         if queue is None:
             return
@@ -13301,6 +13385,47 @@ class _BranchAndBound:
                 before is None or self.incumbent[0] < before
             ):
                 queue.accepted += 1
+
+    def collect_cut_queue(self):
+        """The user's cuts (``cut_queue``) into the global cut pool, each
+        checked for shape and against the incumbent."""
+        queue = self.cut_queue
+        if queue is None:
+            return
+        rows = queue.poll()
+        if not rows:
+            return
+        n = self.original.num_variables
+        lower, upper = self.original.lower, self.original.upper
+        x = None if self.incumbent is None else np.asarray(self.incumbent[1], np.float64)
+        kept = []
+        for row in rows:
+            cuts = _external_cuts(row, n)
+            if cuts is None:
+                queue.rejected += 1
+                if self.verbose:
+                    print("cut_queue: malformed cut, ignored")
+                continue
+            for idx, coef, rhs in cuts:
+                if x is not None and coef @ x[idx] > rhs + 1e-6 * (1.0 + abs(rhs)):
+                    queue.cut_off_incumbent += 1
+                    if self.verbose:
+                        print("cut_queue: cut violated by the incumbent, ignored")
+                    continue
+                cleaned = _clean_cut(idx, coef, rhs, lower, upper)
+                if cleaned is None:
+                    queue.rejected += 1
+                    continue
+                queue.accepted += 1
+                kept.append(("external", *cleaned))
+        self.keep_external_cuts(kept)
+
+    def keep_external_cuts(self, cuts):
+        """Put external cuts (``(family, idx, coef, rhs)``) in the cut pool
+        and remember them for the checkpoint."""
+        for cut in cuts:
+            self.external_cuts[_cut_key(cut)] = cut
+        self.pool_cuts(cuts)
 
     def apply_settings_queue(self):
         """The changes sent to ``settings_queue`` since the last poll."""
@@ -14537,6 +14662,7 @@ class _BranchAndBound:
             depth.append(int(node.depth))
         A_rows, b_rows = _extra_rows(self.mip, self.original)
         A_rows = sp.csr_matrix(A_rows)
+        external = list(self.external_cuts.values())
         if self.incumbent is not None:
             value, x = self.incumbent[0], np.asarray(self.incumbent[1], np.float64)
         else:
@@ -14564,6 +14690,13 @@ class _BranchAndBound:
             rows_indices=np.asarray(A_rows.indices, np.int64),
             rows_data=np.asarray(A_rows.data, np.float64),
             rows_b=np.asarray(b_rows, np.float64),
+            # External cuts (``cut_queue``): back to the pool on resume, not
+            # rows, so the tree takes them only when violated. Optional on
+            # load: checkpoints without them still resume.
+            external_ptr=np.cumsum([0] + [cut[1].size for cut in external]).astype(np.int64),
+            external_idx=concat([cut[1] for cut in external], np.int64),
+            external_coef=concat([cut[2] for cut in external], np.float64),
+            external_rhs=np.asarray([cut[3] for cut in external], np.float64),
             incumbent_value=np.float64(value),
             incumbent_x=x,
             pc_sum=np.asarray(self.pc_sum, np.float64),
@@ -14621,6 +14754,16 @@ class _BranchAndBound:
             self.base = self.base.with_rows(rows, state["rows_b"])
             self.set_mip(self.base)
         self.symmetry = False
+        external = []
+        if "external_ptr" in state:
+            ptr = state["external_ptr"]
+            for k in range(ptr.size - 1):
+                at = slice(ptr[k], ptr[k + 1])
+                external.append(
+                    ("external", state["external_idx"][at].copy(),
+                     state["external_coef"][at].copy(), float(state["external_rhs"][k]))
+                )
+            self.keep_external_cuts(external)
         # The closed regions' floors: an unresolved node's region is in no
         # open box, so the bound and the status must still count it.
         self.closed_floor = min(self.closed_floor, float(state["closed_floor"]))
@@ -14644,6 +14787,7 @@ class _BranchAndBound:
             "path": state["path"],
             "nodes_in_checkpoint": int(state["node_bound"].size),
             "rows": int(rows.shape[0]),
+            "external_cuts": len(external),
             "nodes_done_before": int(state["nodes_done"]),
             "bound_before": self.model_value(float(state["proven_bound"])),
         }
@@ -17454,6 +17598,7 @@ class _BranchAndBound:
                 None if self.incumbent_queue is None else self.incumbent_queue.stats()
             ),
             "node_queue": None if self.node_queue is None else self.node_queue.stats(),
+            "cut_queue": None if self.cut_queue is None else self.cut_queue.stats(),
             "bound_holder": holder,
             "time": self.time_accounting(),
             "infeasible_nodes": self.infeasible_nodes,
@@ -24785,6 +24930,7 @@ def solve(
     gpu_jump_chains=128,
     gpu_jump_moves=2000,
     incumbent_queue=None,
+    cut_queue=None,
     incumbent_callback=None,
     settings_queue=None,
     checkpoint=None,
@@ -26137,6 +26283,13 @@ def solve(
     Not available with ``presolve=True``: points cannot be mapped into
     HiGHS's reduced MIP.
 
+    ``cut_queue`` (a ``CutQueue``) lets another thread send cuts while the
+    search runs: ``queue.put(idx, coef, lower, upper)``, in the model's
+    columns. They are trusted to be valid and go into the global cut pool,
+    from which the tree's cut refreshes take the violated ones. A cut the
+    incumbent violates, or of the wrong shape, is dropped. The result's
+    ``"cut_queue"`` has the counts. Not available with ``presolve=True``.
+
     ``status`` (a ``SearchStatus``) is a live view of the search: it
     publishes a snapshot (bounds, incumbent, nodes and their rate, what
     holds the bound and for how long, and where the time went) at its polls,
@@ -26497,6 +26650,7 @@ def solve(
         gpu_jump_chains=gpu_jump_chains,
         gpu_jump_moves=gpu_jump_moves,
         incumbent_queue=incumbent_queue,
+        cut_queue=cut_queue,
         incumbent_callback=incumbent_callback,
         settings_queue=settings_queue,
         checkpoint=checkpoint,
@@ -26562,6 +26716,11 @@ def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):
         raise ValueError(
             "incumbent_callback needs presolve=False: the search's points are "
             "in HiGHS's presolved MIP"
+        )
+    if settings.get("cut_queue") is not None:
+        raise ValueError(
+            "cut_queue needs presolve=False: cuts cannot be mapped into "
+            "HiGHS's presolved MIP"
         )
     if settings.get("node_queue") is not None:
         raise ValueError(

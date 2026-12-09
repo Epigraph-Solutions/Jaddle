@@ -12,10 +12,11 @@ Find the best possible **lower and upper bounds** for the MIP at `{MODEL_PATH}`,
 - Write a small module with an exact feasibility check and objective in the problem's natural representation, plus conversions to and from Jaddle's `x`.
 
 ## 2. Start Jaddle with the seed below, in the background
-The file-based bridge in it lets your own processes do four things without touching the solver's thread:
+The file-based bridge in it lets your own processes do five things without touching the solver's thread:
 - send incumbents: `inbox/inc/*.npy`, to the `IncumbentQueue`
 - change live settings: `inbox/set/*.json`, to the `SettingsQueue` (see `jm.SettingsQueue.LIVE`)
 - submit node bounds: `inbox/claims/*.json` such as `{"id": 123, "bound": -2510.0}` or `{"id": 123, "close": true}`, to the `NodeQueue`
+- send cuts: `inbox/cuts/*.json`, one row `{"idx": [0, 4, 7], "coef": [1, 1, 1], "upper": 2}` (or `"lower"`, or both) or a list of them, to the `CutQueue`. Cuts are in the model's columns and **trusted** to hold at every feasible point: a wrong one can cut off the optimum. Jaddle checks only their shape and that the incumbent satisfies them. They go into the global cut pool, which the tree's cut refreshes read. The checkpoint keeps them, so a restart doesn't need them sent again
 - read state: `status.json` (the `SearchStatus` snapshot), `pool/*.npy` (every incumbent Jaddle finds) and `nodes/<id>.npz` (open nodes handed out: box, bound, depth)
 
 ## 3. Primal (upper bound)
@@ -58,12 +59,12 @@ import jaddle.jaddle_mip as jm
 MODEL = "{MODEL_PATH}"
 D = os.path.dirname(os.path.abspath(__file__))
 os.chdir(D)
-for sub in ("pool", "nodes", "inbox/inc", "inbox/set", "inbox/claims", "inbox/done"):
+for sub in ("pool", "nodes", "inbox/inc", "inbox/set", "inbox/claims", "inbox/cuts", "inbox/done"):
     os.makedirs(sub, exist_ok=True)
 resume = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] != "-" else None
 extra = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
 
-iq, sq = jm.IncumbentQueue(), jm.SettingsQueue()
+iq, sq, cq = jm.IncumbentQueue(), jm.SettingsQueue(), jm.CutQueue()
 st = jm.SearchStatus(every=1.0)
 nq = jm.NodeQueue(size=8, every=10.0, hold_seconds=extra.pop("hold_seconds", None))
 stop = threading.Event()
@@ -86,6 +87,12 @@ def claim(f):
         nq.submit_bound(c["id"], c["bound"])
 
 
+def cuts(f):
+    rows = json.load(open(f))
+    for c in rows if isinstance(rows, list) else [rows]:
+        cq.put(c["idx"], c["coef"], c.get("lower", -np.inf), c.get("upper", np.inf))
+
+
 def bridge():
     # The inbox is checked every 0.2 s and status.json rewritten when Jaddle
     # publishes a new snapshot, so a change is seen within about a second.
@@ -94,6 +101,7 @@ def bridge():
         take("inbox/inc/*.npy", lambda f: iq.put(np.load(f)))
         take("inbox/set/*.json", lambda f: sq.put(**json.load(open(f))))
         take("inbox/claims/*.json", claim)
+        take("inbox/cuts/*.json", cuts)
         for node in nq.nodes():
             if node["id"] not in written:
                 written.add(node["id"])
@@ -105,6 +113,7 @@ def bridge():
                 snap,
                 incumbent_queue=iq.stats(),
                 node_queue=nq.stats(),
+                cut_queue=cq.stats(),
                 settings_applied=[list(map(str, a)) for a in sq.applied],
                 settings_skipped=[list(map(str, a)) for a in sq.skipped],
             )
@@ -137,6 +146,7 @@ settings = dict(
     settings_queue=sq,
     status=st,
     node_queue=nq,
+    cut_queue=cq,
     checkpoint="checkpoint.npz",
     checkpoint_every=600.0,
     resume_from=resume,

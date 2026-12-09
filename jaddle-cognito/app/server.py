@@ -234,6 +234,7 @@ SEED_OWNED = {
     "settings_queue": "the seed's bridge: inbox/set",
     "status": "the seed's bridge: status.json",
     "node_queue": "the seed's bridge: nodes/ and inbox/claims",
+    "cut_queue": "the seed's bridge: inbox/cuts",
 }
 
 
@@ -729,7 +730,7 @@ def open_nodes(run_dir, limit=40):
 
 def inbox_summary(run_dir):
     base = run_dir / "inbox"
-    pending = {k: len(list((base / k).glob("*"))) if (base / k).is_dir() else 0 for k in ("inc", "set", "claims")}
+    pending = {k: len(list((base / k).glob("*"))) if (base / k).is_dir() else 0 for k in ("inc", "set", "claims", "cuts")}
     recent = []
     done = base / "done"
     if done.is_dir():
@@ -1242,6 +1243,42 @@ def post_claim(body):
     return {"ok": True, "file": inbox_write(run_dir, "claims", f"console_{node}", payload)}
 
 
+def check_cut(row):
+    """A cut row as the seed's bridge reads it: ``idx``, ``coef`` and at least
+    one finite side of ``lower``/``upper``. The solver checks the rest."""
+    if not isinstance(row, dict):
+        raise ValueError("a cut is an object with idx, coef and lower and/or upper")
+    idx, coef = row.get("idx"), row.get("coef")
+    if not isinstance(idx, list) or not isinstance(coef, list) or not idx or len(idx) != len(coef):
+        raise ValueError("a cut needs idx and coef lists of the same, nonzero length")
+    if not all(isinstance(i, int) and not isinstance(i, bool) and i >= 0 for i in idx):
+        raise ValueError("idx must be column numbers")
+    coef = [finite(num(str(c))) for c in coef]
+    if any(c is None for c in coef):
+        raise ValueError("coef must be finite numbers")
+    out = {"idx": idx, "coef": coef}
+    for side in ("lower", "upper"):
+        if row.get(side) is not None:
+            value = finite(num(str(row[side])))
+            if value is None:
+                raise ValueError(f"{side} must be a finite number")
+            out[side] = value
+    if "lower" not in out and "upper" not in out:
+        raise ValueError("give lower, upper or both")
+    return out
+
+
+def post_cuts(body):
+    """Cuts for the run's CutQueue: ``cuts`` is one row or a list of rows."""
+    run_dir = run_dir_from(body.get("dir"))
+    rows = body.get("cuts")
+    rows = rows if isinstance(rows, list) else [rows]
+    if not rows:
+        raise ValueError("no cuts to send")
+    payload = [check_cut(row) for row in rows]
+    return {"ok": True, "file": inbox_write(run_dir, "cuts", "console_cuts", payload), "sent": len(payload)}
+
+
 def post_resend(body):
     run_dir = run_dir_from(body.get("dir"))
     name = os.path.basename(body.get("file", ""))
@@ -1322,6 +1359,7 @@ POSTS = {
     "/api/settings": post_setting,
     "/api/settings/batch": post_settings,
     "/api/claim": post_claim,
+    "/api/cuts": post_cuts,
     "/api/resend": post_resend,
     "/api/jaddle/start": jaddle_start,
     "/api/jaddle/stop": lambda b: signal_process({**b, "sig": "INT"}, roles=("jaddle",)),
