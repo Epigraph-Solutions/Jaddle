@@ -838,7 +838,7 @@ def test_dual_polish_option_keeps_the_optimum():
     keys = {
         "tried", "improved", "closed", "made_rigorous", "gain", "seconds",
         "child_tried", "child_improved", "child_closed", "child_gain",
-        "child_seconds",
+        "child_seconds", "node_skipped", "child_skipped",
     }
     for mip in (knapsack(), facility_location(), difference_rows()):
         on = solve(mip, dual_polish=True)
