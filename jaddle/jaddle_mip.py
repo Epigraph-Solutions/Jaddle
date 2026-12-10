@@ -8797,7 +8797,7 @@ class _HighsFeed:
     min-form without the offset, as the search's; HiGHS's are the model's
     (``sign * (min-form + offset)``)."""
 
-    def __init__(self, mip, rel_gap, abs_gap, verbose, time_limit=None, options=None):
+    def __init__(self, mip, rel_gap, abs_gap, verbose, time_limit=None, options=None, log_file=None):
         import highspy
 
         self.cb = highspy.cb
@@ -8812,6 +8812,9 @@ class _HighsFeed:
         }
         if time_limit is not None:
             settings["time_limit"] = max(float(time_limit), 0.0)
+        if log_file:
+            # HiGHS's own log to a file (``highs_feed_log``), not the console.
+            settings.update(output_flag=True, log_to_console=False, log_file=str(log_file))
         settings.update(options or {})
         for name, value in settings.items():
             self.highs.setOptionValue(name, value)
@@ -9074,9 +9077,12 @@ class _ScipFeed:
     incumbents (``solve(feed_scip=True)``). Same contract as ``_HighsFeed``:
     ``offer``/``poll``/``bound`` in min form without the offset."""
 
-    def __init__(self, mip, rel_gap, abs_gap, verbose, time_limit=None, options=None):
+    def __init__(self, mip, rel_gap, abs_gap, verbose, time_limit=None, options=None, log_file=None):
         self.mip = mip
         self.model, self.xs = _scip_model(mip)
+        if log_file:
+            # SCIP's own log to a file (``scip_feed_log``); the console stays quiet.
+            self.model.setLogfile(str(log_file))
         settings = {
             "limits/gap": float(rel_gap),
             "limits/absgap": float(abs_gap),
@@ -12434,6 +12440,8 @@ class _BranchAndBound:
         highs_feed_options=None,
         feed_scip=False,
         scip_feed_options=None,
+        highs_feed_log=None,
+        scip_feed_log=None,
         park_tree=False,
         park_tree_seconds=60.0,
         disable_jaddle_lb=False,
@@ -12478,6 +12486,9 @@ class _BranchAndBound:
         self.outside_feed = self.feed_highs or self.feed_scip
         self.highs_feed_options = highs_feed_options
         self.scip_feed_options = scip_feed_options
+        # Files for the feeds' own logs (COGNITO's HiGHS and SCIP panels).
+        self.highs_feed_log = highs_feed_log
+        self.scip_feed_log = scip_feed_log
         self.highs_feed = None
         self.scip_feed = None
         self.highs_closed = False
@@ -14088,11 +14099,15 @@ class _BranchAndBound:
         """Start the outside solvers asked for (``feed_highs``,
         ``feed_scip``) alongside the search."""
         if self.feed_highs:
-            self.highs_feed = self.start_feed(_HighsFeed, self.highs_feed_options)
+            self.highs_feed = self.start_feed(
+                _HighsFeed, self.highs_feed_options, self.highs_feed_log
+            )
         if self.feed_scip:
-            self.scip_feed = self.start_feed(_ScipFeed, self.scip_feed_options)
+            self.scip_feed = self.start_feed(
+                _ScipFeed, self.scip_feed_options, self.scip_feed_log
+            )
 
-    def start_feed(self, kind, options):
+    def start_feed(self, kind, options, log_file=None):
         """A started ``kind`` feed, or None if it could not be built."""
         limit = None if self.deadline is None else self.deadline - time.time()
         try:
@@ -14103,6 +14118,7 @@ class _BranchAndBound:
                 self.verbose,
                 time_limit=limit,
                 options=options,
+                log_file=log_file,
             )
         except Exception as error:
             if self.verbose:
@@ -25834,6 +25850,8 @@ def solve(
     highs_feed_options=None,
     feed_scip=False,
     scip_feed_options=None,
+    highs_feed_log=None,
+    scip_feed_log=None,
     park_tree=False,
     park_tree_seconds=60.0,
     disable_jaddle_lb=False,
@@ -27146,6 +27164,10 @@ def solve(
     is 1e-6). The log marks each BestBound with its holder: ``j`` the
     search, ``h`` HiGHS, ``s`` SCIP.
 
+    ``highs_feed_log`` and ``scip_feed_log``: file paths for the feeds' own
+    logs (they run silent otherwise). COGNITO sets them to
+    ``highs_run<n>.log`` and ``scip_run<n>.log`` beside ``jaddle_run<n>.log``.
+
     ``park_tree=True`` (with ``feed_highs``) parks the tree while HiGHS
     holds the bound by a wide margin: once HiGHS's bound has been ahead of
     the tree's own by more than half the gap left (the cutoff less HiGHS's
@@ -27588,6 +27610,8 @@ def solve(
         highs_feed_options=highs_feed_options,
         feed_scip=feed_scip,
         scip_feed_options=scip_feed_options,
+        highs_feed_log=highs_feed_log,
+        scip_feed_log=scip_feed_log,
         park_tree=park_tree,
         park_tree_seconds=park_tree_seconds,
         disable_jaddle_lb=disable_jaddle_lb,

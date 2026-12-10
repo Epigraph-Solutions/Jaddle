@@ -831,6 +831,53 @@ def log_files(run_dir):
     return [p.name for p in logs]
 
 
+FEED_LOGS = ("highs", "scip")
+
+
+def feed_log_name(log_name, solver):
+    """The feed log of a run's log: ``jaddle_run3.log`` -> ``highs_run3.log``."""
+    return re.sub(r"^jaddle_run", f"{solver}_run", log_name)
+
+
+def feed_log_path(run_dir, log_name, solver):
+    """The file a run's feed logged to: COGNITO's own name for it (``highs_run3.log``), else the
+    path the run's settings give (``highs_feed_log='./highs_log'`` in run_jaddle.py, relative to
+    the run folder), else None (the feed was off, or has not started)."""
+    own = run_dir / feed_log_name(log_name, solver)
+    if own.exists():
+        return own
+    try:
+        seed = (run_dir / "run_jaddle.py").read_text()
+    except OSError:
+        return None
+    match = None
+    for match in re.finditer(rf"^\s*{solver}_feed_log=(.+?),?\s*(?:#.*)?$", seed, re.M):
+        pass  # the last entry: the console's own come after the template's
+    if match is None:
+        return None
+    try:
+        value = ast.literal_eval(match.group(1).rstrip(","))
+    except (ValueError, SyntaxError):
+        return None
+    if not isinstance(value, str) or not value:
+        return None
+    path = Path(value).expanduser()
+    path = path if path.is_absolute() else run_dir / path
+    return path if path.is_file() else None
+
+
+def feed_log_tail(path, n=200):
+    """The last ``n`` lines of a feed's log (plain text, no row collapsing)."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            fh.seek(max(0, fh.tell() - 100_000))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    return lines[-n:]
+
+
 def pick_log(run_dir, name):
     names = log_files(run_dir)
     if name and name in names:
@@ -1414,13 +1461,16 @@ def jaddle_start(body):
         if not isinstance(typed, dict):
             raise ValueError("extra settings must be a JSON object")
         merged.update(typed)
-    extra = json.dumps(merged) if merged else ""
     resume = "checkpoint.npz" if body.get("resume") and (run_dir / "checkpoint.npz").exists() else "-"
-    args = [jaddle_python(), "-u", "run_jaddle.py", resume] + ([extra] if extra else [])
     n = 1
     while (run_dir / f"jaddle_run{n}.log").exists():
         n += 1
     log = run_dir / f"jaddle_run{n}.log"
+    # The feeds' own logs beside the run's (the HiGHS and SCIP log panels); unused when a feed is off.
+    for solver in FEED_LOGS:
+        merged.setdefault(f"{solver}_feed_log", feed_log_name(log.name, solver))
+    extra = json.dumps(merged) if merged else ""
+    args = [jaddle_python(), "-u", "run_jaddle.py", resume] + ([extra] if extra else [])
     with open(log, "ab") as fh:
         proc = subprocess.Popen(args, cwd=str(run_dir), stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     return {"ok": True, "log": log.name, "pid": proc.pid}
@@ -1525,6 +1575,16 @@ class Handler(BaseHTTPRequestHandler):
                 run_dir = run_dir_from(q.get("dir"))
                 log = pick_log(run_dir, q.get("log"))
                 return self.send_json({"log": log.name if log else None, "lines": log_tail(log) if log else []})
+            if url.path == "/api/feedlog":
+                run_dir = run_dir_from(q.get("dir"))
+                log = pick_log(run_dir, q.get("log"))
+                solver = q.get("solver")
+                if log is None or solver not in FEED_LOGS:
+                    return self.send_json({"log": None, "lines": None})
+                path = feed_log_path(run_dir, log.name, solver)
+                if path is None:
+                    return self.send_json({"log": None, "lines": None})
+                return self.send_json({"log": path.name, "lines": feed_log_tail(path)})
             if url.path == "/api/solve_settings":
                 return self.send_json(clean(solve_settings_view(run_dir_from(q["dir"]) if q.get("dir") else None)))
             if url.path == "/api/complete":

@@ -69,7 +69,7 @@ function openDir(dir) {
 // After something is sent to Jaddle: read the state a few times over the next
 // seconds, so the change shows as soon as the bridge and Jaddle take it.
 function pollSoon() { for (const ms of [400, 1200, 2500, 4500]) setTimeout(pollState, ms); }
-async function refreshAll() { await Promise.allSettled([pollState(), pollLive(), pollSeries(), pollLog(), pollAgent()]); }
+async function refreshAll() { await Promise.allSettled([pollState(), pollLive(), pollSeries(), pollLog(), pollFeedLogs(), pollAgent()]); }
 
 // ---------- state ----------
 async function pollState() {
@@ -569,6 +569,22 @@ async function pollLog() {
     pre.textContent = r.lines.join("\n"); $("log-name").textContent = r.log || "";
     if (atEnd) pre.scrollTop = pre.scrollHeight;
   } catch { /* ignore */ }
+}
+
+// The HiGHS and SCIP feeds' own logs (``highs_run<n>.log``, ``scip_run<n>.log``) for the selected
+// run; each panel shows only when its file exists (the feed was on).
+async function pollFeedLogs() {
+  if (!S.dir) return;
+  await Promise.allSettled(["highs", "scip"].map(async (solver) => {
+    if (!$(`${solver}-log-follow`).checked) return;
+    const r = await get("/api/feedlog", { dir: S.dir, log: S.log, solver });
+    const card = $(`${solver}-log-card`), pre = $(`${solver}-log`);
+    card.hidden = !r.lines;
+    if (!r.lines) return;
+    const atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 30;
+    pre.textContent = r.lines.join("\n"); $(`${solver}-log-name`).textContent = r.log || "";
+    if (atEnd) pre.scrollTop = pre.scrollHeight;
+  }));
 }
 
 // ---------- steering ----------
@@ -1274,12 +1290,12 @@ async function main() {
   $("zoom-reset").addEventListener("click", () => setView(null));
   document.querySelectorAll("#legend [data-series]").forEach((b) => b.addEventListener("click", () => {
     const k = b.dataset.series; S.hide.has(k) ? S.hide.delete(k) : S.hide.add(k); b.classList.toggle("off", S.hide.has(k)); drawCharts(); }));
-  $("log-select").addEventListener("change", (e) => { S.log = e.target.value; pollSeries(); pollLog(); });
+  $("log-select").addEventListener("change", (e) => { S.log = e.target.value; pollSeries(); pollLog(); pollFeedLogs(); });
   $("table-toggle").addEventListener("click", () => { const h = $("series-table"); h.hidden = !h.hidden; $("table-toggle").textContent = h.hidden ? "Table" : "Hide table"; drawCharts(); });
   $("dir-form").addEventListener("submit", (e) => { e.preventDefault(); openDir($("dir-input").value); });
   window.addEventListener("resize", () => { clearTimeout(main.r); main.r = setTimeout(drawCharts, 150); });
   const start = fromUrl || S.config.default_dir;
   if (start) openDir(start); else { $("empty").hidden = false; setConn(true, "no run folder open"); }
-  setInterval(pollState, 3000); setInterval(pollLive, 1000); setInterval(pollSeries, 5000); setInterval(pollLog, 4000); setInterval(pollAgent, 2000);
+  setInterval(pollState, 3000); setInterval(pollLive, 1000); setInterval(pollSeries, 5000); setInterval(pollLog, 4000); setInterval(pollFeedLogs, 4000); setInterval(pollAgent, 2000);
 }
 main();

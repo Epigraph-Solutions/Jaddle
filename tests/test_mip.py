@@ -12270,3 +12270,15 @@ def test_scip_feed_point_with_multi_aggregated_variables():
     assert stats["callback_errors"] == 0, stats
     assert feed.solutions_fed == 1, stats
     assert feed.optimal(), stats
+
+
+def test_feed_logs_written(tmp_path):
+    pytest.importorskip("pyscipopt")
+    highs_log, scip_log = tmp_path / "highs.log", tmp_path / "scip.log"
+    result = solve(
+        facility_location(), feed_highs=True, feed_scip=True,
+        highs_feed_log=str(highs_log), scip_feed_log=str(scip_log),
+    )
+    assert result["status"] == "optimal"
+    assert "HiGHS" in highs_log.read_text()
+    assert "presolving" in scip_log.read_text()
