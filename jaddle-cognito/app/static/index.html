@@ -58,7 +58,8 @@
 
     <div id="kpis" class="kpis">
       <div class="kpi kpi-inc"><div class="kpi-label"><i class="key key-inc"></i>Incumbent</div><div class="kpi-value" id="k-inc">—</div><div class="kpi-sub" id="k-inc-sub"></div></div>
-      <div class="kpi kpi-bound"><div class="kpi-label"><i class="key key-bound"></i>Proven bound</div><div class="kpi-value" id="k-bound">—</div><div class="kpi-sub" id="k-bound-sub"></div></div>
+      <div class="kpi kpi-bound" id="kpi-bound" role="button" tabindex="0" aria-expanded="false" aria-controls="bound-pop" title="Each solver's bound"><div class="kpi-label"><i class="key key-bound"></i>Proven bound</div><div class="kpi-value" id="k-bound">—</div><div class="kpi-sub" id="k-bound-sub"></div>
+        <div class="bound-pop" id="bound-pop" hidden></div></div>
       <div class="kpi"><div class="kpi-label">Gap</div><div class="kpi-value" id="k-gap">—</div><div class="kpi-sub" id="k-gap-sub"></div></div>
       <div class="kpi"><div class="kpi-label">Nodes</div><div class="kpi-value" id="k-nodes">—</div><div class="kpi-sub" id="k-nodes-sub"></div></div>
       <div class="kpi"><div class="kpi-label">Bound unchanged</div><div class="kpi-value" id="k-frozen">—</div><div class="kpi-sub" id="k-frozen-sub"></div></div>

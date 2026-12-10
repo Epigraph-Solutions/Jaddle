@@ -12282,3 +12282,24 @@ def test_feed_logs_written(tmp_path):
     assert result["status"] == "optimal"
     assert "HiGHS" in highs_log.read_text()
     assert "presolving" in scip_log.read_text()
+
+
+def test_status_solver_bounds():
+    # COGNITO's Proven bound panel: each solver's own bound, one holder.
+    mip = facility_location()
+    ref = reference(mip)
+    status = jm.SearchStatus(every=0.01)
+    solve(mip, status=status)
+    bounds = status.snapshot()["solver_bounds"]
+    assert [b["solver"] for b in bounds] == ["Jaddle"]
+    assert bounds[0]["holds"]
+    pytest.importorskip("pyscipopt")
+    status = jm.SearchStatus(every=0.01)
+    result = solve(mip, status=status, feed_highs=True, feed_scip=True)
+    assert_solved(result, mip, ref)
+    bounds = status.snapshot()["solver_bounds"]
+    assert [b["solver"] for b in bounds] == ["Jaddle", "HiGHS", "SCIP"]
+    assert sum(b["holds"] for b in bounds) == 1
+    for b in bounds:
+        if b["bound"] is not None:
+            assert b["bound"] <= ref + 1e-6 * (1 + abs(ref)), b

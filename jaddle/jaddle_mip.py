@@ -14626,7 +14626,7 @@ class _BranchAndBound:
             proven = bound if rigorous else -np.inf
         self.proven_closed = min(self.proven_closed, proven, bound)
 
-    def proven_bound(self):
+    def proven_bound(self, feeds=True):
         """The reported bound: as ``global_bound``, from the nodes' and
         closed regions' rigorous bounds (``_Node.proven``) only. The search
         prunes on ``global_bound``'s, which may rest on duals whose bound
@@ -14649,10 +14649,46 @@ class _BranchAndBound:
         bound = max(bound, self.proven_floor)
         # Objective levels are shown empty by HiGHS.
         bound = max(bound, self.level_floor())
-        bound = max(bound, self.highs_floor())
+        if feeds:  # ``feeds=False``: the search's own (``solver_bounds``)
+            bound = max(bound, self.highs_floor())
         if self.incumbent is not None:
             bound = min(bound, self.incumbent[0])
         return bound
+
+    def solver_bounds(self):
+        """Each solver's own proven bound, for the status (COGNITO's
+        Proven bound panel): a list of dicts with ``"solver"`` (``"Jaddle"``,
+        ``"HiGHS"``, ``"SCIP"``), ``"bound"`` (the model's sense; None while
+        it has none), ``"live"`` (still searching), ``"status"`` (a feed's,
+        once it ended), ``"distrusted"`` (why a feed's bound is ignored) and
+        ``"holds"`` (it is the reported bound). Jaddle's is None under
+        ``disable_jaddle_lb``."""
+        def value(bound):
+            return self.model_value(bound) if np.isfinite(bound) else None
+
+        reported = self.proven_bound()
+        holder = self.floor_holder()
+        outside = self.highs_floor()
+        held_outside = holder is not None and np.isfinite(outside) and outside >= reported
+        own = -np.inf if self.disable_jaddle_lb else self.proven_bound(feeds=False)
+        out = [{
+            "solver": "Jaddle",
+            "bound": value(own),
+            "live": not self.interrupt.is_set(),
+            "status": None,
+            "distrusted": None,
+            "holds": not held_outside,
+        }]
+        for feed in self.feeds:
+            out.append({
+                "solver": getattr(feed, "name", "HiGHS"),
+                "bound": value(self.round_bound(feed.bound())),
+                "live": not feed.done(),
+                "status": feed.status,
+                "distrusted": feed.contradiction,
+                "holds": held_outside and feed is holder,
+            })
+        return out
 
     def raise_root_proven(self, raw, rigorous):
         """The root's proven bound (``active_proven``, until the root node
@@ -18105,6 +18141,7 @@ class _BranchAndBound:
                     "search_bound": self.model_value(self.global_bound()),
                     "gap": self.gap(bound),
                     "bound_holder": holder,
+                    "solver_bounds": self.solver_bounds(),
                     "bound_unchanged_seconds": holder["bound_unchanged_seconds"],
                     "time": self.time_accounting(),
                     "parked": self.parked,

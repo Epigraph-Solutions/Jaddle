@@ -98,6 +98,11 @@ h3 { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacin
 .kpi { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; min-width: 0; }
 .kpi-label { font-size: 12px; color: var(--ink-2); display: flex; align-items: center; gap: 6px; }
 .kpi-value { font-size: clamp(16px, 1.15vw, 22px); font-weight: 650; letter-spacing: -0.02em; margin-top: 4px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kpi-bound { position: relative; cursor: pointer; }
+.kpi-bound:hover, .kpi-bound[aria-expanded="true"] { border-color: #1f63d6; }
+.bound-pop { position: absolute; top: calc(100% + 6px); left: 0; z-index: 30; min-width: 100%; background: var(--card); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgba(20, 30, 60, 0.12); padding: 8px 10px; cursor: default; white-space: nowrap; }
+.bound-tbl td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.bound-tbl tr.holds td { font-weight: 650; }
 .kpi-sub { font-size: 12px; color: var(--ink-3); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .key { display: inline-block; width: 8px; height: 8px; border-radius: 2px; }
 .key-inc { background: var(--orange); }

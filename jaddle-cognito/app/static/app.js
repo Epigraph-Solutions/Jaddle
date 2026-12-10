@@ -133,6 +133,7 @@ function renderState(st) {
   $("alerts").replaceChildren(...st.alerts.map((a) => el("div", { class: "alert " + a.level }, icon(a.level), el("span", { text: a.text }))));
 
   renderTree(s);
+  renderSolverBounds();
   renderPool(st);
   renderNodes(st);
   renderProcesses(st);
@@ -166,6 +167,31 @@ function icon(level) {
 // "h" HiGHS (feed_highs; 1 in series parsed before SCIP), "s" SCIP (feed_scip).
 function boundHolderName(holder) {
   return holder === "s" ? "SCIP" : holder ? "HiGHS" : "Jaddle";
+}
+
+// The Proven bound panel's drop-down: each solver's own bound (status.json's ``solver_bounds``),
+// the one holding the reported bound marked. Opened and closed by clicking the panel.
+function renderSolverBounds() {
+  const pop = $("bound-pop");
+  if (pop.hidden) return;
+  const rows = (S.state && S.state.status && S.state.status.solver_bounds) || [];
+  if (!rows.length) { pop.replaceChildren(el("div", { class: "muted small", text: "No per-solver bounds in status.json yet (restart the run on this Jaddle)." })); return; }
+  const state = (b) => b.distrusted ? "ignored: " + b.distrusted : b.live ? "running" : (b.status || "ended");
+  pop.replaceChildren(el("table", { class: "tbl bound-tbl" },
+    el("thead", {}, el("tr", {}, el("th", { text: "Solver" }), el("th", { text: "Bound" }), el("th", { text: "State" }))),
+    el("tbody", {}, ...rows.map((b) => el("tr", { class: b.holds ? "holds" : "" },
+      el("td", { text: b.solver + (b.holds ? " ★" : "") }),
+      el("td", { class: "num", text: b.bound === null || b.bound === undefined ? "—" : fmtNum(b.bound) }),
+      el("td", { class: "muted", text: state(b) }))))));
+}
+
+function toggleSolverBounds(e) {
+  if (e.type === "keydown" && e.key !== "Enter" && e.key !== " ") return;
+  if (e.target.closest && e.target.closest("#bound-pop")) return;  // clicks inside the table keep it open
+  e.preventDefault();
+  const pop = $("bound-pop"); pop.hidden = !pop.hidden;
+  $("kpi-bound").setAttribute("aria-expanded", String(!pop.hidden));
+  renderSolverBounds();
 }
 
 function renderTree(s) {
@@ -1290,6 +1316,8 @@ async function main() {
   $("zoom-reset").addEventListener("click", () => setView(null));
   document.querySelectorAll("#legend [data-series]").forEach((b) => b.addEventListener("click", () => {
     const k = b.dataset.series; S.hide.has(k) ? S.hide.delete(k) : S.hide.add(k); b.classList.toggle("off", S.hide.has(k)); drawCharts(); }));
+  $("kpi-bound").addEventListener("click", toggleSolverBounds);
+  $("kpi-bound").addEventListener("keydown", toggleSolverBounds);
   $("log-select").addEventListener("change", (e) => { S.log = e.target.value; pollSeries(); pollLog(); pollFeedLogs(); });
   $("table-toggle").addEventListener("click", () => { const h = $("series-table"); h.hidden = !h.hidden; $("table-toggle").textContent = h.hidden ? "Table" : "Hide table"; drawCharts(); });
   $("dir-form").addEventListener("submit", (e) => { e.preventDefault(); openDir($("dir-input").value); });
