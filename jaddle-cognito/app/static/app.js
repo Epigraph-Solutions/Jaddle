@@ -759,7 +759,8 @@ function setupSettings() {
   const startJaddle = () => {
     if (!S.dir) { toast("Open a run folder first", true); $("dir-input").focus(); return; }
     const n = Object.keys(SS.edits).length;
-    post("/api/jaddle/start", { model_path: $("model-path").value.trim(), resume: $("j-resume").checked, solve_settings: SS.edits })
+    post("/api/jaddle/start", { model_path: $("model-path").value.trim(), resume: $("j-resume").checked, solve_settings: SS.edits,
+                                presolve: $("m-presolve").checked })
       .then((r) => { toast(`Jaddle started${n ? ` with ${n} changed setting${n === 1 ? "" : "s"}` : ""}, logging to ${r.log}`); S.log = ""; setTimeout(refreshAll, 1500); }).catch((x) => toast(x.message, true));
   };
   $("run-jaddle").addEventListener("click", startJaddle);
@@ -774,7 +775,7 @@ function agentValues() {
   return { model_path: $("model-path").value.trim(), budget_minutes: +$("a-budget").value, cadence: +$("a-cadence").value,
            model: $("a-model").value, effort: $("a-effort").value, permission_mode: $("a-perm").value,
            max_budget_usd: $("a-cap").value ? +$("a-cap").value : null, nudge: $("a-nudge").checked, guidance: $("a-guidance").value,
-           solve_settings: SS.edits };
+           solve_settings: SS.edits, presolve: $("m-presolve").checked };
 }
 
 function renderAgentForm(st) {

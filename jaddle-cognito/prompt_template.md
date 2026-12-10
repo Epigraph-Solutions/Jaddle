@@ -158,6 +158,16 @@ stop.set()
 print("DONE", res["status"], res["objective"], res["bound"], flush=True)
 if res["x"] is not None:
     np.save("final_x.npy", res["x"])
+    if os.path.exists(MODEL + ".presolve.json"):
+        # MODEL is HiGHS's presolve of the original (jaddle.highs_presolve):
+        # map the answer back to the original model's columns.
+        from jaddle import highs_presolve
+        try:
+            post = highs_presolve.postsolve_file(MODEL, "final_x.npy")
+            print("POSTSOLVE", post["objective"], "feasible" if post["feasible"] else "NOT feasible",
+                  "->", post["file"], flush=True)
+        except Exception as e:  # the reduced answer is saved either way
+            print(f"POSTSOLVE failed: {e!r}", flush=True)
 with open("final_result.json", "w") as fh:
     json.dump({k: v for k, v in res.items() if k != "x"}, fh, default=str, indent=1)
 # Exit now: a HiGHS job that ignored the stop (one in presolve or an LP) would

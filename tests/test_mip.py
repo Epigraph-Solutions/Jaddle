@@ -1108,7 +1108,7 @@ def test_cuts_strengthen_the_root(monkeypatch):
     assert with_cuts["cuts"]["mir"] + with_cuts["cuts"]["flowcover"] > 0
     assert without["cuts"] == {
         "gomory": 0, "cover": 0, "gubcover": 0, "mir": 0, "flowcover": 0, "clique": 0,
-        "zerohalf": 0, "impliedbound": 0, "objective": 0,
+        "zerohalf": 0, "impliedbound": 0, "objective": 0, "approxgomory": 0,
     }
     assert without["root_bound_before_cuts"] is None
     # The cuts close part of the root gap and the tree is no larger.
@@ -4495,9 +4495,12 @@ def test_node_bound_stop_keeps_the_optimum(make):
     assert off["bound_stops"] == 0
     if make is general_integer:
         # Without sub-MIP heuristics, so the two trees differ only by the
-        # stop, and without zero-half cuts, which leave too small a tree for
-        # it to save LP work (without any cuts the two trees differ).
-        plain = dict(rins_seconds=0.0, rens_seconds=0.0, zero_half_cuts=False)
+        # stop, and without zero-half cuts or cut post-processing, which
+        # leave too small a tree for it to save LP work (without any cuts
+        # the two trees differ).
+        plain = dict(
+            rins_seconds=0.0, rens_seconds=0.0, zero_half_cuts=False, cut_postprocess=False
+        )
         on = solve(mip, node_bound_stop=True, **plain)
         off = solve(mip, node_bound_stop=False, **plain)
         assert on["bound_stops"] > 0
@@ -5735,7 +5738,9 @@ def test_strong_backend_is_checked():
 
 def test_reliability_branching_in_float32():
     mip = general_integer()
-    result = solve(mip, branching="reliability", precision="float32")
+    # Without cut post-processing, which closes this instance at the root
+    # (no branching, so no strong branching to test).
+    result = solve(mip, branching="reliability", precision="float32", cut_postprocess=False)
     assert_solved(result, mip, reference(mip))
     assert result["strong_branch_lps"] > 0
 
@@ -11612,9 +11617,24 @@ def test_checkpoint_rejects_another_model(tmp_path):
         solve(general_integer(seed=5, n=20, m_eq=3, m_ineq=14), resume_from=path)
 
 
-def test_checkpoint_needs_jaddle_tree(tmp_path):
-    with pytest.raises(ValueError, match="tree='jaddle'"):
-        solve(knapsack(), checkpoint=tmp_path / "tree.npz", tree="lean")
+@pytest.mark.parametrize("resume_tree", ["lean", "jaddle"])
+def test_checkpoint_resume_with_the_lean_tree(tmp_path, resume_tree):
+    # The lean tree writes the checkpoint, and either tree resumes from it.
+    mip = general_integer(seed=4, n=20, m_eq=3, m_ineq=14)
+    ref = reference(mip)
+    path = tmp_path / "tree.npz"
+    first = _checkpointed(mip, path, tree="lean", lean_threads=2)
+    if first is None:
+        pytest.skip("solved at the root")
+    assert first["status"] == "node_limit"
+    assert first["checkpoint"]["written"] >= 1
+    state = jm.load_checkpoint(path)
+    assert state["node_bound"].size == first["checkpoint"]["open_nodes"] > 0
+    resumed = solve(mip, resume_from=path, tree=resume_tree)
+    assert_solved(resumed, mip, ref)
+    stats = resumed["resumed"]
+    assert stats["nodes_pushed"] + stats["nodes_emptied"] == stats["nodes_in_checkpoint"]
+    assert resumed["bound"] >= float(first["bound"]) - 1e-6 * (1 + abs(ref))
 
 
 def test_checkpoint_keeps_unresolved_floor(tmp_path):
@@ -11818,13 +11838,35 @@ def test_node_queue_checks_arguments():
         jm.NodeQueue().submit_bound(1, float("nan"))
 
 
-def test_node_queue_needs_no_presolve_and_the_jaddle_tree(tmp_path):
+def test_node_queue_needs_no_presolve(tmp_path):
     path = tmp_path / "knapsack.mps"
     write_mps(knapsack(), path)
     with pytest.raises(ValueError, match="node_queue"):
         solve(path, presolve=True, node_queue=jm.NodeQueue())
-    with pytest.raises(ValueError, match="tree='jaddle'"):
-        solve(knapsack(), node_queue=jm.NodeQueue(), tree="lean")
+
+
+@pytest.mark.parametrize("hold", [None, 0.5])
+def test_node_queue_with_the_lean_tree(hold):
+    # Published from the lean tree's open nodes; claims at the optimum
+    # close the search as in the device tree.
+    mip = _tree_mip()
+    ref = reference(mip)
+    queue = jm.NodeQueue(size=4, every=0.01, hold_seconds=hold)
+    stop = threading.Event()
+    thread = _claim_optimum(queue, ref, stop)
+    result = solve(
+        mip, node_queue=queue, heuristic_effort=0, rins_every=0, tree="lean", lean_threads=2
+    )
+    stop.set()
+    thread.join()
+    assert_solved(result, mip, ref)
+    stats = result["node_queue"]
+    assert stats["published"] >= 1
+    assert stats["applied"] + stats["stale"] == stats["received"]
+    if hold is not None:
+        # Held nodes wait out of the search for the claim. Without a hold,
+        # the lean threads finish this small tree before a claim comes back.
+        assert stats["applied"] >= 1
 
 
 def test_node_queue_off_by_default():

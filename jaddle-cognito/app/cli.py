@@ -33,6 +33,9 @@ def add_arguments(p):
     mode.add_argument("--orchestrate", metavar="MODEL", help="let a Claude Code session orchestrate the solve of MODEL")
     g.add_argument("--settings", metavar="JSON", help="jm.solve settings, as the console's Settings: '{\"batch_size\": 32}'")
     g.add_argument("--resume", action="store_true", help="--run: resume from the run folder's checkpoint.npz")
+    g.add_argument("--presolve", action="store_true",
+                   help="presolve MODEL with HiGHS first: the run solves the run folder's presolved.mps, "
+                        "and the answer is postsolved at the end (final_x_original.npy)")
     g.add_argument("--detach", action="store_true", help="start in the background and exit")
     g.add_argument("--budget", type=float, default=240, metavar="MIN", help="--orchestrate: wall-time budget, minutes (240)")
     g.add_argument("--cadence", type=float, default=15, metavar="MIN", help="--orchestrate: report every MIN minutes (15)")
@@ -254,7 +257,8 @@ def main(args):
             if seed.exists():
                 print(f"using the run folder's run_jaddle.py (it solves {S.model_from_seed(run_dir) or 'its own model'})")
             res = S.jaddle_start({"dir": str(run_dir), "model_path": str(model_path),
-                                  "solve_settings": settings, "resume": args.resume})
+                                  "solve_settings": settings, "resume": args.resume,
+                                  "presolve": args.presolve})
             log = run_dir / res["log"]
             print(f"Jaddle started (pid {res['pid']}) in {run_dir}; log {log.name}", flush=True)
             if args.detach:
@@ -265,7 +269,7 @@ def main(args):
             "dir": str(run_dir), "model_path": str(model_path), "budget_minutes": args.budget,
             "cadence": args.cadence, "model": args.claude_model, "effort": args.effort,
             "permission_mode": args.permission_mode, "max_budget_usd": args.max_budget_usd,
-            "nudge": not args.no_nudge, "guidance": args.guidance, "solve_settings": settings,
+            "nudge": not args.no_nudge, "guidance": args.guidance, "solve_settings": settings, "presolve": args.presolve,
         }
         if not S.shutil.which("claude"):
             print("the claude CLI is not on PATH", file=sys.stderr)

@@ -534,24 +534,35 @@ def model_source(run_dir):
         meta = json.loads((run_dir / "model_source.json").read_text())
     except (OSError, ValueError):
         return None
-    seeded = model_from_seed(run_dir)
+    seeded = presolve_source(run_dir) or model_from_seed(run_dir)
     return meta.get("source") if seeded in (None, meta.get("mps")) else None
 
 
 def shown_model(run_dir):
-    """The model to show for a run folder: the CVXPY script if there is one, else the seed's model file."""
-    return model_source(run_dir) or model_from_seed(run_dir)
+    """The model to show for a run folder: the CVXPY script if there is one, else the model the seed
+    solves (the original model, when it solves its HiGHS-presolved copy)."""
+    return model_source(run_dir) or presolve_source(run_dir) or model_from_seed(run_dir)
 
 
-def solved_model(model_path, run_dir):
-    """The file Jaddle and the agent solve for a model path: itself, or the run folder's model.mps for a CVXPY script."""
+def solved_model(model_path, run_dir, presolve=False):
+    """The file Jaddle and the agent solve for a model path: itself, or the run folder's model.mps for
+    a CVXPY script; with ``presolve``, the run folder's presolved.mps made from that."""
+    if presolve:
+        return str(run_dir / PRESOLVED)
     if is_cvxpy_script(model_path):
         return str(run_dir / "model.mps")
     return str(Path(model_path).expanduser())
 
 
-def prepare_model(model_path, run_dir):
-    """Make the model file ready and return its path. A CVXPY model script (.py) is run once, in a
+def prepare_model(model_path, run_dir, presolve=False):
+    """Make the model file ready and return its path: the CVXPY export (``prepare_source``), then with
+    ``presolve`` HiGHS's presolve of it (``prepare_presolved``)."""
+    source = prepare_source(model_path, run_dir)
+    return prepare_presolved(source, run_dir) if presolve else source
+
+
+def prepare_source(model_path, run_dir):
+    """The model file, made ready. A CVXPY model script (.py) is run once, in a
     subprocess with Jaddle's Python, and its problem written to the run folder's model.mps (see
     jaddle/cvxpy_import.py); this is skipped when model.mps is newer than the script."""
     if not is_cvxpy_script(model_path):
@@ -592,6 +603,76 @@ def cvxpy_note(model_path, run_dir):
         return ""
     src = str(Path(model_path).expanduser().resolve())
     return "\n\n" + CVXPY_NOTE.replace("{MODEL_PATH}", solved_model(model_path, run_dir)).replace("{SOURCE}", src)
+
+
+# ---------------------------------------------------------------------------
+# HiGHS presolve: the run solves the run folder's presolved.mps, postsolved at the end
+# ---------------------------------------------------------------------------
+PRESOLVED = "presolved.mps"
+PRESOLVE_SECONDS = 600
+
+# Added to the prompt when the run solves the presolved model.
+PRESOLVE_NOTE = """## The model is HiGHS-presolved
+`{MODEL_PATH}` is HiGHS's presolve of `{SOURCE}` (written by `python -m jaddle.highs_presolve export`; `{MODEL_PATH}.presolve.json` records it). Jaddle solves the presolved model, so everything in this run folder is in its columns: points in `pool/` and `final_x.npy`, open nodes in `nodes/`, and anything you send through the inbox (`inbox/inc` points, `inbox/cuts` rows). Point your own workers at `{MODEL_PATH}`, not at `{SOURCE}`: its objective values (constant included) are the original model's. Don't edit or regenerate it while Jaddle runs.
+When Jaddle finishes, the seed maps its answer back to `{SOURCE}`'s columns as `final_x_original.npy` (see `POSTSOLVE` in the log). To map any other point: `python -m jaddle.highs_presolve postsolve {MODEL_PATH} POINT.npy` saves `POINT_original.npy` and prints its objective and whether it is feasible in the original model.
+"""
+
+
+def presolve_meta(run_dir):
+    """The record of the run folder's presolved.mps (``jaddle.highs_presolve.export``), or ``None``."""
+    return read_json(run_dir / (PRESOLVED + ".presolve.json"))
+
+
+def presolve_source(run_dir):
+    """The original model, when the run folder's seed solves its presolved.mps."""
+    if model_from_seed(run_dir) != str(run_dir / PRESOLVED):
+        return None
+    return (presolve_meta(run_dir) or {}).get("source")
+
+
+def prepare_presolved(source, run_dir):
+    """HiGHS's presolve of ``source``, written to the run folder's presolved.mps in a subprocess with
+    Jaddle's Python; skipped when the file there was made from this ``source`` as it is now."""
+    out = run_dir / PRESOLVED
+    src = Path(source).expanduser().resolve()
+    meta = presolve_meta(run_dir)
+    stat = src.stat()
+    fresh = out.exists() and meta is not None and meta.get("source") == str(src) and (
+        meta.get("source_size"), meta.get("source_mtime_ns")) == (stat.st_size, stat.st_mtime_ns)
+    if fresh:
+        return str(out)
+    if out.exists() and jaddle_process(run_dir) is not None:
+        raise ValueError("Jaddle is running on this folder's presolved.mps: stop it before the model is presolved again")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, JAX_PLATFORMS="cpu", XLA_PYTHON_CLIENT_PREALLOCATE="false")
+    try:
+        proc = subprocess.run(
+            [jaddle_python(), "-m", "jaddle.highs_presolve", "export", str(src), str(out)],
+            cwd=str(REPO), env=env, capture_output=True, text=True,
+            timeout=PRESOLVE_SECONDS, stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"HiGHS presolve of {src.name} took over {PRESOLVE_SECONDS} s") from None
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-8:])
+        raise ValueError(f"could not presolve {src.name}:\n{tail}")
+    return str(out)
+
+
+def presolve_note_for(model_path, run_dir, presolve):
+    """The prompt's note for a new run on ``model_path``, with or without ``presolve``."""
+    if not presolve:
+        return ""
+    source = str(Path(solved_model(model_path, run_dir)).expanduser().resolve())
+    return "\n\n" + PRESOLVE_NOTE.replace("{MODEL_PATH}", str(run_dir / PRESOLVED)).replace("{SOURCE}", source)
+
+
+def presolve_note(run_dir):
+    """The prompt's note when the run folder's seed solves presolved.mps."""
+    source = presolve_source(run_dir)
+    if source is None:
+        return ""
+    return "\n\n" + PRESOLVE_NOTE.replace("{MODEL_PATH}", str(run_dir / PRESOLVED)).replace("{SOURCE}", source)
 
 
 # ---------------------------------------------------------------------------
@@ -1068,14 +1149,19 @@ def agent_start(body):
     run_dir.mkdir(parents=True, exist_ok=True)
     prompt, missing = console_prompt(body, {
         # Joining a running solve never rebuilds its model.
-        "MODEL_PATH": solved_model(model_path, run_dir) if body.get("join") else prepare_model(model_path, run_dir),
+        "MODEL_PATH": (model_from_seed(run_dir) or solved_model(model_path, run_dir)) if body.get("join")
+        else prepare_model(model_path, run_dir, bool(body.get("presolve"))),
         "TIME_BUDGET": human_minutes(minutes),
         "CADENCE": f"{cadence:g}",
         "LOG_DIR": str(run_dir),
     }, run_dir)
     if missing:
         raise ValueError("unfilled template fields: " + ", ".join(missing))
-    prompt += cvxpy_note(model_path, run_dir)
+    if body.get("join"):
+        prompt += cvxpy_note(model_path, run_dir) + presolve_note(run_dir)
+    else:
+        prompt += cvxpy_note(model_path, run_dir) + presolve_note_for(
+            model_path, run_dir, bool(body.get("presolve")))
     agent_dir = run_dir / "agent"
     agent_dir.mkdir(exist_ok=True)
     if (agent_dir / "stream.jsonl").exists():  # keep earlier sessions' transcripts
@@ -1158,12 +1244,14 @@ def agent_preview(body):
     run_dir = run_dir_from(body.get("dir"))
     model_path = (body.get("model_path") or "").strip() or (shown_model(run_dir) if run_dir.is_dir() else None)
     prompt, missing = console_prompt(body, {
-        "MODEL_PATH": solved_model(model_path, run_dir) if model_path else None,
+        "MODEL_PATH": solved_model(model_path, run_dir, bool(body.get("presolve"))) if model_path else None,
         "TIME_BUDGET": human_minutes(body["budget_minutes"]) if body.get("budget_minutes") else None,
         "CADENCE": f"{float(body['cadence']):g}" if body.get("cadence") else None,
         "LOG_DIR": str(run_dir),
     }, run_dir if body.get("join") else None)
     prompt += cvxpy_note(model_path, run_dir)
+    if model_path:
+        prompt += presolve_note_for(model_path, run_dir, bool(body.get("presolve")))
     return {"prompt": prompt, "missing": missing}
 
 
@@ -1310,7 +1398,9 @@ def jaddle_start(body):
         if not model_path or not Path(model_path).expanduser().exists():
             raise ValueError("there is no run_jaddle.py yet: give an existing model path to write it")
         run_dir.mkdir(parents=True, exist_ok=True)
-        seed.write_text(bake_seed(seed_script(prepare_model(model_path, run_dir), run_dir), chosen))
+        seed.write_text(bake_seed(seed_script(prepare_model(model_path, run_dir, bool(body.get("presolve"))), run_dir), chosen))
+    elif body.get("presolve") and presolve_source(run_dir) is None:
+        raise ValueError("this folder's run_jaddle.py solves the model itself: presolve needs a new run folder")
     # The Settings switchboard's choices go in as the seed's extra settings (so they hold for an
     # existing run_jaddle.py and on resume); the Jaddle tab's JSON field has the last word.
     extra = body.get("extra") or ""

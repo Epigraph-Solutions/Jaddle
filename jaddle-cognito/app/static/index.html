@@ -31,6 +31,7 @@
              title="The MIP to solve: a file HiGHS reads (MPS, LP), or a CVXPY model script (.py defining `problem`), which is written to the run folder's model.mps. Jaddle uses it to write run_jaddle.py if the run folder has none; Claude gets it in the prompt. Tab completes folders and model files.">
       <div id="model-ac" class="ac" role="listbox" hidden></div>
     </span>
+    <label class="check" title="Presolve the model with HiGHS first: Jaddle (and Claude's workers) solve the run folder's presolved.mps, and the answer is postsolved to the model's columns at the end (final_x_original.npy). Only for a new run folder."><input type="checkbox" id="m-presolve"> Presolve</label>
   </div>
   <div class="run-btns">
     <button type="button" class="btn btn-solid btn-run" id="run-jaddle" title="Start Jaddle in this run folder (resume and extra settings: Steer › Jaddle)">Run</button>

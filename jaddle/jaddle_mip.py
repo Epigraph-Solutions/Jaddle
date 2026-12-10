@@ -4814,6 +4814,243 @@ def zero_half_cuts(A, b, n_eq, x, lower, upper, integrality, max_cuts=200, eps=1
     return cuts
 
 
+# Approximate tableau rows (``approx_gomory_cuts``): a row is tight when its
+# slack is within ``_APPROX_TIGHT`` of 1 + |b|, a column interior when it is
+# more than ``_APPROX_INTERIOR`` (times 1 + |x|) from both its bounds; the
+# least-squares solves are damped by ``_APPROX_DAMPING`` of the largest
+# diagonal entry, and skipped when either side passes ``_APPROX_MAX_DIM``.
+_APPROX_TIGHT = 1e-4
+_APPROX_INTERIOR = 1e-4
+_APPROX_DAMPING = 1e-9
+_APPROX_MAX_DIM = 20_000
+_APPROX_BLOCK = 64
+# Target columns per root round (each costs a c-MIR search on a wide row).
+_APPROX_MAX_TARGETS = 100
+
+
+def approx_gomory_cuts(
+    A, b, n_eq, x, lower, upper, integrality, max_cuts=200, max_nnz="auto",
+):
+    """
+    Gomory-like cuts without a basis: c-MIR cuts (``cmir_cut``) of
+    approximate tableau rows at a (PDHG) point ``x`` of the LP
+    ``A[:n_eq] x = b[:n_eq]``, ``A[n_eq:] x <= b[n_eq:]``,
+    ``lower <= x <= upper``.
+
+    Each inequality row gets a slack ``s = b − A x >= 0`` (continuous), so
+    every row is an equation. A tableau row for a basic column ``k`` is the
+    combination ``u`` of the rows with ``(Aᵀu)_k = 1`` and ``(Aᵀu)_j = 0``
+    on the other basic columns; nonbasic columns sit at their bounds, so the
+    row has one fractional term and its MIR cut (the GMI cut) is deep. With
+    no basis, the "basic" columns are those interior at ``x`` (``J``,
+    slacks of loose rows among them, so only the tight rows ``T`` carry
+    weight) and ``u_T`` solves ``A[T, J]ᵀ u = e_k`` in the damped least
+    squares sense: one sparse factorization of the smaller of
+    ``MMᵀ`` and ``MᵀM`` (``M = A[T, J]ᵀ``) for every fractional integer
+    ``k`` in ``J``, nearest ½ first, at most ``max_cuts``.
+
+    Any ``u`` gives a valid equation ``Σ āⱼxⱼ + Σ_T uᵢsᵢ = u·b``, so how well
+    ``x`` approximates a vertex decides only how many interior terms are
+    left over (and so how deep the cut is), never validity. The c-MIR cut
+    of the row in each sense is taken in the space of ``x`` and the slacks
+    and mapped back through ``s = b − A x``; per ``k``, the more
+    efficacious is kept. ``max_nnz`` caps a cut's nonzeros (``"auto"``:
+    ``max(n // 2, min(n, 100))``). Returns ``("approxgomory", idx, coef,
+    rhs)`` for ``coef · x[idx] <= rhs``, each cleaned (``_clean_cut``).
+    """
+    from scipy.sparse.linalg import splu
+
+    A = sp.csr_matrix(A)
+    m, n = A.shape
+    b = np.asarray(b, np.float64)
+    x = np.asarray(x, np.float64)
+    lower = np.asarray(lower, np.float64)
+    upper = np.asarray(upper, np.float64)
+    is_int = np.asarray(integrality, bool)
+    if max_nnz == "auto":
+        max_nnz = max(n // 2, min(n, 100))
+    elif max_nnz is None:
+        max_nnz = n
+    slack = b - A @ x
+    is_eq = np.arange(m) < n_eq
+    relative = np.where(is_eq, 0.0, slack) / (1.0 + np.abs(b))
+    T = np.flatnonzero(np.isfinite(b) & (relative <= _APPROX_TIGHT))
+    with np.errstate(invalid="ignore"):
+        room = np.minimum(x - lower, upper - x)
+    depth = room / (1.0 + np.abs(x))
+    J = np.flatnonzero(~(depth <= _APPROX_INTERIOR))
+    if T.size == 0 or J.size == 0:
+        return []
+    if J.size > T.size:
+        # More interior columns than a vertex has basic ones: a PDHG point
+        # inside a degenerate optimal face. The most interior ``|T|`` act as
+        # basic; the rest count as nonbasic at their nearer bound, which
+        # leaves their terms in the row (valid, but shallower cuts).
+        order = np.argsort(-np.where(np.isfinite(depth[J]), depth[J], np.inf), kind="stable")
+        J = np.sort(J[order[: T.size]])
+    if max(T.size, J.size) > _APPROX_MAX_DIM:
+        return []
+    frac = x - np.floor(x)
+    in_J = np.zeros(n, bool)
+    in_J[J] = True
+    targets = np.flatnonzero(in_J & is_int & (frac >= 0.01) & (frac <= 0.99))
+    if targets.size == 0:
+        return []
+    targets = targets[np.argsort(np.abs(frac[targets] - 0.5), kind="stable")][:max_cuts]
+    position = np.full(n, -1)
+    position[J] = np.arange(J.size)
+    M = A[T][:, J].T.tocsc()  # |J| x |T|
+    rows_side = J.size <= T.size  # factor MMᵀ (|J|) or MᵀM (|T|)
+    G = (M @ M.T) if rows_side else (M.T @ M)
+    G = sp.csc_matrix(G)
+    diag = G.diagonal()
+    damping = _APPROX_DAMPING * max(float(diag.max(initial=0.0)), 1.0)
+    G = G + damping * sp.identity(G.shape[0], format="csc")
+    try:
+        lu = splu(G)
+    except RuntimeError:
+        return []
+
+    # The extended space: the variables, then the inequality slacks.
+    ineq = np.flatnonzero(~is_eq)
+    slot = np.full(m, -1)
+    slot[ineq] = np.arange(ineq.size)
+    ext_lower = np.concatenate([lower, np.zeros(ineq.size)])
+    ext_upper = np.concatenate([upper, np.full(ineq.size, np.inf)])
+    ext_int = np.concatenate([is_int, np.zeros(ineq.size, bool)])
+    ext_x = np.concatenate([x, np.maximum(slack[ineq], 0.0)])
+    A_T_rows = A[T].T.tocsr()  # n x |T|
+    A_ineq_T = A[ineq].T.tocsr()
+    T_ineq = slot[T] >= 0
+
+    def efficacy(cut):
+        idx, coef, rhs = cut
+        return (coef @ x[idx] - rhs) / np.linalg.norm(coef)
+
+    cuts = []
+    for first in range(0, targets.size, _APPROX_BLOCK):
+        block = targets[first : first + _APPROX_BLOCK]
+        E = np.zeros((J.size, block.size))
+        E[position[block], np.arange(block.size)] = 1.0
+        if rows_side:
+            U = M.T @ lu.solve(E)  # |T| x q
+        else:
+            U = lu.solve(np.asarray(M.T @ E))
+        U = np.asarray(U).reshape(T.size, block.size)
+        ABAR = A_T_rows @ U  # n x q
+        for q in range(block.size):
+            u = U[:, q]
+            scale = ABAR[block[q], q]
+            if not np.isfinite(scale) or abs(scale) < 1e-6:
+                continue
+            u = u / scale
+            abar = ABAR[:, q] / scale
+            u[np.abs(u) < 1e-12 * np.abs(u).max(initial=0.0)] = 0.0
+            s_coef = np.zeros(ineq.size)
+            s_coef[slot[T[T_ineq]]] = u[T_ineq]
+            row = np.concatenate([abar, s_coef])
+            row_idx = np.flatnonzero(np.abs(row) > 1e-12 * np.abs(row).max())
+            rhs = float(u @ b[T])
+            best = None
+            for sense in (1.0, -1.0):
+                found = cmir_cut(
+                    row_idx, sense * row[row_idx], sense * rhs,
+                    ext_x, ext_lower, ext_upper, ext_int,
+                )
+                if found is None:
+                    continue
+                c_idx, c_coef, c_rhs = found
+                c_x = np.zeros(n)
+                c_s = np.zeros(ineq.size)
+                in_x = c_idx < n
+                c_x[c_idx[in_x]] = c_coef[in_x]
+                c_s[c_idx[~in_x] - n] = c_coef[~in_x]
+                coef_x = c_x - A_ineq_T @ c_s
+                rhs_x = c_rhs - c_s @ b[ineq]
+                x_idx = np.flatnonzero(coef_x)
+                if x_idx.size == 0 or x_idx.size > max_nnz:
+                    continue
+                cleaned = _clean_cut(x_idx, coef_x[x_idx], rhs_x, lower, upper)
+                if cleaned is None:
+                    continue
+                if best is None or efficacy(cleaned) > efficacy(best):
+                    best = cleaned
+            if best is not None:
+                cuts.append(("approxgomory", *best))
+    return cuts
+
+
+# Cut post-processing (``postprocess_cut``): the largest coefficient an
+# integral rescaling may give, and the denominators it tries.
+_POSTPROCESS_MAX_COEF = 1e6
+_POSTPROCESS_MAX_DENOMINATOR = 64
+
+
+def postprocess_cut(idx, coef, rhs, lower, upper, integrality):
+    """
+    Strengthen the cut ``coef · x[idx] <= rhs`` over the box, as HiGHS's
+    ``postprocessCut`` does. Returns ``(idx, coef, rhs)``.
+
+    1. Coefficient tightening on each integer column with range 1 (a
+       binary, up to a shift): with ``M`` the cut's largest activity over
+       the box, a term with ``M − |aⱼ| < rhs`` leaves the cut redundant at
+       one of its two values, so ``|aⱼ|`` and the right-hand side both drop
+       by ``d = rhs − (M − |aⱼ|)``: the cut is unchanged at the other value
+       and still redundant at the first, and every fractional point in
+       between is cut off by more.
+    2. When every column is integer, the cut is scaled to integer
+       coefficients (by a denominator up to ``_POSTPROCESS_MAX_DENOMINATOR``
+       of the smallest coefficient, with none above
+       ``_POSTPROCESS_MAX_COEF``) and its right-hand side rounded down (a
+       Chvátal–Gomory rounding), with 1e-6 of slack against round-off.
+
+    Neither step depends on the LP point, so cuts from approximate points
+    gain as much as any.
+    """
+    idx = np.asarray(idx)
+    coef = np.array(coef, np.float64)
+    rhs = float(rhs)
+    lo, up = lower[idx], upper[idx]
+    is_int = np.asarray(integrality, bool)[idx]
+    with np.errstate(invalid="ignore"):
+        top = np.where(coef > 0, coef * up, coef * lo)
+    if np.all(np.isfinite(top)):
+        maximum = float(top.sum())
+        if maximum > rhs:  # else the cut is redundant over the box
+            unit = is_int & np.isfinite(lo) & np.isfinite(up) & (up - lo == 1.0)
+            for k in np.flatnonzero(unit)[np.argsort(-np.abs(coef[unit]), kind="stable")]:
+                c = coef[k]
+                d = rhs - (maximum - abs(c))
+                if d <= 1e-9 * (1.0 + abs(rhs)) or d >= abs(c):
+                    continue
+                before = rhs
+                if c > 0:
+                    coef[k] = c - d
+                    rhs -= d * (1.0 + lo[k])
+                else:
+                    coef[k] = c + d
+                    rhs -= d * (1.0 - up[k])
+                # The largest activity moves with the right-hand side (by
+                # ``d`` in the shifted variable): the gap between them, and
+                # so the test for the next column, is unchanged.
+                maximum += rhs - before
+    if is_int.all() and coef.size:
+        smallest = np.abs(coef[coef != 0.0]).min(initial=np.inf)
+        if np.isfinite(smallest):
+            for denominator in range(1, _POSTPROCESS_MAX_DENOMINATOR + 1):
+                s = denominator / smallest
+                scaled = coef * s
+                if np.abs(scaled).max() > _POSTPROCESS_MAX_COEF:
+                    break
+                rounded = np.round(scaled)
+                if np.all(np.abs(scaled - rounded) <= 1e-9 * np.maximum(1.0, np.abs(scaled))):
+                    q = rhs * s
+                    coef = rounded
+                    rhs = float(np.floor(q + 1e-6 * (1.0 + abs(q))))
+                    break
+    return idx, coef, rhs
+
+
 class CutSeparator:
     """Cover and c-MIR separation from the rows of a ``MIP`` over bounds that
     hold for every feasible point (the root's, after propagation)."""
@@ -11777,6 +12014,8 @@ class _BranchAndBound:
         clique_cuts=True,
         gub_cover_cuts=True,
         zero_half_cuts=True,
+        approx_gomory_cuts=False,
+        cut_postprocess=True,
         objective_cuts=True,
         cut_age=_CUT_AGE,
         max_cut_rows=None,
@@ -12036,8 +12275,6 @@ class _BranchAndBound:
         # search only.
         self.status_board = status if interrupt is None else None
         self.node_queue = node_queue if interrupt is None else None
-        if self.node_queue is not None and tree == "lean":
-            raise ValueError("node_queue needs tree='jaddle', not 'lean'")
         self.status_due = 0.0  # when the next snapshot is due
         self.node_queue_due = 0.0  # when the next nodes are published
         # Nodes held out of the search for the node queue
@@ -12075,8 +12312,6 @@ class _BranchAndBound:
             self.resume = load_checkpoint(resume_from)
             self.resume["path"] = str(resume_from)
         self.resume_stats = None
-        if (checkpoint is not None or resume_from is not None) and tree == "lean":
-            raise ValueError("checkpoint and resume_from need tree='jaddle', not 'lean'")
         self.rins_nodes = rins_nodes
         if symmetry not in ("auto", True, False):
             raise ValueError(
@@ -12303,6 +12538,12 @@ class _BranchAndBound:
         # Zero-half cuts (``zero_half_cuts``) from the LP's rows, its cuts
         # included, at each root and tree round.
         self.use_zero_half = bool(zero_half_cuts)
+        # Gomory-like cuts from approximate tableau rows at the PDHG point
+        # (``approx_gomory_cuts``) at each root round: no vertex needed.
+        self.use_approx_gomory = bool(approx_gomory_cuts)
+        # Coefficient tightening and integral rounding of every candidate
+        # cut (``postprocess_cut``).
+        self.use_cut_postprocess = bool(cut_postprocess)
         # The rounded objective bound as a row for zero-half cuts and as a
         # cut itself (``objective_bound_row``).
         self.use_objective_cuts = bool(objective_cuts)
@@ -17741,6 +17982,7 @@ class _BranchAndBound:
                 ("flowcover", "flow cover"),
                 ("clique", "clique"),
                 ("zerohalf", "zero-half"),
+                ("approxgomory", "approximate Gomory"),
                 ("objective", "objective bound"),
                 ("impliedbound", "implied bound"),
             )
@@ -17958,6 +18200,7 @@ class _BranchAndBound:
                     "flowcover",
                     "clique",
                     "zerohalf",
+                    "approxgomory",
                     "objective",
                     "impliedbound",
                 )
@@ -18512,6 +18755,12 @@ class _BranchAndBound:
             inout = self.inout_candidates(
                 separators, x, lower, upper, 2 * self.max_cuts_per_round
             )
+            candidates += self.approx_gomory(x, lower, upper)
+            candidates = self.postprocess_cuts(candidates, lower, upper)
+            # The in-out cuts as their own list (``inout_result`` tells them
+            # apart by identity), strengthened the same way.
+            if inout:
+                inout = self.postprocess_cuts(inout, lower, upper)
             candidates += inout or []
             candidates = _unique_cuts(candidates)
             found = self.select_cuts(candidates, x, n, self.max_cuts_per_round)
@@ -18731,6 +18980,11 @@ class _BranchAndBound:
             inout = self.inout_candidates(
                 separators, x, lower, upper, 2 * self.max_cuts_per_round
             )
+            candidates = self.postprocess_cuts(candidates, lower, upper)
+            # The in-out cuts as their own list (``inout_result`` tells them
+            # apart by identity), strengthened the same way.
+            if inout:
+                inout = self.postprocess_cuts(inout, lower, upper)
             candidates += inout or []
             candidates = _unique_cuts(candidates)
             found = self.select_cuts(candidates, x, n, self.max_cuts_per_round)
@@ -19360,6 +19614,29 @@ class _BranchAndBound:
                 cuts.append(("objective", row.indices.copy(), row.data.copy(), rhs))
         return cuts
 
+    def approx_gomory(self, x, lower, upper):
+        """Approximate Gomory cuts (``approx_gomory_cuts``) at ``x`` from
+        the LP's rows as searched, its cuts included, over the root box
+        ``lower``/``upper``."""
+        if not self.use_approx_gomory:
+            return []
+        mip = self.mip
+        return approx_gomory_cuts(
+            mip.A, mip.b, mip.n_eq, x, lower, upper, self.cut_int,
+            max_cuts=_APPROX_MAX_TARGETS,
+            max_nnz=None,
+        )
+
+    def postprocess_cuts(self, cuts, lower, upper):
+        """``cuts`` (``(family, idx, coef, rhs)``) strengthened by
+        ``postprocess_cut`` over the root box ``lower``/``upper``."""
+        if not self.use_cut_postprocess:
+            return cuts
+        return [
+            (family, *postprocess_cut(idx, coef, rhs, lower, upper, self.cut_int))
+            for family, idx, coef, rhs in cuts
+        ]
+
     def objective_bound_row(self):
         """The objective bound as a row ``-(c/g)·x <= -⌈bound/g⌉`` (a 1×n
         CSR matrix and its right-hand side), or ``None``: with an objective
@@ -19721,6 +19998,7 @@ class _BranchAndBound:
         candidates = self.node_separated(x)
         candidates += self.zero_half(x, lower, upper, 2 * per_point, mip=mip)
         candidates = [c for c in candidates if c[1].size <= self.tree_cut_max_nnz]
+        candidates = self.postprocess_cuts(candidates, lower, upper)
         candidates = _unique_cuts(candidates)
         selected = self.select_cuts(candidates, x, mip.num_variables, per_point)
         return selected, violated_cuts(candidates, x)
@@ -24530,7 +24808,10 @@ class _BranchAndBound:
                         self.lean_active[id(node)] = node
                         state["busy"] += 1
                         return node
-                    if not self.parked and not state["busy"]:
+                    # Nodes held for the node queue (``delegated``) come
+                    # back by a claim or at the end of their hold: the search
+                    # is not over while any is out.
+                    if not self.parked and not state["busy"] and not self.delegated:
                         stop.set()
                         return None
                 stop.wait(_PARK_WAIT_SECONDS if self.parked else 0.001)
@@ -24613,6 +24894,12 @@ class _BranchAndBound:
                         emptied = True
                         stop.set()
                     self.log(" ", None)
+                    # Under the lock, so the open queue holds still: the
+                    # workers' nodes are in ``lean_active`` (``open_nodes``),
+                    # and a node whose children are already queued is kept
+                    # beside them, which only covers its region twice.
+                    if not stop.is_set():
+                        self.maybe_checkpoint()
                 if self.lean_cut_points is not None and not stop.is_set():
                     self._lean_cut_round(lock, root_rows + cut_rows)
                 stop.wait(0.05)
@@ -24632,6 +24919,9 @@ class _BranchAndBound:
             raise state["error"]
         if status == "optimal" and self.out_of_time() and (self.open or self.lean_active):
             status = "time_limit"
+        # The workers finish their node before they stop, so every open node
+        # is back in the queue: the state to resume from.
+        self.maybe_checkpoint(force=True)
         return status
 
     def _lean_add_rows(self, highs, rows, lock):
@@ -25039,6 +25329,8 @@ def solve(
     clique_cuts=True,
     gub_cover_cuts=True,
     zero_half_cuts=True,
+    approx_gomory_cuts=False,
+    cut_postprocess=True,
     objective_cuts=True,
     cut_age=100,
     max_cut_rows=10000,
@@ -25603,6 +25895,13 @@ def solve(
       bab5, with exact LPs and 20 rounds, they take the root bound with
       the other families from −111,209 to −107,410, past HiGHS's root
       bound (−107,454); their separation takes about 4 s of it.
+      Approximate Gomory cuts (``approx_gomory_cuts``, off by default;
+      family ``"approxgomory"``) are c-MIR cuts of approximate tableau
+      rows at the PDHG point (``approx_gomory_cuts``): Gomory-like cuts
+      that need no crossover, valid whatever the point's accuracy. With
+      ``cut_postprocess`` (on by default) every candidate cut has its
+      coefficients tightened over the box and, when all its columns are
+      integer, is scaled to integers and rounded (``postprocess_cut``).
       ``max_cut_rows`` (default 10,000; ``None``: no limit) caps the cut rows in
       the root LP. A round that would pass it drops the kept cuts idle
       longest (never an active one), then takes fewer new cuts, and the
@@ -26591,7 +26890,7 @@ def solve(
     runs (threads, ``feed_highs`` options, cut rounds, heuristics), but the
     model and ``presolve`` must give the same searched MIP (its
     ``mip_fingerprint`` is checked), and symmetry breaking is off when
-    resuming. Not with ``tree="lean"``. The result's ``"checkpoint"`` and
+    resuming. Works with ``tree="lean"`` too. The result's ``"checkpoint"`` and
     ``"resumed"`` report them.
 
     ``incumbent_queue`` (an ``IncumbentQueue``) lets another thread send
@@ -26627,7 +26926,7 @@ def solve(
     ``queue.submit_bound(id, value)``, ``queue.close(id)``. They are
     trusted as incumbents are. With ``hold_seconds`` the nodes handed out
     are held out of the search meanwhile. The result's ``"node_queue"`` has
-    the counts. Not with ``presolve=True`` or ``tree="lean"``.
+    the counts. Not with ``presolve=True``.
 
     ``incumbent_callback`` is called with each new incumbent, from the
     search's thread, as a dict with the ``"history"`` entry's keys
@@ -26850,6 +27149,8 @@ def solve(
         mir_cuts=mir_cuts,
         clique_cuts=clique_cuts,
         zero_half_cuts=zero_half_cuts,
+        approx_gomory_cuts=approx_gomory_cuts,
+        cut_postprocess=cut_postprocess,
         objective_cuts=objective_cuts,
         cut_age=cut_age,
         max_cut_rows=max_cut_rows,
