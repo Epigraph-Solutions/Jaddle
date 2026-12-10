@@ -12154,3 +12154,119 @@ def test_symmetry_check_rejects_false_generators(monkeypatch):
     found, _ = jm._sparse_symmetry_generators(mip)
     assert len(found) == 1
     assert np.array_equal(found[0][0], np.sort(real_cols))
+
+
+
+@pytest.mark.parametrize("make", [knapsack, facility_location])
+def test_feed_scip_matches_reference(make):
+    pytest.importorskip("pyscipopt")
+    mip = make()
+    ref = reference(mip)
+    result = solve(mip, feed_scip=True)
+    assert_solved(result, mip, ref)
+    feed = result["scip_feed"]
+    assert feed is not None and result["highs_feed"] is None
+    assert feed["status"] is None or not feed["status"].startswith("error"), feed
+    assert feed["bound"] <= ref + 1e-6 * (1 + abs(ref))
+
+
+def test_feed_scip_maximisation_offset():
+    # Model sense and objective constant through the MPS round trip.
+    pytest.importorskip("pyscipopt")
+    base = facility_location()
+    mip = jm.MIP(base.lp, base.integrality, offset=3.0, maximise=True)
+    ref = reference(mip)
+    result = solve(mip, feed_scip=True, disable_jaddle_lb=True)
+    assert_solved(result, mip, ref)
+    feed = result["scip_feed"]
+    assert feed["status"] == "Optimal", feed
+    assert abs(feed["bound"] - ref) <= 1e-6 * (1 + abs(ref))
+
+
+def test_scip_feed_passes_offered_point():
+    pytest.importorskip("pyscipopt")
+    mip = knapsack()
+    ref_x = solve(mip)["x"]
+    feed = jm._ScipFeed(mip, 1e-9, 0.0, False)
+    value = float(np.asarray(mip.c) @ ref_x)
+    feed.offer(ref_x, value)
+    feed.start()
+    feed.join(30.0)
+    assert feed.done() and feed.optimal(), feed.stats()
+    assert feed.solutions_fed + feed.solutions_refused == 1
+
+
+@pytest.mark.parametrize("make", [knapsack, facility_location])
+def test_feed_highs_and_feed_scip_together(make):
+    pytest.importorskip("pyscipopt")
+    mip = make()
+    ref = reference(mip)
+    result = solve(mip, feed_highs=True, feed_scip=True)
+    assert_solved(result, mip, ref)
+    for key in ("highs_feed", "scip_feed"):
+        feed = result[key]
+        assert feed is not None, key
+        assert feed["status"] is None or not feed["status"].startswith("error"), feed
+        assert feed["bound"] <= ref + 1e-6 * (1 + abs(ref))
+
+
+def test_both_feeds_only_bound_with_disable_jaddle_lb():
+    pytest.importorskip("pyscipopt")
+    base = facility_location()
+    mip = jm.MIP(base.lp, base.integrality, offset=3.0, maximise=True)
+    ref = reference(mip)
+    result = solve(mip, feed_highs=True, feed_scip=True, disable_jaddle_lb=True)
+    assert_solved(result, mip, ref)
+
+
+def test_park_tree_bound_is_the_better_feed():
+    # Two feeds: the outside floor and its holder are the better one's.
+    search = jm._BranchAndBound(knapsack(), **jm_settings())
+    low, high = _FakeFeed(-50.0), _FakeFeed(-20.0)
+    high.name, high.mark = "SCIP", "s"
+    search.highs_feed, search.scip_feed = low, high
+    assert search.highs_floor() == search.round_bound(-20.0)
+    assert search.floor_holder() is high
+    low.finished, high.finished = True, False
+    assert not all(feed.done() for feed in search.feeds)
+
+
+def multi_aggregated(seed=1, n=30):
+    """Continuous z_i = sum of a few integer y_j: SCIP's presolve
+    multi-aggregates the z, so a point must be set on SCIP's original
+    variables. Feasible at y = 4 with z from the equalities."""
+    rng = np.random.default_rng(seed)
+    A_link = np.zeros((n, n))
+    for i in range(n):
+        A_link[i, rng.choice(n, 3, replace=False)] = rng.integers(1, 6, 3)
+    A_cover = np.zeros((20, n))
+    for k in range(20):
+        A_cover[k, rng.choice(n, 8, replace=False)] = rng.integers(1, 10, 8)
+    lp = jl.LP(
+        c=np.concatenate([np.ones(n), 0.01 * np.ones(n)]),
+        A_eq=sp.csc_matrix(np.hstack([-A_link, np.eye(n)])),
+        b_eq=np.zeros(n),
+        A_ineq=sp.csc_matrix(np.hstack([-A_cover, np.zeros((20, n))])),
+        b_ineq=-25.0 * np.ones(20),
+        lower_bounds=np.concatenate([np.zeros(n), -100 * np.ones(n)]),
+        upper_bounds=np.concatenate([10 * np.ones(n), 100 * np.ones(n)]),
+    )
+    mip = jm.MIP(lp, np.concatenate([np.ones(n, bool), np.zeros(n, bool)]))
+    x = np.concatenate([4 * np.ones(n), A_link @ (4 * np.ones(n))])
+    return mip, x
+
+
+def test_scip_feed_point_with_multi_aggregated_variables():
+    # A transformed solution refused values on multi-aggregated variables
+    # ("cannot set solution value for multiple aggregated variable"), and
+    # the exception ended SCIP's whole solve.
+    pytest.importorskip("pyscipopt")
+    mip, x = multi_aggregated()
+    feed = jm._ScipFeed(mip, 1e-9, 0.0, False)
+    feed.offer(x, float(np.asarray(mip.c) @ x))
+    feed.start()
+    feed.join(60.0)
+    stats = feed.stats()
+    assert stats["callback_errors"] == 0, stats
+    assert feed.solutions_fed == 1, stats
+    assert feed.optimal(), stats

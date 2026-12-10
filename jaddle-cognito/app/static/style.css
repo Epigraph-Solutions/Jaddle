@@ -131,6 +131,7 @@ h3 { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacin
 .chart .s-open { fill: none; stroke: #0f9d74; stroke-width: 1.6; stroke-dasharray: 4 2; }
 .chart .grid .vgrid { stroke: var(--line-2); stroke-dasharray: 2 4; }
 .chart .highs-span { fill: #1f63d6; opacity: 0.05; }
+.chart .scip-span { fill: #c2410c; opacity: 0.05; }
 .chart .ref { stroke-width: 1; stroke-dasharray: 2 3; opacity: 0.6; }
 .chart .ref.inc { stroke: var(--orange); } .chart .ref.bound { stroke: var(--jay); }
 .chart .ref-label { font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; }

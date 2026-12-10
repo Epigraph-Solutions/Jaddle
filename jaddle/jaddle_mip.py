@@ -8785,6 +8785,9 @@ class NodeQueue:
 
 
 class _HighsFeed:
+    # Its name in messages, its points' log source and its bound's log mark.
+    name, source, mark = "HiGHS", "M", "h"
+
     """HiGHS's MIP solver on the search's MIP, in a background thread, fed
     the search's incumbents (``solve(feed_highs=True)``). Jaddle tends to
     find good points early and HiGHS to close the bound: each incumbent
@@ -8936,6 +8939,254 @@ class _HighsFeed:
             "status": self.status,
             "bound": self.mip.sign * (self.bound() + self.mip.offset),
             "solutions_fed": self.solutions_fed,
+            "solutions_received": self.solutions_received,
+            "contradiction": self.contradiction,
+        }
+
+
+def _scip_model(mip):
+    """A ``pyscipopt.Model`` of ``mip`` and its variables in column order.
+    Goes through an MPS file written by HiGHS (``to_highs``): building
+    row by row from Python is slow on big models. The objective constant is
+    checked against the MIP's and corrected if the reader disagrees."""
+    import highspy
+    import tempfile
+
+    from pyscipopt import Model
+
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    h.passModel(to_highs(mip))
+    fd, path = tempfile.mkstemp(suffix=".mps")
+    os.close(fd)
+    try:
+        h.writeModel(path)
+        model = Model()
+        model.hideOutput()
+        model.readProblem(path)
+    finally:
+        os.unlink(path)
+    # ``getVars`` is not in the file's order: match by name, as HiGHS wrote
+    # them (its own names, or ``c<j>`` when the model has none).
+    names = list(h.getLp().col_names_) or [f"c{j}" for j in range(mip.num_variables)]
+    by_name = {v.name: v for v in model.getVars()}
+    xs = [by_name.get(name) for name in names]
+    if any(v is None for v in xs):
+        raise ValueError("SCIP's columns do not match the MIP's names")
+    if len(xs) != mip.num_variables:
+        raise ValueError(f"SCIP read {len(xs)} columns, the MIP has {mip.num_variables}")
+    # Model space: sign * (min-form + offset), so the constant is sign * offset.
+    want = mip.sign * mip.offset
+    have = model.getObjoffset(original=True)
+    if abs(want - have) > 1e-9 * (1.0 + abs(want)):
+        model.addObjoffset(want - have)
+    return model, xs
+
+
+def _make_plugins(feed):
+    from pyscipopt import SCIP_EVENTTYPE, SCIP_HEURTIMING, SCIP_RESULT, Eventhdlr, Heur
+
+    class Out(Eventhdlr):
+        """SCIP -> search: improving points and the dual bound; answers
+        ``cancel``."""
+
+        def eventinit(self):
+            self.model.catchEvent(SCIP_EVENTTYPE.BESTSOLFOUND, self)
+            self.model.catchEvent(SCIP_EVENTTYPE.NODESOLVED, self)
+
+        def eventexit(self):
+            self.model.dropEvent(SCIP_EVENTTYPE.BESTSOLFOUND, self)
+            self.model.dropEvent(SCIP_EVENTTYPE.NODESOLVED, self)
+
+        def eventexec(self, event):
+            # An exception here would end SCIP's whole solve: count it instead.
+            try:
+                self.handle(event)
+            except Exception as error:
+                feed.callback_error(error)
+
+        def handle(self, event):
+            m = self.model
+            if feed.cancelled:
+                m.interruptSolve()
+                return
+            bound = m.getDualbound()
+            if np.isfinite(bound):
+                value = feed.min_form(bound)
+                with feed.lock:
+                    feed.dual_bound = max(feed.dual_bound, value)
+            if event.getType() == SCIP_EVENTTYPE.BESTSOLFOUND:
+                # Skip our own points echoed back: ``trySol`` in ``In`` raises
+                # this event before it returns.
+                if feed.feeding:
+                    return
+                sol = m.getBestSol()
+                x = np.fromiter((m.getSolVal(sol, v) for v in feed.xs), np.float64, len(feed.xs))
+                with feed.lock:
+                    feed.received.append(x)
+
+    class In(Heur):
+        """Search -> SCIP: the pending incumbent, tried at the next node."""
+
+        def heurexec(self, heurtiming, nodeinfeasible):
+            # An exception here would end SCIP's whole solve: the point is
+            # lost, SCIP goes on.
+            try:
+                return self.feed_pending()
+            except Exception as error:
+                feed.feeding = False
+                feed.callback_error(error)
+                return {"result": SCIP_RESULT.DIDNOTFIND}
+
+        def feed_pending(self):
+            with feed.lock:
+                pending, feed.pending = feed.pending, None
+            if pending is None:
+                return {"result": SCIP_RESULT.DIDNOTRUN}
+            m = self.model
+            # In the original space: presolve may have multi-aggregated some
+            # variables, and a transformed solution refuses values on those
+            # ("cannot set solution value for multiple aggregated variable").
+            # SCIP maps an original one through its presolve itself.
+            sol = m.createOrigSol(self)
+            for v, val in zip(feed.xs, pending[1]):
+                m.setSolVal(sol, v, float(val))
+            # trySol checks with SCIP's feastol (1e-6), the search's is 1e-4:
+            # a point the search accepts can be refused here; counted below.
+            feed.feeding = True
+            try:
+                accepted = m.trySol(sol)
+            finally:
+                feed.feeding = False
+            if accepted:
+                feed.solutions_fed += 1
+                return {"result": SCIP_RESULT.FOUNDSOL}
+            feed.solutions_refused += 1
+            return {"result": SCIP_RESULT.DIDNOTFIND}
+
+    return Out(), In(), SCIP_HEURTIMING
+
+
+class _ScipFeed:
+    name, source, mark = "SCIP", "m", "s"
+
+    """SCIP on the search's MIP, in a background thread, fed the search's
+    incumbents (``solve(feed_scip=True)``). Same contract as ``_HighsFeed``:
+    ``offer``/``poll``/``bound`` in min form without the offset."""
+
+    def __init__(self, mip, rel_gap, abs_gap, verbose, time_limit=None, options=None):
+        self.mip = mip
+        self.model, self.xs = _scip_model(mip)
+        settings = {
+            "limits/gap": float(rel_gap),
+            "limits/absgap": float(abs_gap),
+        }
+        if time_limit is not None:
+            settings["limits/time"] = max(float(time_limit), 0.0)
+        settings.update(options or {})
+        for name, value in settings.items():
+            self.model.setParam(name, value)
+        self.lock = threading.Lock()
+        self.pending = None
+        self.offered_value = np.inf
+        self.received = []
+        self.dual_bound = -np.inf
+        self.cancelled = False
+        self.solutions_fed = 0
+        self.solutions_refused = 0
+        self.feeding = False  # ``In`` is inside ``trySol``
+        self.callback_errors = 0
+        self.last_callback_error = None
+        self.solutions_received = 0
+        self.status = None
+        self.contradiction = None
+        self.thread = None
+        out, heur, timing = _make_plugins(self)
+        self.model.includeEventhdlr(out, "jaddle_out", "points and bound to jaddle")
+        self.model.includeHeur(
+            heur, "jaddle_feed", "incumbents from jaddle", "J",
+            priority=1000000, freq=1, freqofs=0, maxdepth=-1,
+            timingmask=(
+                timing.DURINGPRESOLLOOP | timing.BEFORENODE
+                | timing.AFTERLPNODE | timing.AFTERPSEUDONODE
+            ),
+            usessubscip=False,
+        )
+
+    def min_form(self, model_value):
+        return self.mip.sign * float(model_value) - self.mip.offset
+
+    def callback_error(self, error):
+        self.callback_errors += 1
+        self.last_callback_error = f"{type(error).__name__}: {error}"
+
+    def offer(self, x, value):
+        with self.lock:
+            if value >= self.offered_value:
+                return
+            self.offered_value = value
+            self.pending = (value, np.array(x, np.float64))
+
+    def poll(self):
+        with self.lock:
+            points, self.received = self.received, []
+        self.solutions_received += len(points)
+        return points
+
+    def bound(self):
+        with self.lock:
+            return -np.inf if self.contradiction else self.dual_bound
+
+    def start(self):
+        def run():
+            try:
+                self.model.optimizeNogil()
+                status = self.model.getStatus()
+                # SCIP stops at the gap limit with "gaplimit"; HiGHS calls
+                # that "Optimal", and the search treats it so.
+                self.status = {"optimal": "Optimal", "gaplimit": "Optimal",
+                               "infeasible": "Infeasible"}.get(status, status)
+                if self.status == "Optimal":
+                    value = self.min_form(self.model.getDualbound())
+                    if np.isfinite(value):
+                        with self.lock:
+                            self.dual_bound = max(self.dual_bound, value)
+            except Exception as error:
+                self.status = f"error: {error}"
+
+        self.thread = threading.Thread(target=run, name="jaddle-scip-feed", daemon=True)
+        self.thread.start()
+
+    def done(self):
+        return self.thread is not None and not self.thread.is_alive()
+
+    def infeasible(self):
+        return self.done() and self.status == "Infeasible"
+
+    def optimal(self):
+        return self.done() and self.status == "Optimal"
+
+    def distrust(self, reason):
+        with self.lock:
+            self.contradiction = reason
+            self.dual_bound = -np.inf
+
+    def cancel(self):
+        # Answered at SCIP's next event (node solved); no cross-thread call.
+        self.cancelled = True
+
+    def join(self, timeout=10.0):
+        if self.thread is not None:
+            self.thread.join(timeout)
+
+    def stats(self):
+        return {
+            "status": self.status,
+            "bound": self.mip.sign * (self.bound() + self.mip.offset),
+            "solutions_fed": self.solutions_fed,
+            "solutions_refused": self.solutions_refused,
+            "callback_errors": self.callback_errors,
+            "last_callback_error": self.last_callback_error,
             "solutions_received": self.solutions_received,
             "contradiction": self.contradiction,
         }
@@ -9523,6 +9774,7 @@ _LOG_SOURCES = (
     ("Y", "Product LNS"),
     ("Q", "Presolved restart"),
     ("M", "HiGHS MIP feed"),
+    ("m", "SCIP MIP feed"),
     ("W", "GPU feasibility jump"),
     ("A", "User incumbent"),
     ("1", "1-opt"),
@@ -9543,8 +9795,10 @@ def _log_legend(sources, width=80):
             line = "    "
         line += " " + entry
     lines.append(line)
-    if "M" in sources:
-        lines.append("BestBound: * => HiGHS's dual bound (feed_highs)")
+    marks = [("M", "h => HiGHS's (feed_highs)"), ("m", "s => SCIP's (feed_scip)")]
+    held = [text for mark, text in marks if mark in sources]
+    if held:
+        lines.append("BestBound: j => Jaddle's; " + "; ".join(held))
     return "\n".join(lines)
 
 
@@ -12178,6 +12432,8 @@ class _BranchAndBound:
         primal_target=None,
         feed_highs=False,
         highs_feed_options=None,
+        feed_scip=False,
+        scip_feed_options=None,
         park_tree=False,
         park_tree_seconds=60.0,
         disable_jaddle_lb=False,
@@ -12212,9 +12468,18 @@ class _BranchAndBound:
         self.target_reached = False
         # HiGHS on the same MIP alongside (``feed_highs``), outermost search
         # only: started by ``run``.
+        # And SCIP (``feed_scip``, ``_ScipFeed``), on its own or with HiGHS:
+        # each feed is offered the search's incumbents (and the other feed's
+        # points), the outside bound is the best of theirs, and either one
+        # closing the search ends it. ``outside_feed``: at least one runs
+        # (``park_tree``, ``disable_jaddle_lb``).
         self.feed_highs = bool(feed_highs) and interrupt is None
+        self.feed_scip = bool(feed_scip) and interrupt is None
+        self.outside_feed = self.feed_highs or self.feed_scip
         self.highs_feed_options = highs_feed_options
+        self.scip_feed_options = scip_feed_options
         self.highs_feed = None
+        self.scip_feed = None
         self.highs_closed = False
         # The tree parks while HiGHS's bound leads (``park_tree``,
         # ``tree_parked``); ``park_events`` has ``(seconds, "park" or
@@ -12233,9 +12498,10 @@ class _BranchAndBound:
         # and the proof (``disable_jaddle_lb``, ``_highs_only``), outermost
         # search only (sub-searches keep their own bounds).
         self.disable_jaddle_lb = bool(disable_jaddle_lb) and interrupt is None
-        if self.disable_jaddle_lb and not self.feed_highs:
+        if self.disable_jaddle_lb and not self.outside_feed:
             raise ValueError(
-                "disable_jaddle_lb needs feed_highs=True: HiGHS is then the only bound"
+                "disable_jaddle_lb needs feed_highs=True (or feed_scip=True):"
+                " the outside solver is then the only bound"
             )
         # Jump chains on a CUDA GPU (``gpu_jump``, ``_GpuJumpLane``),
         # outermost search only: started by ``run``.
@@ -13778,17 +14044,28 @@ class _BranchAndBound:
         in flight back in the queue, so the bound reported stays valid."""
         if self.interrupt.is_set():
             return True
-        if self.highs_feed is not None and self.highs_feed_closed():
+        if self.feeds and self.highs_feed_closed():
             self.highs_closed = True
             self.request_interrupt()
             return True
         return self.deadline is not None and time.time() >= self.deadline
 
+    @property
+    def feeds(self):
+        """The outside solvers running alongside (``feed_highs``,
+        ``feed_scip``), HiGHS first."""
+        return [feed for feed in (self.highs_feed, self.scip_feed) if feed is not None]
+
     def highs_feed_closed(self):
-        """Whether HiGHS (``feed_highs``) has finished the search: it
-        proved optimality or infeasibility, or its bound reached the cutoff
-        of the search's incumbent."""
-        feed = self.highs_feed
+        """Whether an outside solver (``feed_highs``, ``feed_scip``) has
+        finished the search."""
+        return any(self.feed_closed(feed) for feed in self.feeds)
+
+    def feed_closed(self, feed):
+        """Whether ``feed`` has finished the search: it proved optimality or
+        infeasibility, or its bound reached the cutoff of the search's
+        incumbent."""
+        name = getattr(feed, "name", "HiGHS")
         if feed.contradiction is not None:
             return False
         if feed.infeasible() and self.incumbent is not None:
@@ -13796,37 +14073,45 @@ class _BranchAndBound:
             # HiGHS solved another one (a model stored at float32, its
             # coefficients rounded: atlanta-ip). Its bound is no proof either.
             reason = (
-                "HiGHS reports the MIP infeasible, but the search holds a"
+                f"{name} reports the MIP infeasible, but the search holds a"
                 " feasible point"
             )
             feed.distrust(reason)
             if self.verbose:
-                print(f"feed_highs: {reason}; HiGHS's bound and verdict are ignored")
+                print(f"{name} feed: {reason}; its bound and verdict are ignored")
             return False
         if feed.optimal() or feed.infeasible():
             return True
-        return self.incumbent is not None and self.highs_floor() >= self.cutoff()
+        return self.incumbent is not None and self.round_bound(feed.bound()) >= self.cutoff()
 
     def start_highs_feed(self):
-        """Start HiGHS alongside the search (``feed_highs``)."""
+        """Start the outside solvers asked for (``feed_highs``,
+        ``feed_scip``) alongside the search."""
+        if self.feed_highs:
+            self.highs_feed = self.start_feed(_HighsFeed, self.highs_feed_options)
+        if self.feed_scip:
+            self.scip_feed = self.start_feed(_ScipFeed, self.scip_feed_options)
+
+    def start_feed(self, kind, options):
+        """A started ``kind`` feed, or None if it could not be built."""
         limit = None if self.deadline is None else self.deadline - time.time()
         try:
-            feed = _HighsFeed(
+            feed = kind(
                 self.original,
                 self.rel_gap,
                 self.abs_gap,
                 self.verbose,
                 time_limit=limit,
-                options=self.highs_feed_options,
+                options=options,
             )
         except Exception as error:
             if self.verbose:
-                print(f"HiGHS feed not started: {error}")
-            return
+                print(f"{kind.name} feed not started: {error}")
+            return None
         if self.incumbent is not None:
             feed.offer(self.incumbent[1], self.incumbent[0])
         feed.start()
-        self.highs_feed = feed
+        return feed
 
     def start_gpu_jump(self):
         """Start the GPU jump chains (``gpu_jump``) when a CUDA device and
@@ -13899,9 +14184,9 @@ class _BranchAndBound:
         self.apply_settings_queue()
         self.service_status()
         self.collect_gpu_jump()
-        if self.highs_feed is not None:
-            for x in self.highs_feed.poll():
-                self.try_incumbent(x, "M", None)
+        for feed in self.feeds:
+            for x in feed.poll():
+                self.try_incumbent(x, feed.source, None)
         self.collect_cut_queue()
         queue = self.incumbent_queue
         if queue is None:
@@ -13983,8 +14268,8 @@ class _BranchAndBound:
                 reason = "tree cuts were off at the start"
             elif name == "dual_polish" and value and not self.dual_polish_sweeps:
                 reason = "dual polish was off at the start"
-            elif name == "park_tree" and value and not self.feed_highs:
-                reason = "feed_highs is off"
+            elif name == "park_tree" and value and not self.outside_feed:
+                reason = "feed_highs and feed_scip are off"
             elif name == "gpu_jump" and value and self.gpu_jump_lane is None and (
                 self.gpu_jump_chains < 1 or self.gpu_jump_moves < 1
             ):
@@ -14046,8 +14331,8 @@ class _BranchAndBound:
             locked["tree_cuts"] = "tree cuts were off at the start"
         if not self.dual_polish_sweeps:
             locked["dual_polish"] = "dual polish was off at the start"
-        if not self.feed_highs:
-            locked["park_tree"] = "feed_highs is off"
+        if not self.outside_feed:
+            locked["park_tree"] = "feed_highs and feed_scip are off"
         if self.gpu_jump_lane is None and (self.gpu_jump_chains < 1 or self.gpu_jump_moves < 1):
             locked["gpu_jump"] = "gpu_jump_chains and gpu_jump_moves must be at least 1"
         return values, locked, {"strong_candidates": int(self.strong_screen)}
@@ -14197,10 +14482,20 @@ class _BranchAndBound:
         return max(bound, self.level_floor())
 
     def highs_floor(self):
-        """HiGHS's dual bound (``feed_highs``), rounded as the search's."""
-        if self.highs_feed is None:
-            return -np.inf
-        return self.round_bound(self.highs_feed.bound())
+        """The best outside dual bound (``feed_highs``, ``feed_scip``),
+        rounded as the search's."""
+        return max(
+            (self.round_bound(feed.bound()) for feed in self.feeds), default=-np.inf
+        )
+
+    def floor_holder(self):
+        """The feed whose bound is ``highs_floor``, or None."""
+        best, holder = -np.inf, None
+        for feed in self.feeds:
+            value = self.round_bound(feed.bound())
+            if value > best:
+                best, holder = value, feed
+        return holder
 
     def tree_behind_highs(self):
         """Whether HiGHS's bound (``feed_highs``) is ahead of the search's
@@ -14231,15 +14526,17 @@ class _BranchAndBound:
         without closing it (a time limit or an error), or the tree's bound
         is within the margin again. Checked at most every
         ``_PARK_CHECK_SECONDS``: the frontier bound walks the open nodes."""
-        feed = self.highs_feed
-        if self.parked and self.park_tree and feed is not None and self.highs_feed_closed():
-            return True  # HiGHS closed the search: it stops at its next time check
-        if not self.park_tree or feed is None or feed.done():
+        feeds = self.feeds
+        if self.parked and self.park_tree and feeds and self.highs_feed_closed():
+            return True  # a feed closed the search: it stops at its next time check
+        if not self.park_tree or all(feed.done() for feed in feeds):
             if self.parked:
                 reason = (
                     "park_tree turned off"
                     if not self.park_tree
-                    else f"HiGHS's search ended ({feed.status})"
+                    else "the outside search ended ("
+                    + ", ".join(f"{getattr(f, 'name', 'HiGHS')}: {f.status}" for f in feeds)
+                    + ")"
                 )
                 self.set_parked(False, reason)
             self.park_behind_since = None
@@ -14260,9 +14557,10 @@ class _BranchAndBound:
             self.park_behind_since = now
         if now - self.park_behind_since >= self.park_tree_seconds:
             floor = self.highs_floor()
+            holder = getattr(self.floor_holder(), "name", "HiGHS")
             self.set_parked(
                 True,
-                f"HiGHS's bound {self.model_value(floor):.10g} ahead of the tree's "
+                f"{holder}'s bound {self.model_value(floor):.10g} ahead of the tree's "
                 f"{self.model_value(self.frontier_bound()):.10g} for "
                 f"{now - self.park_behind_since:.0f}s",
             )
@@ -15878,8 +16176,9 @@ class _BranchAndBound:
             return True
         switch = self.incumbent is None
         self.incumbent = (value, candidate)
-        if self.highs_feed is not None and source != "M":
-            self.highs_feed.offer(candidate, value)
+        for feed in self.feeds:
+            if source != feed.source:
+                feed.offer(candidate, value)
         if self.gpu_jump_lane is not None:
             self.gpu_jump_lane.offer(value)
         if self.early_jump is not None:
@@ -17493,6 +17792,7 @@ class _BranchAndBound:
             "K": self.linking_blocks is not None,
             "Z": self.use_trivial,
             "M": self.feed_highs,
+            "m": self.feed_scip,
             "W": self.gpu_jump,
             "A": self.incumbent_queue is not None,
         }
@@ -17533,11 +17833,16 @@ class _BranchAndBound:
                 # falls, so the search's last one is a floor that holds.
                 bound = min(bound, self.search_logged_bound)
         best = np.inf if self.incumbent is None else self.incumbent[0]
-        # ``*``: the bound is HiGHS's (``feed_highs``), not the search's.
-        highs = self.highs_floor()
+        # Who holds the bound, when an outside solver runs alongside:
+        # ``j`` the search, ``h`` HiGHS (``feed_highs``), ``s`` SCIP
+        # (``feed_scip``). Without one every bound is the search's: no mark.
         bound_text = _log_value(self.model_value(bound))
-        if np.isfinite(highs) and np.isfinite(bound) and highs >= bound:
-            bound_text += "*"
+        if self.outside_feed and np.isfinite(bound):
+            outside = self.highs_floor()
+            if np.isfinite(outside) and outside >= bound:
+                bound_text += getattr(self.floor_holder(), "mark", "h")
+            else:
+                bound_text += "j"
         gap = self.gap(bound)
         if not np.isfinite(gap):
             gap_text = "inf"
@@ -17674,7 +17979,7 @@ class _BranchAndBound:
         for floor, kind in (
             (self.proven_floor, "restart_floor"),
             (self.level_floor(), "objective_levels"),
-            (self.highs_floor(), "highs"),
+            (self.highs_floor(), "scip" if self.floor_holder() is self.scip_feed is not None else "highs"),
         ):
             if floor > value:
                 value, source, holder = floor, kind, None
@@ -18062,8 +18367,8 @@ class _BranchAndBound:
         # Background points that are in already (the rest are dropped).
         self.collect_heuristics(schedule=False)
         self.collect_highs_feed()
-        if self.highs_feed is not None and status in ("time_limit", "interrupted"):
-            # HiGHS may have closed the search just as the time ran out.
+        if self.feeds and status in ("time_limit", "interrupted"):
+            # A feed may have closed the search just as the time ran out.
             if self.highs_feed_closed():
                 self.highs_closed = True
         if self.highs_closed and status in ("time_limit", "interrupted"):
@@ -18113,6 +18418,7 @@ class _BranchAndBound:
             ),
             "nodes": self.nodes,
             "highs_feed": None if self.highs_feed is None else self.highs_feed.stats(),
+            "scip_feed": None if self.scip_feed is None else self.scip_feed.stats(),
             "gpu_jump": self.gpu_jump_stats() if self.gpu_jump else None,
             "tree_parked": {
                 "seconds": self.parked_total(),
@@ -24002,10 +24308,10 @@ class _BranchAndBound:
                 daemon=True,
             )
             heartbeat.start()
-        if self.feed_highs:
+        if self.outside_feed:
             self.start_highs_feed()
         elif self.park_tree and self.verbose and self.settings_queue is None:
-            print("park_tree needs feed_highs: the tree will not park")
+            print("park_tree needs feed_highs or feed_scip: the tree will not park")
         if self.gpu_jump:
             self.start_gpu_jump()
         try:
@@ -24025,14 +24331,14 @@ class _BranchAndBound:
             # lane is told to stop first, so their waits overlap.
             stopped = self.interrupt.is_set()
             wait = _INTERRUPT_WAIT if stopped else _SHUTDOWN_WAIT
-            if self.highs_feed is not None:
-                self.highs_feed.cancel()
+            for feed in self.feeds:
+                feed.cancel()
             if self.submip_lane is not None:
                 self.submip_lane.stop.set()
             if self.workers is not None:
                 self.workers.stop.set()
-            if self.highs_feed is not None:
-                self.highs_feed.join(_INTERRUPT_WAIT if stopped else 10.0)
+            for feed in self.feeds:
+                feed.join(_INTERRUPT_WAIT if stopped else 10.0)
             if self.gpu_jump_lane is not None:
                 self.gpu_jump_lane.shutdown(wait if stopped else None)
             if self.workers is not None:
@@ -24233,9 +24539,9 @@ class _BranchAndBound:
                 self.collect_heuristics()
                 if self.out_of_time():
                     break
-                if self.highs_feed is not None and self.highs_feed.done():
-                    # HiGHS stopped without closing the gap (its own limit or
-                    # an error): nothing else proves a bound.
+                if self.feeds and all(feed.done() for feed in self.feeds):
+                    # The feeds stopped without closing the gap (their own
+                    # limits or errors): nothing else proves a bound.
                     break
                 self.log(" ", None)
                 self.interrupt.wait(_PARK_WAIT_SECONDS)
@@ -25526,6 +25832,8 @@ def solve(
     primal_target=None,
     feed_highs=False,
     highs_feed_options=None,
+    feed_scip=False,
+    scip_feed_options=None,
     park_tree=False,
     park_tree_seconds=60.0,
     disable_jaddle_lb=False,
@@ -26826,6 +27134,18 @@ def solve(
     each the better of the two sides (HiGHS's points marked ``M``). The result's ``"highs_feed"`` has HiGHS's status,
     bound (model sense), and the counts of points fed and received.
 
+    ``feed_scip=True`` does the same with SCIP (PySCIPOpt) in HiGHS's place:
+    the search's incumbents go in through a heuristic run at every node,
+    SCIP's improving points come back marked ``m``, and its dual bound
+    raises the search's. ``scip_feed_options`` is a dict of SCIP parameters
+    (``{"limits/nodes": 1000}``). It can run with ``feed_highs``: each feed
+    then gets the other's points too, the bound is the better of theirs, and
+    either one closing the search ends it. ``park_tree`` and
+    ``disable_jaddle_lb`` work with either or both. Results go in
+    ``"scip_feed"``, which also counts the points SCIP refused (its feastol
+    is 1e-6). The log marks each BestBound with its holder: ``j`` the
+    search, ``h`` HiGHS, ``s`` SCIP.
+
     ``park_tree=True`` (with ``feed_highs``) parks the tree while HiGHS
     holds the bound by a wide margin: once HiGHS's bound has been ahead of
     the tree's own by more than half the gap left (the cutoff less HiGHS's
@@ -27266,6 +27586,8 @@ def solve(
         primal_target=primal_target,
         feed_highs=feed_highs,
         highs_feed_options=highs_feed_options,
+        feed_scip=feed_scip,
+        scip_feed_options=scip_feed_options,
         park_tree=park_tree,
         park_tree_seconds=park_tree_seconds,
         disable_jaddle_lb=disable_jaddle_lb,

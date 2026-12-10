@@ -98,7 +98,7 @@ function renderKpis() {
     if (lv) set("k-run-sub", lv.log ? `waiting for progress rows in ${lv.log}` : "no jaddle_run*.log yet");
     return;
   }
-  const [t, rowBound, rowInc, rowGap, nodes, open, fromHighs] = row;
+  const [t, rowBound, rowInc, rowGap, nodes, open, holder] = row;
   const inc = done && done.objective !== null ? done.objective : rowInc;
   const bound = done && done.bound !== null ? done.bound : rowBound;
   const has = (x) => x !== null && x !== undefined;
@@ -107,7 +107,7 @@ function renderKpis() {
   set("k-inc", fmtNum(inc));
   set("k-inc-sub", [`${lv.incumbents} found`, sense].filter(Boolean).join(" · "));
   set("k-bound", fmtNum(bound));
-  set("k-bound-sub", done ? "final" : fromHighs ? "from HiGHS" : "from the tree");
+  set("k-bound-sub", (done ? "final · " : "") + "from " + boundHolderName(holder));
   set("k-gap", fmtPct(gapPct));
   set("k-gap-sub", has(inc) && has(bound) ? "abs " + fmtNum(Math.abs(inc - bound), 4) : "");
   set("k-nodes", fmtInt(nodes));
@@ -160,6 +160,12 @@ function icon(level) {
     ? '<path fill="currentColor" d="M8 1.5 15 14H1L8 1.5Zm-.8 4.5v4h1.6V6H7.2Zm0 5.2v1.6h1.6v-1.6H7.2Z"/>'
     : '<path fill="currentColor" d="M8 1a7 7 0 1 1 0 14A7 7 0 0 1 8 1Zm-.8 6v5h1.6V7H7.2Zm0-3v1.6h1.6V4H7.2Z"/>';
   return svg;
+}
+
+// Who holds the bound in a progress row (``LogSeries.parse``): 0 Jaddle,
+// "h" HiGHS (feed_highs; 1 in series parsed before SCIP), "s" SCIP (feed_scip).
+function boundHolderName(holder) {
+  return holder === "s" ? "SCIP" : holder ? "HiGHS" : "Jaddle";
 }
 
 function renderTree(s) {
@@ -344,8 +350,9 @@ function drawCharts() {
   const plot = svgEl("g", { "clip-path": "url(#clipB)" }); svgB.append(plot);
   // spans where HiGHS supplied the bound
   for (let i = 0; i < vis.length - 1; i++) if (vis[i][6]) {
-    let j = i; while (j < vis.length - 1 && vis[j][6]) j++;
-    plot.append(svgEl("rect", { x: x(vis[i][0]), y: M.t, width: Math.max(1, x(vis[j][0]) - x(vis[i][0])), height: ph, class: "highs-span" }));
+    let j = i; while (j < vis.length - 1 && vis[j][6] === vis[i][6]) j++;
+    plot.append(svgEl("rect", { x: x(vis[i][0]), y: M.t, width: Math.max(1, x(vis[j][0]) - x(vis[i][0])), height: ph, class: vis[i][6] === "s" ? "scip-span" : "highs-span" }));
+    i = j - 1;
     i = j;
   }
   if (!S.hide.has("gap")) {
@@ -515,7 +522,7 @@ function hover(e, svg, pts, x, tAt, W, valueAt) {
   const absGap = p[1] !== null && p[2] !== null ? Math.abs(p[2] - p[1]) : null;
   const q = valueAt(e.clientY - rect.top);
   tip.replaceChildren(el("div", { class: "tt-time", text: fmtClock(p[0]) + " into the run" }),
-    row("key-inc", fmtNum(p[2]), "incumbent"), row("key-bound", fmtNum(p[1]), p[6] ? "bound (from HiGHS)" : "bound"),
+    row("key-inc", fmtNum(p[2]), "incumbent"), row("key-bound", fmtNum(p[1]), p[6] ? `bound (from ${boundHolderName(p[6])})` : "bound"),
     row(null, fmtPct(p[3]), "gap"), row(null, fmtNum(absGap, 4), "absolute gap"),
     row(null, `${fmtInt(p[4])} / ${fmtInt(p[5])}`, "nodes / open"),
     row(null, rate === null ? "—" : fmtInt(rate) + "/s", "node rate"),
