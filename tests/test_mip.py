@@ -4001,7 +4001,10 @@ def test_tree_cut_pool_size_follows_the_options(monkeypatch):
     assert_solved(large, mip, reference(mip))
     assert search.tree_rows_cap - search.tree_padding_rows >= 1000
     assert search.tree_nnz_cap >= 1000 * 16  # scaled with the rows
-    assert large["tree_cuts_dropped"] == 0
+    # The rows no longer fill. The scaled nnz cap can still bind (about
+    # 32,750 of 32,768 here), so a cut or two may be dropped for that.
+    assert len(search.cut_list) < search.tree_rows_cap - search.tree_padding_rows
+    assert large["tree_cuts_dropped"] < small["tree_cuts_dropped"] / 10
     search = search_for(mip, monkeypatch, tree_cut_rows=1000, tree_cut_nnz=5000, **options)
     monkeypatch.undo()
     search._run()

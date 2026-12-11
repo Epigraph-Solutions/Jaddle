@@ -25149,7 +25149,7 @@ class _BranchAndBound:
         cutting = self.lean_cuts and self.use_tree_cuts and bool(self.tree_cut_every)
         self.lean_cut_points = [] if cutting else None
         self.last_refresh_nodes = self.nodes
-        state = {"busy": 0, "error": None}
+        state = {"busy": 0, "error": None, "node_limit": False}
 
         def take():
             """The next node (in ``lean_active``), or ``None`` when the
@@ -25158,6 +25158,14 @@ class _BranchAndBound:
                 with lock:
                     if stop.is_set():
                         return None
+                    # Checked here as well as on the main loop, whose poll
+                    # (every 0.05 s) the workers can outrun on a small tree.
+                    if self.max_nodes is not None and self.nodes >= self.max_nodes:
+                        state["node_limit"] = True
+                        stop.set()
+                        return None
+                    if self.node_queue is not None:
+                        self.service_node_queue()
                     node = None
                     # Parked (``park_tree``, HiGHS holds the bound): no new
                     # nodes; the main loop unparks or stops the search.
@@ -25276,6 +25284,8 @@ class _BranchAndBound:
             self.tree_clock = None
         if state["error"] is not None:
             raise state["error"]
+        if status == "optimal" and state["node_limit"]:
+            status = "node_limit"
         if status == "optimal" and self.out_of_time() and (self.open or self.lean_active):
             status = "time_limit"
         # The workers finish their node before they stop, so every open node

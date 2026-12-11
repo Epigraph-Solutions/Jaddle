@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (branch potential-cupdlpx-integration)
+## 0.5.2
 
 ### Added
 
@@ -46,6 +46,14 @@
   40,000-nonzero bin packing). They now stop at the larger of 100,000
   nonzeros and the MIP's own; the fixings all stay. `result["symmetry"]`
   reports `rows_nnz`, `rows_dropped`, `vertices` and `vertices_searched`.
+
+### Fixed
+
+- `tree="lean"`: the worker threads now check `max_nodes` and serve the
+  node queue before each node. Only the main loop did, every 0.05 s, so on
+  a slow machine the workers could finish a small tree first: the search
+  ran past `max_nodes` (status `optimal`, not `node_limit`) and published
+  no nodes to the node queue.
 
 ## 0.5.1
 
