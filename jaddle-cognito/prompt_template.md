@@ -21,6 +21,7 @@ The file-based bridge in it lets your own processes do five things without touch
 
 ## 3. Primal (upper bound)
 - Run external heuristics as separate processes, each starting from the best point in `pool/` or from your own pool, and send improvements through the inbox. Jaddle's jump and 1-opt heuristics often polish what you send.
+- **Learned LNS library first** (`jaddle.jaddle_lns`). Jaddle's sub-MIP lane already runs the library's specs (`lns_library=True` in the seed; `status.json` → `library_lns` shows each arm's calls, finds and size scale). For your own workers, `jaddle_lns.run(MODEL, x0, workers=N, seconds=T, incumbent_queue=...)` runs the same arms on HiGHS threads, or write points to `inbox/inc` from `on_improve`. `jaddle_lns.name_structure(jm.from_highs(MODEL)).summary()` shows the index families the specs bind to. When the library's kinds do not fit the structure, write your own neighbourhood. If it pays off, express it as a spec (`window`, `block`, `band`, `rows`, `changed`, optionally `"coupled": true`; sizes as `width_frac`/`k_frac` of a dimension, the dimension as `dim_rank` by size) and save it with `jaddle_lns.save_spec(spec, origin="<instance>", note="why it works", calls=..., finds=..., gain_rel=..., model=MODEL)`, so the next run starts with it. If no spec kind can express it, say so in the report: that is a new kind to add.
 - Large-neighbourhood search: fix most of the incumbent and let HiGHS solve the rest. **Cap the neighbourhood size.** Log size, status and success for each neighbourhood kind, and re-tune from that data: many short solves of mid-size neighbourhoods usually beat a few long, large ones.
 - When the pool collapses into one lineage (top points differ in only a few variables), the search is in one basin. Diversify: independent multi-starts (for example `jm.feasibility_jump(..., improve=True, backend="numba", seed=k)`), each polished in its own chain. Also certify: prove neighbourhoods optimal, so you know which regions are exhausted.
 
@@ -130,6 +131,7 @@ settings = dict(
     precision="float64",  # the model's exact numbers: float32 rounding can make HiGHS's lanes solve another MIP
     node_precision="float64",
     feed_highs=True,
+    lns_library=True,  # ~/.jaddle/lns_library.json plus the shipped seed specs
     batch_size=16,
     exact_nodes=0,  # see the notes: measure before turning the exact lane on
     aggregate_integers=True,

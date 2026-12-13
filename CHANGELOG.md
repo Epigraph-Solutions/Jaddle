@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Learned LNS library (`jaddle.jaddle_lns`): structured LNS neighbourhoods
+  kept across runs as JSON specs (`window`, `block`, `band`, `rows`,
+  `changed`, optionally `coupled`), bound to the index families of the
+  model's column names (`name_structure`) and drawn from a softmax over
+  UCB scores (relative gain per second), without replacement among the
+  jobs running. Arms grow when their boxes prove empty and
+  shrink when they time out, and a winning draw is replayed on a newer
+  incumbent. The library keeps each spec's stats globally and per
+  structure context (`Structure.signature`: the largest families' arity
+  and log2 sizes), and an untried arm's starting score uses the context's
+  finds per call shrunk towards the global rate (a tabular contextual
+  bandit), so one model family's runs do not set another's priors.
+  The context also carries the dominant row type (`row_type_shares`:
+  precedence, partition, cover, packing, knapsack, other) and whether a
+  family has a time-like dimension (`time_dimension`: short rows that
+  vary in one index alone, at two consecutive values). A spec may target
+  that dimension with `"dim": "time"`; rmine11's period index is found
+  this way. The seed specs ship in `jaddle/data/lns_seed.json`. The user's
+  library lives at `~/.jaddle/lns_library.json` (`JADDLE_LNS_LIBRARY`).
+- `jm.solve(lns_library=..., library_lns_seconds=10, library_learn=True)`:
+  library jobs on their own lane of `library_threads` threads (default 4,
+  one single-threaded HiGHS each; `0` shares the sub-MIP lane, taking
+  every other turn), marked `"b"`. The result and the status snapshot report
+  `library_lns`.
+- `jaddle_lns.run(...)`: a parallel HiGHS LNS loop over the library for
+  scripts. `jaddle_lns.save_spec(...)` adds a neighbourhood found in a
+  session.
+- `MIP.col_names`: `from_highs` keeps the model's column names, and they
+  survive HiGHS's presolve.
+- COGNITO: the seed turns the library on, the prompt says to use it and
+  save to it, and the Tree panel shows its jobs and finds.
+
 ## 0.5.2
 
 ### Added

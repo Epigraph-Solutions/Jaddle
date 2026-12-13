@@ -136,6 +136,9 @@ class MIP:
         ).astype(np.float64)
         self.row_upper = self.b.copy()
         self.lower, self.upper = lower, upper
+        # Column names (``from_highs`` sets them), used by the learned LNS
+        # library (``jaddle_lns``) to find the model's index families.
+        self.col_names = None
 
     @property
     def num_variables(self):
@@ -249,13 +252,19 @@ def _mip_from_highs_lp(highs_lp, maximise=None):
     integrality = hh.highs_integrality(highs_lp)
     if kinds:
         integrality = integrality & ~implied
-    return MIP(
+    mip = MIP(
         lp,
         integrality,
         offset=offset,
         maximise=is_max if maximise is None else maximise,
         implied=implied if kinds else None,
     )
+    # The model's column names, for the learned LNS library's structure
+    # (``jaddle_lns.name_structure``); ``None`` when the model has none.
+    names = list(highs_lp.col_names_)
+    if len(names) == mip.num_variables:
+        mip.col_names = names
+    return mip
 
 
 def _presolve(highs):
@@ -273,7 +282,11 @@ def _presolve(highs):
 def _highs_mip(model, highs_options=None):
     """A ``highspy.Highs`` holding ``model`` with its integrality kept."""
     if isinstance(model, MIP):
+        names = model.col_names
         model = to_highs(model)
+        if names is not None:
+            # Kept through HiGHS's presolve, for the learned LNS library.
+            model.col_names_ = list(names)
     return jl._highs_model(model, highs_options, relax_integrality=False)
 
 
@@ -9778,6 +9791,7 @@ _LOG_SOURCES = (
     ("X", "Proximity"),
     ("V", "Local branching"),
     ("Y", "Product LNS"),
+    ("b", "LNS library"),
     ("Q", "Presolved restart"),
     ("M", "HiGHS MIP feed"),
     ("m", "SCIP MIP feed"),
@@ -11024,6 +11038,65 @@ class _SubMipLane:
         self.stop.set()
         job, self.job = self.job, None
         _wait_stopped([None if job is None else job[0]], "sub-MIP", timeout)
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+
+class _LibraryLane:
+    """
+    The learned LNS library's own lane (``library_threads``): ``threads``
+    CPU threads, each with its own single-threaded HiGHS for the rows it
+    last searched, running library jobs (``_product_job``: warm-started
+    from the incumbent, no objective bound) side by side. Up to
+    ``threads`` jobs run at once; ``finished`` hands back every one done.
+    """
+
+    def __init__(self, threads):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.threads = int(threads)
+        self.pool = ThreadPoolExecutor(self.threads, thread_name_prefix="jaddle-library")
+        self.local = threading.local()  # .held = (mip, Highs) per thread
+        self.jobs = []  # (future, info)
+        self.stop = threading.Event()
+
+    def free(self):
+        return self.threads - len(self.jobs)
+
+    def submit(self, mip, is_int, center, lower, upper, seconds, info):
+        lower, upper = np.array(lower, np.float64), np.array(upper, np.float64)
+        is_int = np.array(is_int, bool)
+        center = np.array(center, np.float64)
+
+        def job():
+            started = time.time()
+            held = getattr(self.local, "held", None)
+            if held is None or held[0] is not mip:
+                held = (mip, _stop_on(_highs_submip(mip, is_int), self.stop))
+                self.local.held = held
+            x, proven = _product_job(held[1], mip, center, lower, upper, seconds)
+            return x, proven, time.time() - started
+
+        self.jobs.append((self.pool.submit(job), info))
+
+    def finished(self):
+        """Every finished job as ``(info, x, proven, seconds)``."""
+        done, running = [], []
+        for future, info in self.jobs:
+            if not future.done():
+                running.append((future, info))
+                continue
+            try:
+                x, proven, seconds = future.result()
+            except Exception:
+                x, proven, seconds = None, False, 0.0
+            done.append((info, x, proven, seconds))
+        self.jobs = running
+        return done
+
+    def shutdown(self, timeout=_SHUTDOWN_WAIT):
+        self.stop.set()
+        jobs, self.jobs = self.jobs, []
+        _wait_stopped([f for f, _ in jobs], "library", timeout)
         self.pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -12422,6 +12495,10 @@ class _BranchAndBound:
         proximity_gap_share=0.0,
         local_branching_seconds=10.0,
         product_lns_seconds=10.0,
+        lns_library=None,
+        library_lns_seconds=10.0,
+        library_learn=True,
+        library_threads=4,
         jump_gap_share=0.0,
         dual_fix_seconds=0.0,
         dual_fix_rate=0.7,
@@ -13329,6 +13406,44 @@ class _BranchAndBound:
         self.product_center = None
         self.product_misses = 0
         self.product_calls = 0
+        # Learned LNS library on the sub-MIP lane (``library_lns``,
+        # ``jaddle_lns``): the library, the model's structure, the bandit
+        # over the specs bound to it, the arm of the running job (and its
+        # box's free columns and the incumbent value it started from), a
+        # winning draw to replay on the next incumbent, and the incumbent
+        # before the current one (for the ``changed`` kind).
+        self.library_seconds = float(library_lns_seconds or 0.0)
+        self.library_learn = bool(library_learn)
+        self.library = self.library_bandit = self.library_structure = None
+        self.library_job = None
+        self.library_lane_seconds = 0.0
+        self.library_replay = None
+        self.library_previous = None
+        self.library_center = None
+        if lns_library is not None and self.library_seconds and submip_solver == "highs":
+            from jaddle import jaddle_lns
+
+            self.library = (
+                lns_library
+                if isinstance(lns_library, jaddle_lns.Library)
+                else jaddle_lns.Library(None if lns_library is True else lns_library)
+            )
+            self.library_structure = jaddle_lns.name_structure(mip)
+            self.library_bandit = jaddle_lns.Bandit(
+                self.library.candidates(self.library_structure),
+                prior=self.library.prior_for(self.library_structure),
+            )
+            self.library_rng = np.random.default_rng(12345)
+            if not self.library_bandit.arms:
+                self.library = self.library_bandit = None
+        if self.library is None:
+            self.library_seconds = 0.0
+        # Its own lane (``library_threads``; 0: turns on the sub-MIP lane).
+        self.library_lane = (
+            _LibraryLane(library_threads)
+            if self.library_seconds and library_threads and int(library_threads) > 0
+            else None
+        )
         self.product_finds = 0
         self.product_proven = 0
         self.product_lane_seconds = 0.0
@@ -13372,6 +13487,7 @@ class _BranchAndBound:
                 or self.proximity_seconds
                 or self.local_branching_seconds
                 or self.product_seconds
+                or self.library_seconds
                 or self.dual_fix_seconds
             )
             else None
@@ -17838,6 +17954,7 @@ class _BranchAndBound:
             "X": bool(self.proximity_seconds and self.submip_lane is not None),
             "V": bool(self.local_branching_seconds and self.submip_lane is not None),
             "Y": bool(self.product_seconds and self.submip_lane is not None),
+            "b": bool(self.library_seconds and self.submip_lane is not None),
             "Q": self.restart_presolve and self.max_restarts > 0,
             "L": self.level_lane is not None,
             "1": self.use_one_opt,
@@ -18149,6 +18266,10 @@ class _BranchAndBound:
                     "settings": settings,
                     "settings_locked": locked,
                     "settings_limits": limits,
+                    "library_lns": (
+                        None if self.library_bandit is None
+                        else self.library_bandit.stats()[:8]
+                    ),
                 }
             )
         finally:
@@ -18614,6 +18735,7 @@ class _BranchAndBound:
             "local_branching_finds": self.local_branching_finds,
             "local_branching_empty": self.local_branching_empty,
             "product_lns": self.product_stats(),
+            "library_lns": (self.library_save(), self.library_stats())[1],
             "submip_lane_seconds": self.submip_lane_seconds,
             "objective_levels": self.level_stats(),
             "exact_cut_rounds": self.exact_cut_stats,
@@ -21284,6 +21406,119 @@ class _BranchAndBound:
         if self.product_misses >= _PRODUCT_PATIENCE:
             self.product_queue = []
 
+    def library_lns(self):
+        """Learned LNS on the sub-MIP lane (``lns_library``,
+        ``library_lns_seconds``): the bandit's next arm (``jaddle_lns``)
+        draws a box around the incumbent, its other decision integers fixed
+        there, and HiGHS searches it from the incumbent as product LNS's
+        jobs do. A draw that improved an older incumbent is replayed once
+        on the next one (merge). Returns whether a job went in."""
+        from jaddle import jaddle_lns
+
+        if self.library_bandit is None or self.incumbent is None:
+            return False
+        seconds = self.submip_seconds_left(self.library_seconds)
+        if seconds <= 0:
+            return False
+        center = self.incumbent[1]
+        key = center[self.is_int].tobytes()
+        if key != self.library_center:
+            if self.library_center is not None:
+                self.library_previous = self.library_last_center
+            self.library_center = key
+        self.library_last_center = center
+        base = self.base
+        decision = self.decision_ints()
+        replay, self.library_replay = self.library_replay, None
+        for _ in range(4):
+            if replay is not None:
+                arm, free = replay
+                replay = None
+            else:
+                arm, free = self.library_bandit.pick(), None
+            drawn = jaddle_lns.box(
+                arm, self.library_structure, center, base.lower, base.upper,
+                decision, self.library_rng, previous=self.library_previous, free=free,
+            )
+            if drawn is None:
+                arm.release(empty_draw=True)
+                continue
+            lower, upper, free = drawn
+            seen = ("library", key, free.tobytes())
+            if seen in self.rins_seen:
+                arm.release()
+                continue
+            self.rins_seen.add(seen)
+            info = (arm, free, float(self.incumbent[0]), seconds)
+            if self.library_lane is not None:
+                self.library_lane.submit(base, self.is_int, center, lower, upper, seconds, info)
+                return True
+            self.submip_lane.submit_product(base, self.is_int, center, lower, upper, seconds)
+            self.library_job = info
+            self.submip_last = "library"
+            self.submip_budget = float(seconds)
+            self.submip_calls += 1
+            return True
+        return False
+
+    def collect_library(self):
+        """Check the library lane's finished jobs (``"b"``) and credit their
+        arms (``adapt_library``)."""
+        if self.library_lane is None:
+            return
+        for info, x, proven, seconds in self.library_lane.finished():
+            self.library_lane_seconds += seconds
+            before = self.incumbent[0]
+            if x is not None:
+                self.try_incumbent(x, "b", None)
+            self.adapt_library(before, x, bool(proven), seconds, info)
+
+    def adapt_library(self, before, x, proven, seconds, info=None):
+        """After a library job: credit its arm with the relative gain, grow
+        it on a proof, shrink it on a time-out, and queue a replay when the
+        job improved an incumbent older than the current one."""
+        from jaddle import jaddle_lns
+
+        if info is None:
+            info, self.library_job = self.library_job, None
+        arm, free, started_at, budget = info
+        after = self.incumbent[0]
+        gain = jaddle_lns.relative_gain(before, after)
+        if x is not None and gain == 0.0 and started_at > after:
+            # Better than the incumbent it started from, which moved on.
+            self.library_replay = (arm, free)
+        timed_out = x is None and not proven and seconds >= 0.95 * budget
+        self.library_bandit.update(arm, gain, proven and gain == 0.0, timed_out, seconds)
+
+    def library_stats(self):
+        """The library arms' counts for the result (``None``: off); writes
+        them to the library with ``library_learn``."""
+        if self.library_bandit is None:
+            return None
+        return {
+            "arms": self.library_bandit.stats(),
+            "structure": self.library_structure.summary(),
+            "context": self.library_structure.signature(),
+            "features": self.library_structure.features(),
+            "threads": 0 if self.library_lane is None else self.library_lane.threads,
+            "lane_seconds": self.library_lane_seconds,
+        }
+
+    def library_save(self):
+        """Add this run's arm results to the library file (``library_learn``)."""
+        if self.library_bandit is None or not self.library_learn or getattr(self, "library_saved", False):
+            return
+        self.library_saved = True
+        for arm in self.library_bandit.arms:
+            if arm.calls:
+                self.library.record(arm.id, calls=arm.calls, finds=arm.finds,
+                                    gain_rel=arm.gain, seconds=arm.seconds,
+                                    context=self.library_structure.signature())
+        try:
+            self.library.save()
+        except OSError as error:
+            print(f"lns_library: not saved ({error})")
+
     def product_stats(self):
         """Product LNS's counts for the result (``None``: no products, or
         off)."""
@@ -21306,6 +21541,9 @@ class _BranchAndBound:
         node points (``tree_rens``) and dual-guided fixing in turn; then a pending RINS call (around the
         latest node point), proximity search and crossover take turns, and
         each fills the lane when the others have nothing to search."""
+        if self.library_lane is not None and not self.out_of_time():
+            while self.library_lane.free() > 0 and self.library_lns():
+                pass
         lane = self.submip_lane
         if lane is None or lane.busy() or self.out_of_time():
             return
@@ -21324,6 +21562,15 @@ class _BranchAndBound:
         # for each new incumbent, so a point from outside is polished at
         # once, and it gives the lane back once searched or given up.
         if self.product_seconds and self.product_lns():
+            return
+        # Library jobs take every other turn: the generic heuristics keep
+        # their share of the lane.
+        if (
+            self.library_lane is None
+            and self.library_seconds
+            and self.submip_last != "library"
+            and self.library_lns()
+        ):
             return
         order = ("rins", "proximity", "local", "crossover", "dualfix")
         start = order.index(self.submip_last) + 1 if self.submip_last in order else 0
@@ -21346,6 +21593,10 @@ class _BranchAndBound:
                 return
 
     def collect_submip(self):
+        self.collect_library()
+        self._collect_submip()
+
+    def _collect_submip(self):
         """Check the point of the sub-MIP lane's finished job, if any, with
         ``try_incumbent`` (RINS ``"N"``, crossover ``"C"``, proximity
         ``"X"``, RENS ``"E"``)."""
@@ -21357,6 +21608,12 @@ class _BranchAndBound:
             return
         kind, x, empty, seconds = done
         self.submip_lane_seconds += seconds
+        if kind == "product" and self.library_job is not None and self.library_lane is None:
+            before = self.incumbent[0]
+            if x is not None:
+                self.try_incumbent(x, "b", None)
+            self.adapt_library(before, x, bool(empty), seconds)
+            return
         if kind == "product":
             before = self.incumbent[0]
             if x is not None:
@@ -24400,6 +24657,8 @@ class _BranchAndBound:
                 self.exact_lane.shutdown(wait)
             if self.submip_lane is not None:
                 self.submip_lane.shutdown(wait)
+            if self.library_lane is not None:
+                self.library_lane.shutdown(wait)
             if self.probe_lane is not None:
                 self.probe_lane.shutdown(wait)
             if self.level_lane is not None:
@@ -25879,6 +26138,10 @@ def solve(
     proximity_gap_share=0.0,
     local_branching_seconds=10,
     product_lns_seconds=10,
+    lns_library=None,
+    library_lns_seconds=10,
+    library_learn=True,
+    library_threads=4,
     jump_gap_share=0.0,
     dual_fix_seconds=20,
     dual_fix_rate=0.7,
@@ -26796,6 +27059,24 @@ def solve(
       ``product_lns`` (``None`` without products), with ``products``,
       ``factors_y``, ``factors_v``, ``groups``, ``calls``, ``finds``,
       ``proven`` (boxes shown to hold nothing better) and ``seconds``.
+    * **Learned LNS library** (``lns_library``: a path, ``True`` for the
+      default ``~/.jaddle/lns_library.json``, or a ``jaddle_lns.Library``;
+      default ``None``: off; ``library_lns_seconds`` a job, default 10;
+      needs ``submip_solver="highs"``). Structured neighbourhoods kept
+      across runs (``jaddle_lns``): windows and blocks over the index
+      dimensions of the model's column names, bands, the integers of a
+      few rows, and the region where the last two incumbents differ. Each
+      spec is bound to the model's fitting families and a UCB bandit picks
+      the next arm by relative gain per second; an arm that keeps proving
+      its box empty grows, one that keeps timing out shrinks. Jobs start
+      HiGHS from the incumbent, as product LNS's do; marked ``"b"``. With
+      ``library_learn`` (default) the arms' results are added to the
+      library when the search ends. The jobs run on their own lane of
+      ``library_threads`` threads (default 4, each with a single-threaded
+      HiGHS, so about that many cores); ``0`` runs them on the sub-MIP
+      lane instead, taking every other turn with RINS and the others.
+      Result: ``library_lns`` (``None``: off), with ``arms``, the
+      ``structure`` found, ``threads`` and ``lane_seconds``.
     * **Proximity search** (``proximity_seconds``, default 20 s a call;
       ``0``: off; needs ``submip_solver="highs"``), as Fischetti and
       Monaci's. HiGHS searches the whole base box with the objective as a
@@ -27639,6 +27920,10 @@ def solve(
         proximity_gap_share=proximity_gap_share,
         local_branching_seconds=local_branching_seconds,
         product_lns_seconds=product_lns_seconds,
+        lns_library=lns_library,
+        library_lns_seconds=library_lns_seconds,
+        library_learn=library_learn,
+        library_threads=library_threads,
         jump_gap_share=jump_gap_share,
         dual_fix_seconds=dual_fix_seconds,
         dual_fix_rate=dual_fix_rate,
@@ -27704,6 +27989,7 @@ def _solve_model(model, presolve, precision, highs_options, feasibility_toleranc
                         mip.maximise,
                         mip.implied,
                     )
+                    mip.col_names = model.col_names
         else:
             mip = from_highs(model, highs_options=highs_options)
         return _BranchAndBound(mip, **settings).run()

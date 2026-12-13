@@ -1,0 +1,77 @@
+{
+ "version": 1,
+ "specs": [
+  {
+   "spec": {
+    "kind": "window",
+    "dim": "time",
+    "width_frac": 0.2
+   },
+   "note": "a window on the detected time-like dimension (rows linking t and t+1): rmine periods, lot-sizing periods, bab3 slots"
+  },
+  {
+   "spec": {
+    "kind": "window",
+    "arity": 2,
+    "dim_rank": 1,
+    "width_frac": 0.2
+   },
+   "note": "rmine: a window of periods (the shorter index) for every block; bab3 W72/96 on the slot index"
+  },
+  {
+   "spec": {
+    "kind": "window",
+    "arity": 1,
+    "dim_rank": 0,
+    "width_frac": 0.05
+   },
+   "note": "a contiguous run of one index (also the column-order fallback)"
+  },
+  {
+   "spec": {
+    "kind": "band",
+    "arity": 2,
+    "dims_rank": [
+     0,
+     1
+    ],
+    "k_frac": 0.1,
+    "width_frac": 0.3
+   },
+   "note": "rmine: a few regions/blocks across a window of periods"
+  },
+  {
+   "spec": {
+    "kind": "block",
+    "arity": 2,
+    "dim_rank": 0,
+    "k_frac": 0.15
+   },
+   "note": "bab3: 3 of 21 crews; any few values of the largest index"
+  },
+  {
+   "spec": {
+    "kind": "block",
+    "arity": 2,
+    "dim_rank": 1,
+    "k_frac": 0.15,
+    "coupled": true
+   },
+   "note": "allcolor: 1-3 packs free with the store columns they touch"
+  },
+  {
+   "spec": {
+    "kind": "rows",
+    "k": 3
+   },
+   "note": "the integers of a few random rows (a crew's assignment row, a store's demand)"
+  },
+  {
+   "spec": {
+    "kind": "changed",
+    "radius": 2
+   },
+   "note": "around where the last two incumbents differ"
+  }
+ ]
+}

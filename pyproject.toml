@@ -79,5 +79,9 @@ Changelog = "https://github.com/BrendanVR/Jaddle/blob/main/CHANGELOG.md"
 [tool.setuptools.packages.find]
 include = ["jaddle*"]
 
+# The learned LNS library's seed specs (jaddle_lns).
+[tool.setuptools.package-data]
+jaddle = ["data/*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

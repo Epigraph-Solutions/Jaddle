@@ -1,2 +1,3 @@
 include csrc/dejavu_shim.cpp
 recursive-include csrc/dejavu *.h LICENSE VERSION.txt
+include jaddle/data/*.json

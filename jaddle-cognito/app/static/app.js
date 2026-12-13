@@ -209,6 +209,11 @@ function renderTree(s) {
     ["Incumbent queue", iq.received !== undefined ? `${iq.received} received · ${iq.accepted} accepted · ${iq.rejected} rejected` : "—"],
     ["Cut queue", s.cut_queue && s.cut_queue.received !== undefined ? `${s.cut_queue.received} received · ${s.cut_queue.accepted} accepted · ${s.cut_queue.rejected} rejected · ${s.cut_queue.cut_off_incumbent} cut off the incumbent` : "—"],
     ["Node queue", nq.published !== undefined ? `${nq.published} published · ${nq.applied} applied · ${nq.nodes_pruned} pruned · ${nq.stale} stale` : "—"],
+    ["LNS library", (s.library_lns || []).length ? (() => {
+      const arms = s.library_lns, calls = arms.reduce((a, r) => a + r.calls, 0), finds = arms.reduce((a, r) => a + r.finds, 0);
+      const best = arms[0];
+      return `${calls} jobs · ${finds} finds` + (best && best.finds ? ` · best: ${best.label} (${best.finds} finds)` : "");
+    })() : "off"],
     ["Settings applied", (s.settings_applied || []).length ? (s.settings_applied || []).slice(-4).map((a) => `${a[1]}: ${a[2]}→${a[3]} @${fmtDur(+a[0])}`).join("; ") : "none"],
   ];
   $("tree-facts").replaceChildren(...rows.flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })]));
