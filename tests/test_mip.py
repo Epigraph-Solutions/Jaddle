@@ -1108,7 +1108,7 @@ def test_cuts_strengthen_the_root(monkeypatch):
     assert with_cuts["cuts"]["mir"] + with_cuts["cuts"]["flowcover"] > 0
     assert without["cuts"] == {
         "gomory": 0, "cover": 0, "gubcover": 0, "mir": 0, "flowcover": 0, "clique": 0,
-        "zerohalf": 0, "impliedbound": 0, "objective": 0, "approxgomory": 0,
+        "zerohalf": 0, "impliedbound": 0, "objective": 0, "approxgomory": 0, "library": 0,
     }
     assert without["root_bound_before_cuts"] is None
     # The cuts close part of the root gap and the tree is no larger.
