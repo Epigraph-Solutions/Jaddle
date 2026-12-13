@@ -30,6 +30,7 @@ The file-based bridge in it lets your own processes do five things without touch
   - A long-frozen bound held by one node is a problem to diagnose, not wait out.
   - A small `device_wait_share` with an idle GPU means the host is the bottleneck.
 - Change live settings through `inbox/set`. A setting that isn't live needs a restart from the checkpoint: stop with SIGINT, wait for `DONE`, then rerun with `"<checkpoint>.npz"` as the first argument and `{"cuts": false, ...}`. The checkpoint already holds the cut rows, so `cuts=False` skips minutes of root cut rounds. Measure nodes/s and the bound's rise before and after every change.
+- **Cut templates** (`jaddle.jaddle_cuts_lib`, on in the seed; `status.json` → `cut_library`). They say which rows to add up before Jaddle's c-MIR and cover separators run (`window_sum` over the time-like index, `index_sum` over one index value) or look for precedence-constrained knapsack covers (`induced_cover`). Their cuts are valid by construction, so unlike `CutQueue` cuts they need no trust. When a hand-derived cut family works and is a sum of model rows followed by c-MIR or a cover, save it as a template with `jaddle_cuts_lib.save_template(spec, origin="<instance>", note=..., model=MODEL)`. A cut that needs a new proof stays a `CutQueue` cut: report it as a candidate new template kind.
 - Use the `NodeQueue` for exact sub-proofs. Take a node from `nodes/`, solve its box with HiGHS (or your own exact method), and claim only what is proven: HiGHS's `mip_dual_bound`, or its optimum when it reports `kOptimal`. Jaddle trusts claims without checking. `NodeQueue(hold_seconds=...)` keeps Jaddle from splitting nodes while you work on them.
 
 ## 5. Finish
@@ -132,6 +133,7 @@ settings = dict(
     node_precision="float64",
     feed_highs=True,
     lns_library=True,  # ~/.jaddle/lns_library.json plus the shipped seed specs
+    cut_library=True,  # ~/.jaddle/cut_library.json: structure-driven cut templates
     batch_size=16,
     exact_nodes=0,  # see the notes: measure before turning the exact lane on
     aggregate_integers=True,

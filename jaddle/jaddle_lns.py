@@ -587,25 +587,36 @@ class Library:
     The user's entries override seeds with the same id. ``seed=False``
     leaves the seeds out."""
 
+    # Subclasses (``jaddle_cuts_lib.CutLibrary``) set their own seed file,
+    # default path and spec check.
+    SEED_PATH = _SEED_PATH
+
+    @staticmethod
+    def default_path():
+        return default_path()
+
+    @staticmethod
+    def validate_spec(spec):
+        return validate(spec)
+
     def __init__(self, path=None, seed=True):
-        self.path = path or default_path()
+        self.path = path or self.default_path()
         self.entries = {}
         self._lock = threading.Lock()
-        if seed and os.path.exists(_SEED_PATH):
-            for e in self._read(_SEED_PATH):
+        if seed and os.path.exists(self.SEED_PATH):
+            for e in self._read(self.SEED_PATH):
                 e.setdefault("origin", "seed")
                 self.entries[e["id"]] = e
         if os.path.exists(self.path):
             for e in self._read(self.path):
                 self.entries[e["id"]] = e
 
-    @staticmethod
-    def _read(path):
+    def _read(self, path):
         with open(path) as fh:
             data = json.load(fh)
         out = []
         for e in data.get("specs", []):
-            spec = validate(dict(e["spec"]))
+            spec = self.validate_spec(dict(e["spec"]))
             e = dict(e, spec=spec, id=e.get("id") or spec_id(spec))
             e.setdefault("stats", {})
             out.append(e)
@@ -617,7 +628,7 @@ class Library:
     def add(self, spec, origin=None, note=None, stats=None):
         """Add (or update) ``spec``; returns its id. Not written until
         ``save``."""
-        spec = validate(dict(spec))
+        spec = self.validate_spec(dict(spec))
         sid = spec_id(spec)
         with self._lock:
             e = self.entries.get(sid) or {"id": sid, "spec": spec, "stats": {}}

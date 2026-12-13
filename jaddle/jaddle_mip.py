@@ -12499,6 +12499,9 @@ class _BranchAndBound:
         library_lns_seconds=10.0,
         library_learn=True,
         library_threads=4,
+        cut_library=None,
+        cut_library_templates=3,
+        cut_library_learn=True,
         jump_gap_share=0.0,
         dual_fix_seconds=0.0,
         dual_fix_rate=0.7,
@@ -13438,6 +13441,16 @@ class _BranchAndBound:
                 self.library = self.library_bandit = None
         if self.library is None:
             self.library_seconds = 0.0
+        # Learned cut templates (``cut_library``, ``jaddle_cuts_lib``): built
+        # at the first cut round from the searched rows and the model's
+        # column names, kept per column count (a restart rebuilds them).
+        self.cut_library_option = cut_library
+        self.cut_library_k = int(cut_library_templates or 0)
+        self.cut_library_learn = bool(cut_library_learn)
+        self.cut_library_names = getattr(mip, "col_names", None)
+        self.cut_templates = None
+        self.cut_templates_failed = False
+        self._cut_library_lock = threading.Lock()
         # Its own lane (``library_threads``; 0: turns on the sub-MIP lane).
         self.library_lane = (
             _LibraryLane(library_threads)
@@ -18270,6 +18283,10 @@ class _BranchAndBound:
                         None if self.library_bandit is None
                         else self.library_bandit.stats()[:8]
                     ),
+                    "cut_library": (
+                        None if self.cut_templates is None
+                        else self.cut_templates.bandit.stats()[:8]
+                    ),
                 }
             )
         finally:
@@ -18684,6 +18701,11 @@ class _BranchAndBound:
                     "objective",
                     "impliedbound",
                 )
+            }
+            | {
+                "library": sum(
+                    str(cut["family"]).startswith("lib:") for cut in self.cut_list
+                )
             },
             "root_bound_before_cuts": (
                 None
@@ -18736,6 +18758,7 @@ class _BranchAndBound:
             "local_branching_empty": self.local_branching_empty,
             "product_lns": self.product_stats(),
             "library_lns": (self.library_save(), self.library_stats())[1],
+            "cut_library": self.cut_library_stats(),
             "submip_lane_seconds": self.submip_lane_seconds,
             "objective_levels": self.level_stats(),
             "exact_cut_rounds": self.exact_cut_stats,
@@ -19233,6 +19256,7 @@ class _BranchAndBound:
             for separator in separators:
                 candidates += separator(x)
             candidates += self.zero_half(x, lower, upper, 2 * self.max_cuts_per_round)
+            candidates += self.cut_library_cuts(x, lower, upper)
             inout = self.inout_candidates(
                 separators, x, lower, upper, 2 * self.max_cuts_per_round
             )
@@ -19297,6 +19321,9 @@ class _BranchAndBound:
             self.age_cuts(result["solution"])
             new_bound, new_rigorous = self.lp_bound(result["solution"], lower, upper, result)
             self.raise_root_proven(new_bound, new_rigorous)
+            self.credit_cut_library(
+                bound, new_bound, np.asarray(result["solution"].dual_ineq)[base_m:]
+            )
             bound = max(bound, new_bound)
             history.append(bound)
             # The root's bound (the global one until it is evaluated), and
@@ -19458,6 +19485,7 @@ class _BranchAndBound:
             for separator in separators:
                 candidates += separator(x)
             candidates += self.zero_half(x, lower, upper, 2 * self.max_cuts_per_round)
+            candidates += self.cut_library_cuts(x, lower, upper)
             inout = self.inout_candidates(
                 separators, x, lower, upper, 2 * self.max_cuts_per_round
             )
@@ -19509,6 +19537,7 @@ class _BranchAndBound:
                 # below bounds it (an infeasible LP's bound passes the cutoff).
                 break
             self.age_cuts_at(solved[0], solved[2][base_m:])
+            self.credit_cut_library(history[-1], solved[3], np.asarray(solved[2])[base_m:])
             A_rows, b_rows, value = rows_and_bound(solved)
             raise_root_bound(value)
             if self.root_closed():
@@ -20478,6 +20507,7 @@ class _BranchAndBound:
         per_point = self.max_tree_cuts_per_round
         candidates = self.node_separated(x)
         candidates += self.zero_half(x, lower, upper, 2 * per_point, mip=mip)
+        candidates += self.cut_library_cuts(x, lower, upper, learn=False)
         candidates = [c for c in candidates if c[1].size <= self.tree_cut_max_nnz]
         candidates = self.postprocess_cuts(candidates, lower, upper)
         candidates = _unique_cuts(candidates)
@@ -21405,6 +21435,68 @@ class _BranchAndBound:
         self.product_misses += 1
         if self.product_misses >= _PRODUCT_PATIENCE:
             self.product_queue = []
+
+    def cut_library_cuts(self, x, lower, upper, learn=True):
+        """Cuts from ``k`` cut templates (``cut_library``) at ``x``, built
+        on first use. Root rounds (``learn``) keep the round's arms for
+        ``credit_cut_library``; tree rounds release them."""
+        if self.cut_library_option is None or not self.cut_library_k or self.cut_templates_failed:
+            return []
+        with self._cut_library_lock:
+            held = self.cut_templates
+            if held is None or held.n != self.base.num_variables:
+                from jaddle import jaddle_cuts_lib
+
+                if held is not None and self.cut_library_learn:
+                    held.save()
+                names = self.cut_library_names
+                if names is not None and len(names) != self.base.num_variables:
+                    names = None
+                try:
+                    held = self.cut_templates = jaddle_cuts_lib.CutTemplates(
+                        self.base, names, self.cut_library_option,
+                        self.root_lower if getattr(self, "root_lower", None) is not None else lower,
+                        self.root_upper if getattr(self, "root_upper", None) is not None else upper,
+                        k=self.cut_library_k,
+                    )
+                except Exception as error:
+                    self.cut_templates_failed = True
+                    if self.verbose:
+                        print(f"cut_library: off ({error!r})")
+                    return []
+            if not held.active():
+                return []
+            return held.separate(x, lower, upper, learn=learn)
+
+    def credit_cut_library(self, before, after, cut_duals):
+        """After a root round's re-solve: credit the round's templates with
+        the bound's relative rise, shared by their cuts' duals."""
+        held = self.cut_templates
+        if held is None or not held.round:
+            return
+        with self._cut_library_lock:
+            gain = 0.0
+            if np.isfinite(before) and np.isfinite(after):
+                gain = (float(after) - float(before)) / max(1.0, abs(float(before)))
+            families = [cut["family"] for cut in self.cut_list]
+            duals = np.asarray(cut_duals, np.float64)[: len(families)]
+            held.credit(gain, families[: duals.size], duals)
+
+    def cut_library_stats(self):
+        """The cut templates' counts for the result (``None``: off); saves
+        them to the library with ``cut_library_learn``."""
+        held = self.cut_templates
+        if held is None:
+            return None
+        with self._cut_library_lock:
+            held.release_round()
+            if self.cut_library_learn and not getattr(self, "cut_library_saved", False):
+                self.cut_library_saved = True
+                try:
+                    held.save()
+                except OSError as error:
+                    print(f"cut_library: not saved ({error})")
+            return held.stats()
 
     def library_lns(self):
         """Learned LNS on the sub-MIP lane (``lns_library``,
@@ -26142,6 +26234,9 @@ def solve(
     library_lns_seconds=10,
     library_learn=True,
     library_threads=4,
+    cut_library=None,
+    cut_library_templates=3,
+    cut_library_learn=True,
     jump_gap_share=0.0,
     dual_fix_seconds=20,
     dual_fix_rate=0.7,
@@ -27077,6 +27172,20 @@ def solve(
       lane instead, taking every other turn with RINS and the others.
       Result: ``library_lns`` (``None``: off), with ``arms``, the
       ``structure`` found, ``threads`` and ``lane_seconds``.
+    * **Learned cut library** (``cut_library``: a path, ``True`` for
+      ``~/.jaddle/cut_library.json``, or a ``jaddle_cuts_lib.CutLibrary``;
+      default ``None``: off). Templates that say which rows to add up
+      before c-MIR and lifted covers run on the sum (``window_sum`` over a
+      time-like index, ``index_sum`` over one index value) or which
+      precedence-constrained knapsack covers to look for
+      (``induced_cover``); every cut is valid by construction, never
+      learned. ``cut_library_templates`` (default 3) are sampled each root
+      round and tree separation, without replacement, from the contextual
+      bandit; root rounds credit them with the bound's rise shared by their
+      cuts' duals. Their cuts are family ``"lib:<id>:<arm>"``. With
+      ``cut_library_learn`` the stats go to the library at the end.
+      Result: ``cut_library`` (``None``: off), with ``arms``, ``context``
+      and ``features``.
     * **Proximity search** (``proximity_seconds``, default 20 s a call;
       ``0``: off; needs ``submip_solver="highs"``), as Fischetti and
       Monaci's. HiGHS searches the whole base box with the objective as a
@@ -27924,6 +28033,9 @@ def solve(
         library_lns_seconds=library_lns_seconds,
         library_learn=library_learn,
         library_threads=library_threads,
+        cut_library=cut_library,
+        cut_library_templates=cut_library_templates,
+        cut_library_learn=cut_library_learn,
         jump_gap_share=jump_gap_share,
         dual_fix_seconds=dual_fix_seconds,
         dual_fix_rate=dual_fix_rate,

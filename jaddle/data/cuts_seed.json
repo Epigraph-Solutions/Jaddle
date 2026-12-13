@@ -1,0 +1,15 @@
+{
+ "version": 1,
+ "specs": [
+  {"spec": {"kind": "window_sum", "width_frac": 0.2},
+   "note": "rows of one class summed over a window of the time-like index: multi-period capacities (rmine), stock balances ((l,S)-like MIR)"},
+  {"spec": {"kind": "window_sum", "width_frac": 0.5},
+   "note": "wider windows of the same"},
+  {"spec": {"kind": "index_sum", "dim_rank": 0},
+   "note": "rows sharing a value of the largest constant index summed (one block, one crew, one store)"},
+  {"spec": {"kind": "index_sum", "dim_rank": 1},
+   "note": "the same over the second index"},
+  {"spec": {"kind": "induced_cover", "depth": 3},
+   "note": "precedence-constrained knapsack covers: items plus what they imply overfill the row"}
+ ]
+}

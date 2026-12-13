@@ -23,6 +23,20 @@
   that dimension with `"dim": "time"`; rmine11's period index is found
   this way. The seed specs ship in `jaddle/data/lns_seed.json`. The user's
   library lives at `~/.jaddle/lns_library.json` (`JADDLE_LNS_LIBRARY`).
+- Learned cut library (`jaddle.jaddle_cuts_lib`): templates that say
+  where to look for cuts, never the cuts themselves. `window_sum` adds up
+  the rows of one class over a window of the time-like index, and
+  `index_sum` the rows sharing one index value, before c-MIR and lifted
+  covers run on the sum. `induced_cover` gives precedence-constrained
+  knapsack covers. Every cut is valid by construction. The same contextual
+  bandit and library file format as the LNS library
+  (`~/.jaddle/cut_library.json`, `JADDLE_CUT_LIBRARY`, seed
+  `jaddle/data/cuts_seed.json`); root rounds credit templates with the
+  bound's rise, shared by their cuts' duals.
+- `jm.solve(cut_library=..., cut_library_templates=3, cut_library_learn=True)`:
+  templates sampled each root round (PDHG and HiGHS loops) and in tree
+  separation; cuts are family `lib:<id>:<arm>`, counted under
+  `cuts["library"]`; the result and status report `cut_library`.
 - `jm.solve(lns_library=..., library_lns_seconds=10, library_learn=True)`:
   library jobs on their own lane of `library_threads` threads (default 4,
   one single-threaded HiGHS each; `0` shares the sub-MIP lane, taking

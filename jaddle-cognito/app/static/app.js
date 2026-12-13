@@ -214,6 +214,11 @@ function renderTree(s) {
       const best = arms[0];
       return `${calls} jobs · ${finds} finds` + (best && best.finds ? ` · best: ${best.label} (${best.finds} finds)` : "");
     })() : "off"],
+    ["Cut library", (s.cut_library || []).length ? (() => {
+      const arms = s.cut_library, calls = arms.reduce((a, r) => a + r.calls, 0), finds = arms.reduce((a, r) => a + r.finds, 0);
+      const best = arms[0];
+      return `${calls} template rounds · ${finds} credited` + (best && best.finds ? ` · best: ${best.label}` : "");
+    })() : "off"],
     ["Settings applied", (s.settings_applied || []).length ? (s.settings_applied || []).slice(-4).map((a) => `${a[1]}: ${a[2]}→${a[3]} @${fmtDur(+a[0])}`).join("; ") : "none"],
   ];
   $("tree-facts").replaceChildren(...rows.flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })]));
