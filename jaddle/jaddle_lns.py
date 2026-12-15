@@ -781,6 +781,20 @@ class Bandit:
         if gain_rel > 0:
             self.best_rate = max(self.best_rate, gain_rel / max(seconds, 1e-6))
 
+    def decay(self, gamma):
+        """Scale every arm's calls, gain and seconds by ``gamma`` (discounted
+        UCB, for rewards that drift: ``jaddle_nodesel``'s policies). An arm
+        once pulled keeps a positive count, so it never scores as untried
+        again. ``gamma`` 1 changes nothing."""
+        gamma = float(gamma)
+        if gamma == 1.0:
+            return
+        for a in self.arms:
+            if a.calls:
+                a.calls *= gamma
+                a.gain *= gamma
+                a.seconds *= gamma
+
     def stats(self):
         return [a.stats() for a in sorted(self.arms, key=lambda a: -a.gain)]
 

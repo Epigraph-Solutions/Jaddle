@@ -16,6 +16,23 @@
 
 ### Added
 
+- Learned node selection (`jaddle.jaddle_nodesel`,
+  `solve(node_policy=True)`; off by default). A contextual bandit (the LNS
+  library's discounted UCB) picks a node-selection policy every
+  `node_policy_epoch` seconds (default 30, and 50 nodes) of the tree after
+  the first incumbent. A policy sets `plunge_depth` and `plunge_gap`, the
+  share of node picks taken by lowest estimate instead of lowest bound
+  (`estimate_share`, as in SCIP's best-estimate interleaving), and the
+  second heap key among equal bounds (`tie`: estimate or depth). An
+  epoch's reward is the share of its starting gap that the tree closed per
+  second: the rise of its own open bound plus incumbent drops by points
+  the tree found, never HiGHS's, the LNS lanes' or the user's. Policies
+  only reorder nodes, so bounds and pruning stay exact. Eight seed
+  policies (`jaddle/data/nodesel_seed.json`); per-context win rates are
+  saved to `~/.jaddle/node_policy_library.json`
+  (`JADDLE_NODE_POLICY_LIBRARY`) with `node_policy_learn`, and used as
+  later runs' priors. Result and status: `node_policy`.
+  `jaddle_lns.Bandit.decay` is new.
 - Structure detector (`jaddle.jaddle_detect.detect`), in the manner of
   GCG: detectors propose bordered block-diagonal forms (connected
   components; long rows over a sweep of length quantiles; row classes by

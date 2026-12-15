@@ -17,6 +17,9 @@ import tempfile  # noqa: E402
 _LIBRARIES = tempfile.mkdtemp(prefix="jaddle-test-libraries-")
 os.environ.setdefault("JADDLE_LNS_LIBRARY", os.path.join(_LIBRARIES, "lns_library.json"))
 os.environ.setdefault("JADDLE_CUT_LIBRARY", os.path.join(_LIBRARIES, "cut_library.json"))
+os.environ.setdefault(
+    "JADDLE_NODE_POLICY_LIBRARY", os.path.join(_LIBRARIES, "node_policy_library.json")
+)
 
 import jaddle.jaddle_optimisers as jo  # noqa: E402
 

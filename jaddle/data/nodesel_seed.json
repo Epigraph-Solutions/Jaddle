@@ -1,0 +1,85 @@
+{
+ "version": 1,
+ "specs": [
+  {
+   "spec": {
+    "kind": "nodesel",
+    "plunge_depth": 2,
+    "plunge_gap": 0.25,
+    "estimate_share": 0.0,
+    "tie": "estimate"
+   },
+   "note": "the search's defaults: short plunges, best bound"
+  },
+  {
+   "spec": {
+    "kind": "nodesel",
+    "plunge_depth": 0,
+    "plunge_gap": 0.25,
+    "estimate_share": 0.0,
+    "tie": "estimate"
+   },
+   "note": "pure best bound: no plunges (thick frontiers, rmine)"
+  },
+  {
+   "spec": {
+    "kind": "nodesel",
+    "plunge_depth": 6,
+    "plunge_gap": 0.5,
+    "estimate_share": 0.0,
+    "tie": "estimate"
+   },
+   "note": "deep plunges: more leaves and incumbents from each best-bound node"
+  },
+  {
+   "spec": {
+    "kind": "nodesel",
+    "plunge_depth": 2,
+    "plunge_gap": 0.25,
+    "estimate_share": 0.25,
+    "tie": "estimate"
+   },
+   "note": "a quarter of the picks by lowest estimate (SCIP's best-estimate interleaving)"
+  },
+  {
+   "spec": {
+    "kind": "nodesel",
+    "plunge_depth": 6,
+    "plunge_gap": 0.6,
+    "estimate_share": 0.125,
+    "tie": "estimate"
+   },
+   "note": "deep plunges with some estimate picks: primal-limited models (bab3)"
+  },
+  {
+   "spec": {
+    "kind": "nodesel",
+    "plunge_depth": 1,
+    "plunge_gap": 0.1,
+    "estimate_share": 0.0,
+    "tie": "estimate"
+   },
+   "note": "tight: one plunge step, and only near the best bound"
+  },
+  {
+   "spec": {
+    "kind": "nodesel",
+    "plunge_depth": 4,
+    "plunge_gap": 0.25,
+    "estimate_share": 0.5,
+    "tie": "depth"
+   },
+   "note": "half the picks by estimate, ties to the deeper node"
+  },
+  {
+   "spec": {
+    "kind": "nodesel",
+    "plunge_depth": 2,
+    "plunge_gap": 0.25,
+    "estimate_share": 0.0,
+    "tie": "depth"
+   },
+   "note": "the defaults with ties to the deeper node"
+  }
+ ]
+}

@@ -12523,6 +12523,10 @@ class _BranchAndBound:
         cut_library=None,
         cut_library_templates=3,
         cut_library_learn=True,
+        node_policy=None,
+        node_policy_epoch=30.0,
+        node_policy_learn=True,
+        node_policy_discount=0.9,
         jump_gap_share=0.0,
         dual_fix_seconds=0.0,
         dual_fix_rate=0.7,
@@ -13490,6 +13494,48 @@ class _BranchAndBound:
         self.cut_templates = None
         self.cut_templates_failed = False
         self._cut_library_lock = threading.Lock()
+        # Learned node selection (``node_policy``, ``jaddle_nodesel``): the
+        # bandit over node-selection policies, and the knobs a policy sets
+        # beside ``plunge_depth`` and ``plunge_gap``: the share of node
+        # picks by lowest estimate (with the credit carried between picks,
+        # and the picks a batch launch took off the heap and has not handed
+        # out yet), and the second key among equal bounds.
+        self.node_policy = None
+        self.estimate_share = 0.0
+        self.estimate_credit = 0.0
+        self.estimate_buffer = []
+        self.estimate_picks = 0
+        self.node_tie = "estimate"
+        if node_policy is not None and node_policy is not False:
+            if node_selection != "hybrid":
+                raise ValueError(
+                    "node_policy needs node_selection='hybrid', "
+                    f"not {node_selection!r}"
+                )
+            from jaddle import jaddle_lns, jaddle_nodesel
+
+            library = (
+                node_policy
+                if isinstance(node_policy, jaddle_nodesel.NodePolicyLibrary)
+                else jaddle_nodesel.NodePolicyLibrary(
+                    None if node_policy is True else node_policy
+                )
+            )
+            structure = self.library_structure
+            if structure is None:
+                try:
+                    structure = jaddle_lns.name_structure(mip)
+                except Exception:  # no usable names: global stats only
+                    structure = None
+            self.node_policy = jaddle_nodesel.NodePolicy(
+                library,
+                structure,
+                epoch=float(node_policy_epoch),
+                discount=float(node_policy_discount),
+                learn=node_policy_learn,
+            )
+            if not self.node_policy.bandit.arms:
+                self.node_policy = None
         # Its own lane (``library_threads``; 0: turns on the sub-MIP lane).
         self.library_lane = (
             _LibraryLane(library_threads)
@@ -14631,6 +14677,21 @@ class _BranchAndBound:
         without HiGHS's (``feed_highs``) or the incumbent's cap. The global
         bound is this one raised by HiGHS's and capped by the incumbent.
         ``park_tree`` compares it with HiGHS's."""
+        bound = self.open_bound()
+        # The rounds before a restart bounded every solution below the
+        # cutoff, and the restarted root box keeps all of them.
+        bound = max(bound, self.bound_floor)
+        # The Lagrangian bound over the whole box (``lagrange_bound``).
+        bound = max(bound, self.lagrange_floor)
+        # Every solution is in an objective level not yet shown empty
+        # (``objective_levels``).
+        return max(bound, self.level_floor())
+
+    def open_bound(self):
+        """The tree's own bound: its open regions' (nodes, batches, the
+        root's rounds) and the regions it closed, without the floors of the
+        restart, the Lagrangian lane or the objective levels
+        (``frontier_bound`` adds them). What ``node_policy`` rewards."""
 
         # A node's rigorous bound (``proven``) can pass its pruning bound
         # (a strong-branching or exact LP proved more than its own LP did):
@@ -14655,17 +14716,9 @@ class _BranchAndBound:
             bound,
             min((node_bound(node) for node in self.pipeline_nodes()), default=np.inf),
         )
-        bound = min(
+        return min(
             bound, self.closed_floor, max(self.active_bound, self.active_proven)
         )
-        # The rounds before a restart bounded every solution below the
-        # cutoff, and the restarted root box keeps all of them.
-        bound = max(bound, self.bound_floor)
-        # The Lagrangian bound over the whole box (``lagrange_bound``).
-        bound = max(bound, self.lagrange_floor)
-        # Every solution is in an objective level not yet shown empty
-        # (``objective_levels``).
-        return max(bound, self.level_floor())
 
     def highs_floor(self):
         """The best outside dual bound (``feed_highs``, ``feed_scip``),
@@ -14922,6 +14975,8 @@ class _BranchAndBound:
         # on CMS750_4 hundreds of open nodes sit at each level) go by the
         # lower estimate (``_Node.estimate``), then to the deeper node.
         estimate = node.bound if node.estimate is None else node.estimate
+        if self.node_tie == "depth":  # (``node_policy``)
+            return (node.bound, -node.depth, estimate, order)
         return (node.bound, estimate, -node.depth, order)
 
     def push(self, node):
@@ -15053,6 +15108,54 @@ class _BranchAndBound:
     def rekey(self):
         self.open = [(self.key(n, o), o, n) for _, o, n in self.open]
         heapq.heapify(self.open)
+
+    def node_policy_tick(self):
+        """The node policy bandit's step (``node_policy``,
+        ``jaddle_nodesel.NodePolicy.tick``): epochs run while a policy has
+        effect (best-bound search with an incumbent or a cutoff, no memory
+        pressure, the tree not parked); a new policy is applied at once."""
+        paused = (
+            self.diving()
+            or self.memory_pressure
+            or self.parked
+            or (self.incumbent is None and not np.isfinite(self.cutoff()))
+        )
+        spec = self.node_policy.tick(
+            time.time(), self.nodes, self.open_bound, self.cutoff(), paused
+        )
+        if spec is not None:
+            self.apply_node_policy(spec)
+
+    def apply_node_policy(self, spec):
+        """Run the search under a node policy spec (``jaddle_nodesel``):
+        its plunge depth and gap, estimate share and tie key (the heap is
+        rekeyed when that changes)."""
+        self.plunge_depth = int(spec["plunge_depth"])
+        self.plunge_gap = float(spec["plunge_gap"])
+        self.estimate_share = float(spec["estimate_share"])
+        tie = spec["tie"]
+        if tie != self.node_tie:
+            self.node_tie = tie
+            self.rekey()
+        if self.verbose:
+            print(f"node_policy: {self.node_policy.arm.label}", flush=True)
+
+    def node_policy_stats(self):
+        """The node policy's counts for the result and status (``None``:
+        off)."""
+        if self.node_policy is None:
+            return None
+        return dict(self.node_policy.stats(), estimate_picks=self.estimate_picks)
+
+    def node_policy_save(self):
+        """Write the run's node policy stats to its library
+        (``node_policy_learn``), once."""
+        if self.node_policy is None:
+            return
+        try:
+            self.node_policy.save()
+        except OSError as error:
+            print(f"node_policy: not saved ({error})")
 
     def open_nodes(self):
         nodes = [entry[2] for entry in self.open]
@@ -16435,6 +16538,11 @@ class _BranchAndBound:
         ):
             return True
         switch = self.incumbent is None
+        if self.node_policy is not None and not switch:
+            from jaddle.jaddle_nodesel import TREE_SOURCES
+
+            if source in TREE_SOURCES:
+                self.node_policy.credit_primal(self.incumbent[0] - value)
         self.incumbent = (value, candidate)
         for feed in self.feeds:
             if source != feed.source:
@@ -18366,6 +18474,7 @@ class _BranchAndBound:
                         None if self.cut_templates is None
                         else self.cut_templates.bandit.stats()[:8]
                     ),
+                    "node_policy": self.node_policy_stats(),
                 }
             )
         finally:
@@ -18838,6 +18947,7 @@ class _BranchAndBound:
             "product_lns": self.product_stats(),
             "library_lns": (self.library_save(), self.library_stats())[1],
             "cut_library": self.cut_library_stats(),
+            "node_policy": (self.node_policy_save(), self.node_policy_stats())[1],
             "submip_lane_seconds": self.submip_lane_seconds,
             "objective_levels": self.level_stats(),
             "exact_cut_rounds": self.exact_cut_stats,
@@ -23436,15 +23546,77 @@ class _BranchAndBound:
         """The next node to solve: the pending plunge child, or else the top
         of the heap (which starts a new plunge). With exact plunges
         (``exact_plunges``) the plunge child is theirs: the batches take the
-        heap's top."""
+        heap's top. With ``estimate_share`` (``node_policy``) a share of
+        the picks off the heap is by lowest estimate instead
+        (``take_estimate``): a batch launch takes its picks first
+        (``launch_next``), a serial step one every ``1 / share``."""
         if self.plunge_node is not None and not self.exact_plunges_on():
             node, self.plunge_node = self.plunge_node, None
             self.in_transit.append(node)
             return node
-        _, _, node = heapq.heappop(self.open)
         self.plunge_left = self.plunge_depth
+        if not self.estimate_buffer and self.batch_size <= 1 and self.estimate_on():
+            from jaddle.jaddle_nodesel import estimate_quota
+
+            picks, self.estimate_credit = estimate_quota(
+                self.estimate_share, 1, self.estimate_credit
+            )
+            self.take_estimate(picks)
+        if self.estimate_buffer:
+            # Off the heap and in ``in_transit`` already (``take_estimate``).
+            return self.estimate_buffer.pop()[2]
+        _, _, node = heapq.heappop(self.open)
         self.in_transit.append(node)
         return node
+
+    def estimate_on(self):
+        """Whether node picks by lowest estimate (``estimate_share``) are on:
+        best-bound search, not the depth-first phases (``diving``, memory
+        pressure), with more than one open node."""
+        return (
+            self.estimate_share > 0.0
+            and len(self.open) > 1
+            and not self.diving()
+            and not self.memory_pressure
+        )
+
+    def take_estimate(self, k):
+        """Take the ``k`` open nodes of lowest estimate (``_Node.estimate``,
+        the bound plus the pseudocost gains of rounding the parent's
+        fractional integers; nodes at the cutoff last) off the heap, into
+        ``in_transit`` (so the bounds still count them) and
+        ``estimate_buffer``, lowest last, for ``next_node`` to hand out.
+        One rebuild of the heap for all ``k``."""
+        if k <= 0 or not self.open:
+            return
+        cutoff = self.cutoff()
+
+        def by_estimate(entry):
+            node = entry[2]
+            estimate = node.bound if node.estimate is None else node.estimate
+            return (node.bound >= cutoff, estimate, node.bound)
+
+        picked = heapq.nsmallest(k, self.open, key=by_estimate)
+        taken = {id(entry[2]) for entry in picked}
+        self.open = [entry for entry in self.open if id(entry[2]) not in taken]
+        heapq.heapify(self.open)
+        picked.reverse()
+        self.estimate_buffer = picked
+        self.in_transit.extend(entry[2] for entry in picked)
+        self.estimate_picks += len(picked)
+
+    def return_estimate(self):
+        """Put back on the heap the estimate picks a batch launch did not
+        hand out (``take_estimate``), rekeyed: the key may have changed
+        since (a new incumbent, memory pressure)."""
+        buffer, self.estimate_buffer = self.estimate_buffer, []
+        if not buffer:
+            return
+        back = {id(entry[2]) for entry in buffer}
+        self.in_transit = [node for node in self.in_transit if id(node) not in back]
+        self.estimate_picks -= len(buffer)
+        for _, order, node in buffer:
+            heapq.heappush(self.open, (self.key(node, order), order, node))
 
     def node_batch(
         self, lp_lower, lp_upper, warm_starts, max_epochs=None, steps=None, lp=None
@@ -24531,7 +24703,49 @@ class _BranchAndBound:
                 members.append(node)
                 boxes.append(box)
         plunge_child = self.plunge_node is not None and not self.exact_plunges_on()
-        while len(members) < self.batch_size and (self.open or plunge_child):
+        if self.estimate_on():
+            from jaddle.jaddle_nodesel import estimate_quota
+
+            picks, self.estimate_credit = estimate_quota(
+                self.estimate_share,
+                self.batch_size - len(members) - plunge_child,
+                self.estimate_credit,
+            )
+            self.take_estimate(picks)
+        try:
+            self.fill_batch(members, boxes, plunge_child, in_flight, band_top, edge_high)
+        finally:
+            self.return_estimate()
+        if not members:
+            return None
+        warms = [self.fit_warm(node) for node in members]
+        handle = self.launch_batch(
+            boxes,
+            [warm[0] for warm in warms],
+            [warm[1] for warm in warms],
+            min(self.batch_epochs, self.node_max_epochs),
+            self.batch_size,
+        )
+        self.batches += 1
+        return dict(
+            members=members,
+            boxes=boxes,
+            handle=handle,
+            version=self.cut_version,
+            launched=now,
+            # The band its members are screened against (``promote_to_lane``).
+            band=(band_top, edge_low),
+        )
+
+    def fill_batch(self, members, boxes, plunge_child, in_flight, band_top, edge_high):
+        """``launch_next``'s picks: open nodes (``next_node``) into
+        ``members`` and their boxes into ``boxes`` until the batch is full,
+        the heap empty or the node limit reached; nodes past the cutoff or
+        with empty boxes are closed on the way."""
+        while (
+            len(members) < self.batch_size
+            and (self.open or plunge_child or self.estimate_buffer)
+        ):
             plunge_child = False
             if (
                 self.max_nodes is not None
@@ -24566,26 +24780,6 @@ class _BranchAndBound:
                 continue
             members.append(node)
             boxes.append(box)
-        if not members:
-            return None
-        warms = [self.fit_warm(node) for node in members]
-        handle = self.launch_batch(
-            boxes,
-            [warm[0] for warm in warms],
-            [warm[1] for warm in warms],
-            min(self.batch_epochs, self.node_max_epochs),
-            self.batch_size,
-        )
-        self.batches += 1
-        return dict(
-            members=members,
-            boxes=boxes,
-            handle=handle,
-            version=self.cut_version,
-            launched=now,
-            # The band its members are screened against (``promote_to_lane``).
-            band=(band_top, edge_low),
-        )
 
     def process_batch(self, batch):
         """Read back a dispatched batch (``launch_next``) and evaluate its
@@ -25548,6 +25742,8 @@ class _BranchAndBound:
                 if self.restart_due(_RESTART_TREE_SHARE):
                     status = "restart"
                     break
+                if self.node_policy is not None:
+                    self.node_policy_tick()
                 if self.tree_parked():
                     # HiGHS holds the bound (``park_tree``): finish the
                     # batches in flight, then only poll.
@@ -26477,6 +26673,10 @@ def solve(
     cut_library=True,
     cut_library_templates=3,
     cut_library_learn=True,
+    node_policy=None,
+    node_policy_epoch=30.0,
+    node_policy_learn=True,
+    node_policy_discount=0.9,
     jump_gap_share=0.0,
     dual_fix_seconds=20,
     dual_fix_rate=0.7,
@@ -27203,6 +27403,23 @@ def solve(
       solution (the bound plus the pseudocost gains of rounding the
       parent's fractional integers, each in its cheaper direction), then
       the deeper first.
+    * **Learned node selection** (``node_policy``: a path, ``True`` for
+      ``~/.jaddle/node_policy_library.json``, or a
+      ``jaddle_nodesel.NodePolicyLibrary``; default ``None``: off; needs
+      ``node_selection="hybrid"``). A contextual bandit picks, every
+      ``node_policy_epoch`` seconds (default 30, and 50 nodes) of the tree
+      after the first incumbent, a node-selection policy: ``plunge_depth``,
+      ``plunge_gap``, the share of node picks by lowest estimate instead of
+      lowest bound (``estimate_share``) and the second key among equal
+      bounds (``tie``: ``"estimate"`` or ``"depth"``). An epoch's reward
+      is the share of its starting gap the tree closed per second: its own
+      bound's rise plus the incumbent drops by points the tree found.
+      Counts decay by ``node_policy_discount`` (default 0.9) an epoch.
+      Policies only reorder nodes, so bounds and pruning are exact under
+      each. With ``node_policy_learn`` the epochs go to the library at the
+      end, per structure context, as the prior of later runs. Result:
+      ``node_policy`` (``None``: off), with the ``active`` policy,
+      ``epochs``, ``switches``, ``estimate_picks`` and ``arms``.
     * **Incumbents.** A node LP point with integral integers (within
       ``integrality_tolerance``), and the LP point rounded at every
       ``heuristic_every``-th node (default 0: off), are rounded and checked. So is a node
@@ -28305,6 +28522,10 @@ def solve(
         cut_library=cut_library,
         cut_library_templates=cut_library_templates,
         cut_library_learn=cut_library_learn,
+        node_policy=node_policy,
+        node_policy_epoch=node_policy_epoch,
+        node_policy_learn=node_policy_learn,
+        node_policy_discount=node_policy_discount,
         jump_gap_share=jump_gap_share,
         dual_fix_seconds=dual_fix_seconds,
         dual_fix_rate=dual_fix_rate,
