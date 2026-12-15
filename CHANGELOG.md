@@ -2,8 +2,51 @@
 
 ## Unreleased
 
+### Changed
+
+- `jaddle_mip.solve`'s defaults follow the COGNITO seed script:
+  `feed_highs=True`, `lns_library=True`, `cut_library=True`,
+  `batch_size=16`, `exact_nodes=0`, `aggregate_integers=True`,
+  `separation_threads=4`, `jump_threads=2` (were `False`, `None`, `None`,
+  `1`, `16`, `"auto"`, `"auto"`, `4`). `device` stays `"auto"`, which picks
+  the GPU when there is one. The learned libraries now read and write
+  `~/.jaddle` on every solve by default (`JADDLE_LNS_LIBRARY`,
+  `JADDLE_CUT_LIBRARY` move them; `None` turns them off). The tests pin
+  the old values and keep their library files in a temporary folder.
+
 ### Added
 
+- Structure detector (`jaddle.jaddle_detect.detect`), in the manner of
+  GCG: detectors propose bordered block-diagonal forms (connected
+  components; long rows over a sweep of length quantiles; row classes by
+  type and row-name prefix, alone and in pairs, as the border; the values
+  of one index dimension of a named column family; a k-way partition of
+  the columns by reverse Cuthill-McKee order refined by greedy moves, in
+  place of hMETIS), merged to at most `max_blocks` blocks and ranked by
+  GCG's max-white score or, for a Lagrangian, by the area off the blocks
+  weighted towards blocks with knapsack or general rows. MIPs read through
+  HiGHS keep their row names (`MIP.row_names`) for the row classes.
+  `lagrange_bound` uses the detector's best decomposition by default.
+- Lagrangian decomposition bound (`jaddle.jaddle_lagrange`,
+  `solve(lagrange_bound=True)`): the rows that join the MIP's blocks
+  (`jaddle_detect`'s best decomposition, then `linking_blocks`, then the
+  periods of a time-like column index, `time_decomposition`; or a partition
+  or detector names in `lagrange_decomposition`) move into
+  the objective with multipliers warm from the root LP's duals, and each
+  block is solved alone by HiGHS (its proven dual bound when it does not
+  close, so the bound holds under any time limit). Polyak subgradient
+  steps push it towards the Dantzig-Wolfe bound, which can pass the LP's
+  and the cuts'. It raises the global and proven bound (an `L bound` log
+  line and a "Lagrange" row in COGNITO's Proven bound panel), then bounds
+  the open nodes holding the bound down, re-solving only the blocks each
+  node's box changed (`lagrange_nodes`, `lagrange_node_seconds`). Blocks
+  with one sparsity pattern can also run as one batched LP on the device
+  (`lagrange_batched`), to warm the multipliers and to stand in for a
+  block HiGHS did not close. The block solutions are repaired into
+  incumbents (`lagrange_repair`, marked `g`). The multipliers and the bound
+  go into checkpoints; `result["lagrange"]` reports the run. Off by
+  default. On small generalized assignment problems it closes the whole
+  LP gap at the root.
 - Learned LNS library (`jaddle.jaddle_lns`): structured LNS neighbourhoods
   kept across runs as JSON specs (`window`, `block`, `band`, `rows`,
   `changed`, optionally `coupled`), bound to the index families of the

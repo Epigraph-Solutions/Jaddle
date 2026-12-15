@@ -139,6 +139,8 @@ class MIP:
         # Column names (``from_highs`` sets them), used by the learned LNS
         # library (``jaddle_lns``) to find the model's index families.
         self.col_names = None
+        # Row names in the order of ``A`` (``from_highs`` sets them).
+        self.row_names = None
 
     @property
     def num_variables(self):
@@ -264,6 +266,17 @@ def _mip_from_highs_lp(highs_lp, maximise=None):
     names = list(highs_lp.col_names_)
     if len(names) == mip.num_variables:
         mip.col_names = names
+    # Row names in the order of ``mip.A`` (equalities, then the rows'
+    # upper sides, then their lower sides), for the structure detector's
+    # row classes (``jaddle_detect``).
+    row_names = list(highs_lp.row_names_)
+    if len(row_names) == highs_lp.num_row_:
+        eq_rows, upper_rows, lower_rows = hh.standard_form_row_map(
+            np.asarray(highs_lp.row_lower_), np.asarray(highs_lp.row_upper_)
+        )
+        order = np.concatenate([eq_rows, upper_rows, lower_rows])
+        if order.size == mip.A.shape[0]:
+            mip.row_names = [row_names[i] for i in order]
     return mip
 
 
@@ -9800,6 +9813,7 @@ _LOG_SOURCES = (
     ("1", "1-opt"),
     ("l", "Local-MIP"),
     ("s", "Shift-and-propagate"),
+    ("g", "Lagrangian repair"),
 )
 
 
@@ -12483,6 +12497,13 @@ class _BranchAndBound:
         root_jump_seconds=60.0,
         block_decomposition=False,
         block_decomposition_seconds=300.0,
+        lagrange_bound=False,
+        lagrange_seconds=60.0,
+        lagrange_decomposition=None,
+        lagrange_nodes=8,
+        lagrange_node_seconds=1.0,
+        lagrange_batched="auto",
+        lagrange_repair_seconds=10.0,
         trivial_heuristic=True,
         submip_solver="highs",
         rins_tolerance=0.1,
@@ -13332,6 +13353,24 @@ class _BranchAndBound:
         self.block_decomposition_seconds = float(block_decomposition_seconds or 0.0)
         self.block_holder = None
         self.linking_blocks = None  # ``linking_blocks``, once found
+        # The Lagrangian bound lane (``lagrange_bound``).
+        if not isinstance(lagrange_bound, (bool, np.bool_)):
+            raise ValueError(
+                f"lagrange_bound must be True or False, not {lagrange_bound!r}"
+            )
+        self.use_lagrange = bool(lagrange_bound)
+        self.lagrange_seconds = float(lagrange_seconds or 0.0)
+        self.lagrange_decomposition = lagrange_decomposition
+        self.lagrange_nodes = int(lagrange_nodes or 0)
+        self.lagrange_node_seconds = float(lagrange_node_seconds or 0.0)
+        self.lagrange_batched = lagrange_batched
+        self.lagrange_repair_seconds = float(lagrange_repair_seconds or 0.0)
+        self.lagrange_lane = None
+        self.lagrange_info = None  # blocks and rows, once the lane starts
+        self.lagrange_floor = -np.inf  # its bound over the whole box
+        self.lagrange_warm = None  # multipliers from a checkpoint
+        self.lagrange_last = None  # the lane's last stats, once stopped
+        self.lagrange_seen = {}  # node uid -> its bound when last sent
         self.use_trivial = bool(trivial_heuristic)
         self.jump_restarts = 0
         self.jump_restart_finds = 0
@@ -14622,6 +14661,8 @@ class _BranchAndBound:
         # The rounds before a restart bounded every solution below the
         # cutoff, and the restarted root box keeps all of them.
         bound = max(bound, self.bound_floor)
+        # The Lagrangian bound over the whole box (``lagrange_bound``).
+        bound = max(bound, self.lagrange_floor)
         # Every solution is in an objective level not yet shown empty
         # (``objective_levels``).
         return max(bound, self.level_floor())
@@ -14775,7 +14816,7 @@ class _BranchAndBound:
         )
         bound = min((node.proven for node in nodes), default=np.inf)
         bound = min(bound, self.proven_closed, self.active_proven)
-        bound = max(bound, self.proven_floor)
+        bound = max(bound, self.proven_floor, self.lagrange_floor)
         # Objective levels are shown empty by HiGHS.
         bound = max(bound, self.level_floor())
         if feeds:  # ``feeds=False``: the search's own (``solver_bounds``)
@@ -14808,6 +14849,27 @@ class _BranchAndBound:
             "distrusted": None,
             "holds": not held_outside,
         }]
+        if self.lagrange_info is not None:
+            # Part of Jaddle's own bound: it holds when it is that bound.
+            holds = bool(
+                not held_outside
+                and np.isfinite(self.lagrange_floor)
+                and self.lagrange_floor >= own
+            )
+            out[0]["holds"] = out[0]["holds"] and not holds
+            lane = self.lagrange_lane
+            out.append({
+                "solver": "Lagrange",
+                "bound": value(self.lagrange_floor),
+                "live": lane is not None and lane.running(),
+                # Why it is not running: no structure, or stopped.
+                "status": (
+                    lane.phase if lane is not None
+                    else self.lagrange_info.get("status", "stopped")
+                ),
+                "distrusted": None,
+                "holds": holds,
+            })
         for feed in self.feeds:
             out.append({
                 "solver": getattr(feed, "name", "HiGHS"),
@@ -15727,6 +15789,14 @@ class _BranchAndBound:
             unresolved_floor=np.float64(self.unresolved_floor),
             unresolved_nodes=np.int64(self.unresolved_nodes),
             bound_rigorous=np.bool_(self.bound_rigorous),
+            # The Lagrangian lane's (``lagrange_bound``): its multipliers
+            # warm the next run's lane, its bound holds for the whole model.
+            # Optional on load.
+            lagrange_lam=(
+                np.zeros(0) if self.lagrange_lane is None or self.lagrange_lane.lam is None
+                else np.asarray(self.lagrange_lane.lam, np.float64)
+            ),
+            lagrange_floor=np.float64(self.lagrange_floor),
         )
         path = os.fspath(path)
         temporary = f"{path}.tmp-{os.getpid()}"
@@ -15789,6 +15859,10 @@ class _BranchAndBound:
         self.unresolved_floor = min(self.unresolved_floor, float(state["unresolved_floor"]))
         self.unresolved_nodes += int(state["unresolved_nodes"])
         self.bound_rigorous &= bool(state["bound_rigorous"])
+        if "lagrange_lam" in state and state["lagrange_lam"].size:
+            self.lagrange_warm = np.array(state["lagrange_lam"], np.float64)
+        if "lagrange_floor" in state:
+            self.lagrange_floor = max(self.lagrange_floor, float(state["lagrange_floor"]))
         self.pc_sum = np.array(state["pc_sum"], np.float64)
         self.pc_count = np.array(state["pc_count"], np.float64)
         x = state["incumbent_x"]
@@ -16131,7 +16205,12 @@ class _BranchAndBound:
     def stop_lanes(self):
         """Shut the background lanes down for good (``run`` does the same
         when it returns)."""
-        for name in ("workers", "exact_lane", "submip_lane", "level_lane", "probe_lane"):
+        if self.lagrange_lane is not None:
+            self.lagrange_last = self.lagrange_stats()
+        for name in (
+            "workers", "exact_lane", "submip_lane", "level_lane", "probe_lane",
+            "lagrange_lane",
+        ):
             lane = getattr(self, name)
             if lane is not None:
                 lane.shutdown()
@@ -18808,6 +18887,8 @@ class _BranchAndBound:
                     **self.block_holder.stats,
                 )
             ),
+            # The Lagrangian bound lane's (``None``: it did not run).
+            "lagrange": self.lagrange_stats(),
             "root_crossover": self.root_crossover_used,
             "root_lp": dict(self.root_lp_stats),
             "round_repair_calls": self.round_repair_calls,
@@ -19815,6 +19896,155 @@ class _BranchAndBound:
         )
         if found:
             self.try_incumbent(x, "K", None)
+
+    # -- the Lagrangian bound (``lagrange_bound``) ----------------------------
+    def start_lagrange(self, lower, upper, result):
+        """Start the Lagrangian bound lane (``jaddle_lagrange.LagrangeLane``)
+        after the root LP, over the root box ``lower``/``upper``: its
+        decomposition is ``lagrange_decomposition`` (a partition of the
+        searched model's columns) or ``linking_blocks``'s, and its
+        multipliers start from the root LP's duals of the linking rows (or
+        a checkpoint's), so its first bound is about the LP's. Runs once a
+        solve; nothing happens without a decomposition."""
+        from . import jaddle_lagrange as jlag
+
+        if (
+            not self.use_lagrange
+            or self.lagrange_seconds <= 0
+            or self.lagrange_info is not None
+            or self.out_of_time()
+        ):
+            return
+        mip = self.mip
+        self.lagrange_info = {
+            "blocks": 0, "linking_rows": 0, "status": "no block structure found",
+        }
+        decomposition = jlag.find_decomposition(mip, self.lagrange_decomposition)
+        if decomposition is None or len(decomposition.blocks) < 2:
+            if self.verbose:
+                print("Lagrange bound: no block structure found")
+            return
+        lower = np.array(lower, np.float64)
+        upper = np.array(upper, np.float64)
+        dual = jlag.LagrangeDual(
+            mip, decomposition, lower, upper, batched=self.lagrange_batched
+        )
+        linking = dual.linking
+        lam = self.lagrange_warm
+        if lam is None or np.shape(lam) != (linking.size,):
+            m, n_eq = mip.A.shape[0], mip.n_eq
+            solution = result["solution"]
+            y = np.concatenate([
+                np.asarray(solution.dual_eq, np.float64)[:n_eq],
+                np.maximum(np.asarray(solution.dual_ineq, np.float64)[: m - n_eq], 0.0),
+            ])
+            lam = y[linking] if y.size == m else None
+        self.lagrange_info = {
+            "blocks": len(decomposition.blocks),
+            "linking_rows": int(linking.size),
+            "batched_groups": len(dual.groups),
+            "root_box": (lower, upper),
+            "status": "stopped",  # once the lane is shut down
+        }
+        seconds = self.lagrange_seconds
+        if self.deadline is not None:
+            seconds = min(seconds, max(self.deadline - time.time(), 0.0))
+
+        def cutoff():
+            return None if self.incumbent is None else float(self.incumbent[0])
+
+        self.lagrange_lane = jlag.LagrangeLane(
+            dual, lam, cutoff, seconds,
+            repair_seconds=self.lagrange_repair_seconds,
+            node_seconds=self.lagrange_node_seconds,
+            # Serial searches (no background workers) stay repeatable.
+            foreground=self.workers is None,
+        )
+        if self.verbose:
+            print(
+                f"Lagrange bound: {len(decomposition.blocks)} blocks joined by "
+                f"{linking.size} linking rows, {len(dual.groups)} batched groups, "
+                f"up to {seconds:.0f}s"
+            )
+        self.service_lagrange()
+
+    def service_lagrange(self):
+        """Take the Lagrangian lane's news on the search's thread: its
+        bound over the whole box (``lagrange_floor``, in the frontier's and
+        the proven bound), its repaired points (marked ``"g"``) and the
+        bounds it found for open nodes (each raises the node's pruning and
+        proven bound: they hold for every point of its box). Then hand it
+        the next open nodes that hold the bound down."""
+        lane = self.lagrange_lane
+        if lane is None:
+            return
+        floor, points, results = lane.take()
+        if np.isposinf(floor):
+            # A block with no point in the root box: none below the cutoff.
+            floor = self.cutoff_bound() if self.incumbent is not None else floor
+        if floor > self.lagrange_floor:
+            before = self.global_bound()
+            self.lagrange_floor = self.round_bound(floor)
+            if self.verbose and self.global_bound() > before:
+                print(
+                    f"L bound {self.model_value(self.lagrange_floor):.6f} "
+                    f"(Lagrangian, {time.time() - self.start:.1f}s)"
+                )
+        for x in points:
+            self.try_incumbent(x, "g", None)
+        if results:
+            by_uid = {node.uid: node for node in self.open_nodes()}
+            for uid, value in results:
+                node = by_uid.get(uid)
+                if node is None:
+                    continue
+                value = self.round_bound(value)
+                node.bound = max(node.bound, value)
+                node.proven = max(node.proven, value)
+        if self.lagrange_nodes <= 0 or not lane.idle() or not self.open:
+            return
+        root_lower, root_upper = self.lagrange_info["root_box"]
+        candidates = sorted(
+            (max(node.bound, node.proven), node.uid, node)
+            for node in (entry[2] for entry in self.open)
+        )
+        jobs = []
+        for bound, uid, node in candidates:
+            if len(jobs) >= self.lagrange_nodes:
+                break
+            if self.lagrange_seen.get(uid, -np.inf) >= bound:
+                continue  # sent already, and nothing raised it since
+            lower, upper = self.expand(node.changes)
+            if lower.shape != root_lower.shape:
+                return  # the searched model changed shape
+            self.lagrange_seen[uid] = bound
+            # The lane bounds the node's box within the root box it knows.
+            jobs.append((
+                uid,
+                np.maximum(np.asarray(lower, np.float64), root_lower),
+                np.minimum(np.asarray(upper, np.float64), root_upper),
+                bound,
+            ))
+        if jobs:
+            lane.submit(jobs)
+
+    def lagrange_stats(self):
+        """The Lagrangian lane's report for the result, or None when it
+        did not run."""
+        if self.lagrange_info is None:
+            return None
+        if self.lagrange_lane is None and self.lagrange_last is not None:
+            return self.lagrange_last
+        out = {k: v for k, v in self.lagrange_info.items() if k != "root_box"}
+        out["bound"] = (
+            self.model_value(self.lagrange_floor)
+            if np.isfinite(self.lagrange_floor) else None
+        )
+        lane = self.lagrange_lane
+        if lane is not None:
+            out.update(lane.stats)
+            out["phase"] = lane.phase
+        return out
 
     def early_jumps_running(self):
         """Whether jumps started before the root LP are still at work."""
@@ -22106,6 +22336,7 @@ class _BranchAndBound:
         rounds ran past 100 s with only the jump's points (1,773 against
         an optimum of 934, which HiGHS finds within 60 s)."""
         self.collect_highs_feed()
+        self.service_lagrange()
         self.service_levels()
         self.service_probing()
         self.collect_submip()
@@ -22184,6 +22415,7 @@ class _BranchAndBound:
             verbose=False,
             parallel_heuristics=False,
             block_decomposition=False,
+            lagrange_bound=False,
             trivial_heuristic=False,
             # The parent stops on its target, with the sub-MIP's point.
             primal_target=None,
@@ -25022,6 +25254,7 @@ class _BranchAndBound:
         )
         self.active_bound = max(self.active_bound, self.round_bound(raw))
         self.raise_root_proven(raw, rigorous)
+        self.start_lagrange(lower, upper, result)
         if self.root_crossover is True and not rigorous and not self.out_of_time():
             # Asked for outright (not "auto"): the root's bound is not
             # rigorous (-inf on buildingenergy), and the crossover's exact
@@ -26043,7 +26276,7 @@ def solve(
     cut_min_rate=0.01,
     cut_round_epochs=10,
     gomory_cuts=False,
-    aggregate_integers="auto",
+    aggregate_integers=True,
     flow_covers=True,
     mir_cuts=True,
     clique_cuts=True,
@@ -26064,7 +26297,7 @@ def solve(
     implied_integer_cuts=True,
     separation_backend="auto",
     separation_device="cpu",
-    separation_threads="auto",
+    separation_threads=4,
     node_bound_stop=True,
     dual_repair=True,
     dual_polish=True,
@@ -26110,7 +26343,7 @@ def solve(
     dive_every=0,
     dive_depth=20,
     plunge_depth=2,
-    batch_size=1,
+    batch_size=16,
     feasibility_pump=False,
     pump_iterations=30,
     pump_tolerance=1e-4,
@@ -26174,7 +26407,7 @@ def solve(
     aggregation_width=_CUT_AGGREGATION_WIDTH,
     cmir_per_row=_CUT_CMIR_PER_ROW,
     cut_score_weights=_CUT_SCORE_WEIGHTS,
-    exact_nodes=16,
+    exact_nodes=0,
     exact_node_seconds=10.0,
     exact_band="auto",
     exact_strong_candidates=8,
@@ -26213,11 +26446,18 @@ def solve(
     gpu_dive_crossover=4,
     exact_plunges=False,
     exact_plunge_share=0.25,
-    jump_threads=4,
+    jump_threads=2,
     jump_restarts=True,
     root_jump_seconds=60.0,
     block_decomposition=False,
     block_decomposition_seconds=300.0,
+    lagrange_bound=False,
+    lagrange_seconds=60.0,
+    lagrange_decomposition=None,
+    lagrange_nodes=8,
+    lagrange_node_seconds=1.0,
+    lagrange_batched="auto",
+    lagrange_repair_seconds=10.0,
     trivial_heuristic=True,
     submip_solver="highs",
     rins_tolerance=0.1,
@@ -26230,11 +26470,11 @@ def solve(
     proximity_gap_share=0.0,
     local_branching_seconds=10,
     product_lns_seconds=10,
-    lns_library=None,
+    lns_library=True,
     library_lns_seconds=10,
     library_learn=True,
     library_threads=4,
-    cut_library=None,
+    cut_library=True,
     cut_library_templates=3,
     cut_library_learn=True,
     jump_gap_share=0.0,
@@ -26251,7 +26491,7 @@ def solve(
     lean_threads="auto",
     lean_cuts=False,
     primal_target=None,
-    feed_highs=False,
+    feed_highs=True,
     highs_feed_options=None,
     feed_scip=False,
     scip_feed_options=None,
@@ -26467,9 +26707,9 @@ def solve(
       ``gomory_cuts`` are separate). MIR cuts come from single rows
       and from aggregates of up to three rows that cancel continuous
       variables; with ``aggregate_integers``
-      (``"auto"``, the default: on for MIPs with at most 10,000 nonzeros,
-      and for every MIP with the numba separation backend, where a round
-      costs milliseconds), aggregates of up to five rows also cancel the
+      (default ``True``, the COGNITO seed's; ``"auto"``: on for MIPs with
+      at most 10,000 nonzeros, and for every MIP with the numba separation
+      backend, where a round costs milliseconds), aggregates of up to five rows also cancel the
       most fractional integer term, so pure-integer rows combine. On lseu that lifts the root bound
       (exact LPs) from 1,061 to 1,100. ``max_aggregation`` (default 6) sets the
       rows added to an aggregate instead (``None``: 2, or 4 with
@@ -26562,8 +26802,8 @@ def solve(
       127 ms batched in JAX and 390 ms in numpy, 91 ms on air05 against
       1.5 s in both, and 112 ms on dano3_3 against 0.84 s and 3.9 s.
       The round's rows are spread over ``separation_threads`` threads
-      (default ``"auto"``: the CPUs, at most 16; ``1``: the calling thread
-      only), in chunks of about equal work: a row's cuts depend on no other
+      (default 4; ``"auto"``: the CPUs, at most 16; ``1``: the calling
+      thread only), in chunks of about equal work: a row's cuts depend on no other
       row, so the cuts are the same on any number. With the lifting of a
       cover stopped once it cannot be violated (``_lift_cover``), a round
       at the root LP point went from 3.1 s to 0.08 s on eil33-2, 3.9 s to
@@ -26854,7 +27094,7 @@ def solve(
       in all. On ns1830653 (GPU, batches of 8) the truncated LPs took the
       tree from 16 to 147 nodes a second, with a higher bound at 60 s.
       Worth it on a GPU; on a CPU the members run one after another. The
-      default is ``1``, the serial search; ``"auto"`` (``auto_batch_size``) gives 32 on a CPU and, on
+      default is ``16`` (the COGNITO seed's); ``1`` is the serial search; ``"auto"`` (``auto_batch_size``) gives 32 on a CPU and, on
       a GPU or TPU, the largest power of two up to 128 whose batch fits in
       three quarters of the device's free memory, from the node LP's size
       (variables, rows and nonzeros, with the tree cut block) and whether
@@ -27156,7 +27396,7 @@ def solve(
       ``proven`` (boxes shown to hold nothing better) and ``seconds``.
     * **Learned LNS library** (``lns_library``: a path, ``True`` for the
       default ``~/.jaddle/lns_library.json``, or a ``jaddle_lns.Library``;
-      default ``None``: off; ``library_lns_seconds`` a job, default 10;
+      default ``True``; ``None``: off; ``library_lns_seconds`` a job, default 10;
       needs ``submip_solver="highs"``). Structured neighbourhoods kept
       across runs (``jaddle_lns``): windows and blocks over the index
       dimensions of the model's column names, bands, the integers of a
@@ -27174,7 +27414,7 @@ def solve(
       ``structure`` found, ``threads`` and ``lane_seconds``.
     * **Learned cut library** (``cut_library``: a path, ``True`` for
       ``~/.jaddle/cut_library.json``, or a ``jaddle_cuts_lib.CutLibrary``;
-      default ``None``: off). Templates that say which rows to add up
+      default ``True``; ``None``: off). Templates that say which rows to add up
       before c-MIR and lifted covers run on the sum (``window_sum`` over a
       time-like index, ``index_sum`` over one index value) or which
       precedence-constrained knapsack covers to look for
@@ -27325,6 +27565,27 @@ def solve(
       runs beside others); after presolve it has not settled within three
       minutes. ``result["block_decomposition"]`` reports its sweeps,
       the overused rows at the last one, and its seconds.
+    * **Lagrangian bound** (``lagrange_bound``, default off;
+      ``lagrange_seconds``, default 60). After the root LP, on a thread of
+      its own (``jaddle_lagrange.LagrangeLane``): the rows that join the
+      MIP's blocks (``lagrange_decomposition``: a partition of the searched
+      model's columns, best with presolve off, or detector names; default
+      the best of ``jaddle_detect.detect`` ranked for a Lagrangian)
+      move into the objective with multipliers, warm from the root LP's
+      duals, and each block is solved alone by HiGHS. Their sum is a bound
+      for the whole model (the Dantzig-Wolfe bound at the best multipliers,
+      which can pass the LP's and the cuts'): it raises the global and the
+      proven bound, logged as an ``L bound`` line. Blocks with one sparsity
+      pattern can also run as one batched LP on the device
+      (``lagrange_batched``: ``"auto"``, ``True`` or ``False``). Then the
+      block solutions are repaired into a point (``lagrange_repair_seconds``,
+      marked ``"g"``), and the lane bounds the ``lagrange_nodes`` open
+      nodes with the lowest bounds at a time, at most
+      ``lagrange_node_seconds`` each, re-solving only the blocks a node's
+      box changed: a node's Lagrangian bound raises its pruning and proven
+      bound, which its children inherit. The multipliers and the bound go
+      into checkpoints. ``result["lagrange"]`` reports the blocks, the
+      bound, the iterations and the nodes raised.
     * **Trivial heuristic** (``trivial_heuristic``, on). Before the root
       LP, every variable at zero, at its lower bound, at its upper bound,
       and at the bound its locks allow (``trivial_points``), one matvec
@@ -27373,7 +27634,8 @@ def solve(
       once it has used the share left (but gets at least 1 s), and they skip a
       rounding of the LP point already tried at the same cutoff. A find
       also triggers RINS at the next node.
-    * **Exact nodes** (``exact_nodes``, default 16; ``0``: off). With
+    * **Exact nodes** (``exact_nodes``, default 0: off; measure before
+      turning it on). With
       batched search, ``exact_nodes`` CPU threads solve the LPs of the
       nodes that hold the global bound exactly, while the device solves
       the rest in batches (``_ExactLane``). Every node is screened first:
@@ -27579,7 +27841,7 @@ def solve(
     ``jl.solve_with_presolve``: it is timed on its own
     (``"presolve_seconds"``).
 
-    ``feed_highs=True`` runs HiGHS's MIP solver on the same MIP in a
+    ``feed_highs=True`` (the default) runs HiGHS's MIP solver on the same MIP in a
     background thread (one HiGHS thread; ``highs_feed_options``, a dict of
     HiGHS options, overrides that and the rest). Each new incumbent of the
     search is passed to HiGHS (its user-solution callback), HiGHS's improving
@@ -28017,6 +28279,13 @@ def solve(
         root_jump_seconds=root_jump_seconds,
         block_decomposition=block_decomposition,
         block_decomposition_seconds=block_decomposition_seconds,
+        lagrange_bound=lagrange_bound,
+        lagrange_seconds=lagrange_seconds,
+        lagrange_decomposition=lagrange_decomposition,
+        lagrange_nodes=lagrange_nodes,
+        lagrange_node_seconds=lagrange_node_seconds,
+        lagrange_batched=lagrange_batched,
+        lagrange_repair_seconds=lagrange_repair_seconds,
         trivial_heuristic=trivial_heuristic,
         submip_solver=submip_solver,
         rins_tolerance=rins_tolerance,
@@ -28197,6 +28466,7 @@ def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):
             },
             "exact_plunges": {"plunges": 0, "nodes": 0, "max depth": 0, "seconds": 0.0},
             "block_decomposition": None,
+            "lagrange": None,
             "cupdlpx_nodes": None,
             "exact_nodes": {
                 "solved": 0,
