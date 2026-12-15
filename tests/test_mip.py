@@ -7685,6 +7685,7 @@ def test_band_overflow_in_the_search():
         max_seconds=300, batch_size=4, exact_nodes=1, exact_band=0.5,
         rins_seconds=0, crossover_seconds=0, proximity_seconds=0, local_branching_seconds=0,
         cuts=False,  # with cuts the model closes at the root
+        feed_highs=False,  # HiGHS's feed (on by default) closes this model at the root, first
     )
     result = jm.solve(mip, exact_overflow_share=0.5, **options)
     assert result["bound"] <= ref + 1e-6
@@ -7809,6 +7810,7 @@ def test_highs_rins_and_crossover_in_the_search(make):
         mip, max_seconds=120, batch_size=4, rins_seconds=5, crossover_seconds=5,
         cuts=False, dual_fix_seconds=0,
         proximity_seconds=0, local_branching_seconds=0,
+        feed_highs=False,  # HiGHS's feed (on by default) closes this model at the root, first
     )
     assert_solved(result, mip, reference(mip))
     assert result["rins_calls"] > 0
@@ -9882,6 +9884,7 @@ def test_dual_fixing_in_the_search(make):
     result = jm.solve(
         mip, max_seconds=120, batch_size=4, rins_seconds=0, crossover_seconds=0,
         proximity_seconds=0, local_branching_seconds=0, dual_fix_seconds=5,
+        feed_highs=False,  # HiGHS's feed (on by default) closes this model at the root, first
     )
     assert_solved(result, mip, reference(mip))
     assert result["dual_fix_calls"] > 0
@@ -10920,6 +10923,7 @@ def test_local_branching_in_the_search():
     off_others = dict(
         max_seconds=120, batch_size=4, rins_seconds=0, crossover_seconds=0,
         proximity_seconds=0, dual_fix_seconds=0,
+        feed_highs=False,  # HiGHS's feed (on by default) closes this model at the root, first
     )
     result = jm.solve(mip, local_branching_seconds=5, **off_others)
     assert_solved(result, mip, reference(mip))
@@ -11229,6 +11233,7 @@ def test_root_time_limit_keeps_the_cut_rounds_best_bound(monkeypatch):
         mip, batch_size=4, cut_rounds=3, symmetry=False, feasibility_jump=False,
         rins_seconds=0, crossover_seconds=0, proximity_seconds=0,
         local_branching_seconds=0,
+        feed_highs=False,  # HiGHS's feed (on by default) closes this model at the root, first
     )
     assert "best" in seen, "the cut loop must run for this test"
     assert result["status"] in ("interrupted", "time_limit")
