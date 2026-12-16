@@ -1,0 +1,37 @@
+//! `jaddle._native`: the CPU kernels of Jaddle's MIP search (bound
+//! propagation, probing, Lagrangian bounds, cut separation, feasibility
+//! jump and local search), one submodule per family. Each function takes
+//! numpy arrays (no copies when their dtypes already match) and releases
+//! the GIL while it runs.
+
+use pyo3::prelude::*;
+
+mod bound;
+mod common;
+mod jump;
+mod local_search;
+mod probe;
+mod propagate;
+mod separate;
+
+#[pymodule]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    for (name, init) in [
+        ("bound", bound::init as fn(&Bound<'_, PyModule>) -> PyResult<()>),
+        ("jump", jump::init),
+        ("local_search", local_search::init),
+        ("probe", probe::init),
+        ("propagate", propagate::init),
+        ("separate", separate::init),
+    ] {
+        let sub = PyModule::new(py, name)?;
+        init(&sub)?;
+        m.add_submodule(&sub)?;
+        // `from jaddle._native import bound` and `jaddle._native.bound`.
+        py.import("sys")?
+            .getattr("modules")?
+            .set_item(format!("jaddle._native.{name}"), &sub)?;
+    }
+    Ok(())
+}

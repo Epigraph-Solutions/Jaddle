@@ -106,7 +106,13 @@ pip install jaddle
 ```
 
 This installs the core dependencies: `jax`, `optax`, `numpy`, `scipy` and
-`highspy`, and runs on CPU. Optional features are available as extras, which
+`highspy`, and runs on CPU. The wheels include Jaddle's native kernels
+(`jaddle._native`, written in Rust): the MIP solver's incremental
+feasibility jump, bound propagation, probing, cut separation, Lagrangian
+bounds and local search. Installing from source builds them, which needs a
+Rust toolchain ([rustup](https://rustup.rs)); with `JADDLE_NO_NATIVE=1` set,
+Jaddle installs without them and the solver falls back to its JAX and numpy
+versions. Optional features are available as extras, which
 can be combined, for example `pip install "jaddle[cuda12,examples]"`:
 
 | Extra | Installs | Used for |
@@ -116,8 +122,7 @@ can be combined, for example `pip install "jaddle[cuda12,examples]"`:
 | `rag_examples` | `fastembed`, `snowballstemmer`, and `examples` | The retrieval (RAG) examples |
 | `benchmarks` | `mpax` | The benchmarks |
 | `cvxpy` | `cvxpy` | [Modelling with CVXPY](#modelling-with-cvxpy) |
-| `fast` | `numba` | The incremental feasibility jump in the MIP solver, much faster than the device one for finding first incumbents, compiled bound propagation (the same bounds as the numpy version, about 7× faster a call), compiled cut separation (7–20× faster a round than numpy) and compiled Lagrangian bounds |
-| `test` | `pytest`, `cvxpy`, `numba` | Running the test suite |
+| `test` | `pytest`, `cvxpy`, `igraph` | Running the test suite |
 | `dev` | `examples`, `test`, `build`, `twine` | Development and packaging |
 
 Jaddle is developed on Linux, including WSL 2. Continuous integration tests
@@ -680,7 +685,7 @@ columns are not supported.
 - **Probing** (`probing`). Before the root LP, each integer variable is
   split in two (0/1, or at its midpoint) and both sides are propagated: an
   empty side fixes the variable to the other, and otherwise all bounds
-  tighten to the hull of the two sides. With numba, each side propagates
+  tighten to the hull of the two sides. With the native kernels, each side propagates
   incrementally, visiting only the rows whose variables changed; without
   it, large models probe chunks of variables in one vmapped JAX call. On
   misc07 it fixes 21 binaries, on p0201 6, and on fixnet6 it tightens 483
@@ -798,17 +803,17 @@ reports `bound_rigorous=False`.
 | `batch_size` | `"auto"` | Open nodes solved together in one `vmap`-ed device call (`jl.solve_many`; `1`: the serial search). `"auto"`: 128 on a GPU or TPU, 32 on a CPU. |
 | `rins_seconds`, `rins_every` | `None`, `5` | RINS at the root, every `rins_every` nodes and after each new incumbent (`None`: 5s a call; `0`: off). |
 | `heuristic_effort` | `0.3` | The share of the elapsed time RINS may take; calls stop while they have used more (`0`: no RINS). |
-| `parallel_heuristics` | `True` | Run the numba improving jump on a background thread beside the node LPs. Runs then depend on timing; `False` makes them repeatable. |
+| `parallel_heuristics` | `True` | Run the native improving jump on a background thread beside the node LPs. Runs then depend on timing; `False` makes them repeatable. |
 | `rens_seconds`, `rens_nodes` | `None`, `500` | RENS at the root, a Jaddle sub-search (`None`: 5s for MIPs with at most 10,000 nonzeros, else off). |
 | `dive_every`, `dive_depth` | `50`, `20` | LP-based dives every this many nodes and at the root (`0`: off), and their depth. |
 | `pump_iterations`, `pump_tolerance` | `30`, `1e-4` | The pump's LP solves and their tolerance. |
 | `pump_jump_iterations`, `pump_jump_share` | `3000`, `0.2` | Feasibility jump steps from each rounding the pump rejects (`0`: none), and the most of the pump's time the jumps may take. |
 | `kernel_pump`, `kernel_pump_layers` | `False`, `10` | Kernel Pump (Assunção, Urrutia & Santos, 2026): at the root, before the plain pump, run the pump with every binary outside an LP-ranked kernel fixed to 0, releasing the rest bucket by bucket over `kernel_pump_layers` fractionality layers. Its finds log as `O`. |
 | `tree_kernel_pump_every`, `tree_kernel_pump_share` | `100`, `0.1` | With `kernel_pump` on and no incumbent yet, Kernel Pump also runs in the tree from the node LP point and box, every `tree_kernel_pump_every` nodes (`0`: never), within `tree_kernel_pump_share` of the elapsed time. |
-| `incremental_propagation` | `True` | Propagate each child's box only from the rows of the columns whose bounds differ from the root box (numba), instead of full passes over every row. It reaches the same bounds when the root box is a propagation fixed point (checked once per propagator), and falls back to the full propagation otherwise. |
-| `local_mip`, `local_mip_iterations` | `False`, `None` | Local-MIP (Lin, Zou & Cai, 2024): an LP-free local search of tight moves from violated rows, with tabu and row weighting, from the rounded root LP point; `None`: `max(100000, 50·(n + m))` moves. Its finds log as `l`. Needs numba. |
-| `shift_and_propagate` | `False` | Shift-and-propagate (Berthold & Hendel, 2014): an LP-free start that shifts each integer to its least-violating value and fixes it, with bound propagation between chunks; runs first among the root heuristics. Its finds log as `s`. Needs numba. |
-| `probing`, `probing_seconds`, `probing_max_variables`, `probing_backend`, `probing_max_useless` | `True`, `None`, `None`, `"auto"`, `1000` | Root probing; its budget (`None`: 5% of `max_seconds` up to 30 s, 10 s without one); the most variables probed; `"numba"` (incremental propagation, visiting only the rows whose variables changed), `"numpy"`, `"jax"` or `"auto"` (numba when installed, else JAX above 10,000 nonzeros); stop after this many variables in a row change nothing (`None`: never; under numba a probe that implies a bound on another variable counts as progress). |
+| `incremental_propagation` | `True` | Propagate each child's box only from the rows of the columns whose bounds differ from the root box (native kernels), instead of full passes over every row. It reaches the same bounds when the root box is a propagation fixed point (checked once per propagator), and falls back to the full propagation otherwise. |
+| `local_mip`, `local_mip_iterations` | `False`, `None` | Local-MIP (Lin, Zou & Cai, 2024): an LP-free local search of tight moves from violated rows, with tabu and row weighting, from the rounded root LP point; `None`: `max(100000, 50·(n + m))` moves. Its finds log as `l`. Needs the native kernels. |
+| `shift_and_propagate` | `False` | Shift-and-propagate (Berthold & Hendel, 2014): an LP-free start that shifts each integer to its least-violating value and fixes it, with bound propagation between chunks; runs first among the root heuristics. Its finds log as `s`. Needs the native kernels. |
+| `probing`, `probing_seconds`, `probing_max_variables`, `probing_backend`, `probing_max_useless` | `True`, `None`, `None`, `"auto"`, `1000` | Root probing; its budget (`None`: 5% of `max_seconds` up to 30 s, 10 s without one); the most variables probed; `"native"` (incremental propagation, visiting only the rows whose variables changed), `"numpy"`, `"jax"` or `"auto"` (native when built, else JAX above 10,000 nonzeros); stop after this many variables in a row change nothing (`None`: never; under the native backend a probe that implies a bound on another variable counts as progress). |
 | `probing_cliques` | `True` | Add the conflicts between binaries that probing finds (`z = d` forces `y = w`) to the clique cuts' conflict graph, so cliques can grow across rows (`jm.ConflictGraph.add_implications`, `result["probing"]["conflicts"]`). |
 | `repair_share` | `0.2` | The most of the heuristic time left that one `repair` of a near-feasible jump may take, so later heuristics still run. |
 | `bulk_rounding`, `bulk_starts` | `True`, `4` | Bulk fix-and-propagate at the root and in the pump, and how many starts run side by side. |
@@ -823,7 +828,7 @@ reports `bound_rigorous=False`.
 | `gomory_cuts` | `True` | Gomory mixed-integer cuts from a crossover basis at each root round (`"auto"`: on for MIPs with at most 10,000 nonzeros). |
 | `root_lp` | `"jaddle"` | Solve the first root LP with Jaddle's PDHG, or `"highs"`: with HiGHS (its presolve and solver choice), then PDHG warm from HiGHS's vertex; for timing the two (`result["root_lp"]`). |
 | `root_crossover` | `False` | Cross the root LP over to an exact vertex for rigorous reduced-cost tightening duals (`"auto"`: only when that tightening runs; `True`: always). |
-| `separation_backend` | `"auto"` | `"numba"` (the default with numba installed) runs each cut round's cover, c-MIR and flow cover searches in one compiled call; `"jax"` (the default without numba) runs the c-MIR and flow cover searches batched in JAX (float64); `"numpy"` runs the per-row reference searches. |
+| `separation_backend` | `"auto"` | `"native"` (the default when the native kernels are built) runs each cut round's cover, c-MIR and flow cover searches in one compiled call; `"jax"` (the default without them) runs the c-MIR and flow cover searches batched in JAX (float64); `"numpy"` runs the per-row reference searches. |
 | `flow_covers` | `True` | Flow cover cuts from rows with continuous variables, over their variable bounds (`y <= u·z`). |
 | `clique_cuts` | `True` | Clique cuts from a conflict graph on the binaries, built once from the rows over the root box (`jm.ConflictGraph`). |
 | `zero_half_cuts` | `True` | Zero-half ({0, ½}-Chvátal–Gomory) cuts from the rows and cuts with integer coefficients, found by elimination over GF(2) (`jm.zero_half_cuts`). |

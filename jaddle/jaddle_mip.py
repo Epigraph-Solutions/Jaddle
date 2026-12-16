@@ -457,24 +457,24 @@ class BoundPropagator:
     variables are at their extremes. Integer bounds are rounded. A pass is
     O(nnz).
 
-    ``backend``: ``"auto"`` (the default) runs the passes compiled with
-    numba when it is installed (``jaddle._propagate_numba``, the same rules
-    and the same bounds bit for bit, several times faster), else in numpy
-    (``"numpy"``); ``"numba"`` requires numba.
+    ``backend``: ``"auto"`` (the default) runs the compiled passes when
+    Jaddle was built with its native kernels (``jaddle._native.propagate``,
+    the same rules and the same bounds bit for bit, several times faster),
+    else in numpy (``"numpy"``); ``"native"`` requires the native kernels.
     """
 
     def __init__(self, A, row_lower, row_upper, integrality, tol=1e-6, backend="auto"):
         A = sp.csc_matrix(A)
         A.eliminate_zeros()
         A.sort_indices()
-        if backend not in ("auto", "numba", "numpy"):
+        if backend not in ("auto", "native", "numpy"):
             raise ValueError(
-                f"backend must be 'auto', 'numba' or 'numpy', not {backend!r}"
+                f"backend must be 'auto', 'native' or 'numpy', not {backend!r}"
             )
-        kernel = None if backend == "numpy" else _numba_propagate()
-        if backend == "numba" and kernel is None:
+        kernel = None if backend == "numpy" else _native_propagate()
+        if backend == "native" and kernel is None:
             raise ImportError(
-                "the numba propagation backend needs numba: pip install jaddle[fast]"
+                f"{_NO_NATIVE} (the native propagation backend)"
             )
         self._kernel = kernel
         self.col_ptr = A.indptr.astype(np.int64)
@@ -496,9 +496,9 @@ class BoundPropagator:
         """``__call__`` for a box that differs from an already propagated one
         only in the columns ``changed``: propagation from those columns'
         rows (and ``seed_rows``) alone, each tightening applied at once
-        (``jaddle._propagate_numba.propagate_changed``), within ``max_work``
+        (``jaddle._native.propagate.propagate_changed``), within ``max_work``
         entry visits (default 20·nnz). The bounds it finds are as valid as
-        ``__call__``'s but may differ from them. Without numba, ``__call__``."""
+        ``__call__``'s but may differ from them. Without the native kernels, ``__call__``."""
         if self._kernel is None or self.vals.size == 0:
             return self(lower, upper)
         if self._row_ptr is None:
@@ -969,9 +969,9 @@ def _probe_split(lower, upper):
 # implied-bound cuts (exact LPs, with Gomory cuts) reached −401.8 at 5 passes
 # and 64 implications against −395.8 at a fixed point with all of them.
 _PROBE_MAX_PASSES = 100
-# Variables per call of the numba probing kernel: the deadline is checked
+# Variables per call of the native probing kernel: the deadline is checked
 # between calls.
-_PROBE_NUMBA_CHUNK = 64
+_PROBE_NATIVE_CHUNK = 64
 # ``None``: every implication; the outputs are no larger than the propagated
 # boxes the chunk holds anyway.
 _PROBE_MAX_IMPLICATIONS = None
@@ -1006,15 +1006,15 @@ def probe(
     and probing stops once ``max_useless`` variables in a row (``None``: no
     limit) have fixed or tightened nothing, as SCIP's probing does: on
     fiball all 32,399 variables took 11 s for one tightened bound. Under
-    numba a probe that implies a bound on another variable also counts as
+    the native backend a probe that implies a bound on another variable also counts as
     useful (its implications go to the cache).
-    ``backend`` is ``"numba"`` (``jaddle._probe_numba``: each side
+    ``backend`` is ``"native"`` (``jaddle._native.probe``: each side
     propagated incrementally from the probed variable, visiting only the
     rows whose variables changed, and undone after), ``"numpy"`` (one
     ``BoundPropagator`` call per side, each a full
     sweep from the box tightened so far), ``"jax"`` (chunks of variables at
     once, both sides of each propagated by ``_propagate_jax`` in one
-    vmapped call of fixed shape) or ``"auto"`` (numba when it is installed,
+    vmapped call of fixed shape) or ``"auto"`` (the native kernels when they are built,
     else numpy up to 10,000 nonzeros and JAX above).
     Propagation runs at most ``max_passes`` passes (it stops sooner at a
     fixed point), and the device backend keeps at most ``max_implications``
@@ -1048,25 +1048,25 @@ def probe(
     order = _probe_order(A, row_lower, row_upper, integrality, lower, upper, tol)
     if max_variables is not None:
         order = order[: int(max_variables)]
-    if backend not in ("auto", "numba", "numpy", "jax"):
+    if backend not in ("auto", "native", "numpy", "jax"):
         raise ValueError(
-            f"backend must be 'auto', 'numba', 'numpy' or 'jax', not {backend!r}"
+            f"backend must be 'auto', 'native', 'numpy' or 'jax', not {backend!r}"
         )
     if backend == "auto":
-        if _numba_probe() is not None:
-            backend = "numba"
+        if _native_probe() is not None:
+            backend = "native"
         else:
             backend = "numpy" if A.nnz <= _SMALL_MIP_NNZ else "jax"
-    if backend == "numba" and _numba_probe() is None:
-        raise ValueError("the numba probing backend needs numba: pip install jaddle[fast]")
+    if backend == "native" and _native_probe() is None:
+        raise ValueError(f"{_NO_NATIVE} (the native probing backend)")
     probed = 0
     useless = 0  # variables probed in a row that changed no bound
 
     def progress(old_lower, old_upper):
         return bool(np.any(lower != old_lower) or np.any(upper != old_upper))
 
-    if backend == "numba":
-        kernel = _numba_probe()
+    if backend == "native":
+        kernel = _native_probe()
         csc = sp.csc_matrix(A, dtype=np.float64)
         csc.eliminate_zeros()
         csr = csc.tocsr()
@@ -1090,7 +1090,7 @@ def probe(
             (
                 infeasible, consumed, count, useless, var, split, empty, ptr, idx, lo, up
             ) = kernel.probe_chunk(
-                order[position : position + _PROBE_NUMBA_CHUNK].astype(np.int64),
+                order[position : position + _PROBE_NATIVE_CHUNK].astype(np.int64),
                 *arrays, lower, upper, int(max_passes), float(tol), _ROUND_SLACK,
                 int(useless), limit,
             )
@@ -1963,7 +1963,7 @@ def _exact_side_bound(mip, A_T, y_eq, y_ineq, lower, upper, is_int, reduced_cost
     y_ineq = np.asarray(y_ineq, np.float64)
     if y_ineq.size < m_ineq:
         return None
-    kernel = _numba_bound()
+    kernel = _native_bound()
     if kernel is not None and _csr_transpose(A_T, mip.c, n_eq + m_ineq):
         bound, rigorous = kernel.exact_side_bound(
             _f64(mip.c), A_T.indptr, A_T.indices, _f64(A_T.data), _f64(mip.b),
@@ -1990,9 +1990,9 @@ def lagrangian_terms(c, A, b, n_eq, y, A_T=None):
     """The parts of ``lagrangian_bound`` that do not depend on the box:
     ``(−bᵀy, r)`` with ``r = c + Aᵀy`` (inequality duals clipped to
     ``y >= 0``). For every feasible ``x``, ``cᵀx >= −bᵀy + rᵀx``. With
-    numba and ``A_T`` a scipy CSR matrix, one compiled pass
-    (``jaddle._bound_numba``)."""
-    kernel = _numba_bound()
+    the native kernels and ``A_T`` a scipy CSR matrix, one compiled pass
+    (``jaddle._native.bound``)."""
+    kernel = _native_bound()
     if kernel is not None and _csr_transpose(A_T, c, np.shape(y)[0]):
         constant, r = kernel.lagrangian_terms(
             _f64(c), A_T.indptr, A_T.indices, _f64(A_T.data), _f64(b), n_eq, _f64(y)
@@ -2008,9 +2008,9 @@ def box_bound(constant, r, lower, upper, reduced_cost_tolerance=0.0):
     """``constant + Σⱼ min(rⱼlⱼ, rⱼuⱼ)``: the Lagrangian bound over the box
     ``[lower, upper]`` from ``lagrangian_terms``. One set of duals bounds
     any box this way, so a parent's duals bound its children. Returns
-    ``(bound, rigorous)`` as ``lagrangian_bound`` does. With numba, one
-    compiled pass (``jaddle._bound_numba``)."""
-    kernel = _numba_bound()
+    ``(bound, rigorous)`` as ``lagrangian_bound`` does. With the native kernels, one
+    compiled pass (``jaddle._native.bound``)."""
+    kernel = _native_bound()
     if kernel is not None:
         r, lower, upper = _f64(r), _f64(lower), _f64(upper)
         if r.ndim == 1 and lower.shape == r.shape == upper.shape:
@@ -2022,7 +2022,7 @@ def box_bound(constant, r, lower, upper, reduced_cost_tolerance=0.0):
 
 
 def _box_bound_numpy(constant, r, lower, upper, reduced_cost_tolerance=0.0):
-    """``box_bound`` in numpy (the reference for ``jaddle._bound_numba``)."""
+    """``box_bound`` in numpy (the reference for ``jaddle._native.bound``)."""
     with np.errstate(invalid="ignore"):
         term = np.where(r > 0, r * lower, np.where(r < 0, r * upper, 0.0))
     bad = ~np.isfinite(term)
@@ -2179,8 +2179,8 @@ _POLISH_RECHECK = 200
 class DualPolish:
     """
     Dual ascent on the Lagrangian bound (``box_bound``) from a node LP's
-    approximate duals, on the host (``jaddle._bound_numba.dual_ascent``;
-    needs numba, and is off without it).
+    approximate duals, on the host (``jaddle._native.bound.dual_ascent``;
+    needs the native kernels, and is off without it).
 
     The bound ``g(y) = −bᵀy + Σⱼ min(rⱼlⱼ, rⱼuⱼ)`` charges every reduced
     cost ``rⱼ = cⱼ + (Aᵀy)ⱼ`` at the bound it points at, so the errors of
@@ -2206,7 +2206,7 @@ class DualPolish:
     """
 
     def __init__(self, mip, is_int, sweeps=_DUAL_POLISH_SWEEPS):
-        self.kernel = _numba_bound()
+        self.kernel = _native_bound()
         A = sp.csr_matrix(mip.A)
         self.m = A.shape[0]
         self.n_eq = mip.n_eq
@@ -2376,7 +2376,7 @@ _CUT_TINY = 1e-6
 # feasibility tolerance, yet propagation divides by its coefficients. On
 # app1-1 a MIR cut ``6.2e-9·x <= 1e-9`` (a cancelled ``0 <= 0``) on a binary
 # that is 1 at the optimum fixed it to 0, and the search ended at -2, not -3.
-# (``jaddle._separate_numba`` holds the same two values.)
+# (``jaddle._native.separate`` holds the same two values.)
 _CUT_MIN_RANGE = 1e-6
 _CUT_MIN_COEF = 1e-9
 # Rows whose slack at the LP point is within this fraction of 1 + |b| start
@@ -5105,7 +5105,7 @@ class CutSeparator:
         # The JAX device the batched searches run on (``None``: the default
         # one where the call is made).
         self.device = device
-        # The threads a numba round's rows are spread over (``"auto"``: the
+        # The threads a native round's rows are spread over (``"auto"``: the
         # CPUs, at most 16); the cuts are the same on any number.
         self.threads = _separation_threads(threads)
         # ``aggregation_width``: the first aggregation step of a row tries
@@ -5127,14 +5127,14 @@ class CutSeparator:
         # Also clique cuts from this ``ConflictGraph`` (built over bounds no
         # looser than ``lower``/``upper``).
         self.conflict_graph = conflict_graph
-        # ``backend``: the whole round compiled with numba
-        # (``jaddle._separate_numba``), batched JAX searches, or the per-row
-        # numpy ones (the reference); ``"auto"`` is numba when it is
-        # installed, else JAX. Under JAX, rounds with fewer than
+        # ``backend``: the whole round in one compiled call
+        # (``jaddle._native.separate``), batched JAX searches, or the per-row
+        # numpy ones (the reference); ``"auto"`` is native when Jaddle
+        # was built with its native kernels, else JAX. Under JAX, rounds with fewer than
         # ``min_batch`` base inequalities use numpy, where compiling would
         # cost more than it saves.
         self.backend, self.min_batch = _separation_backend(backend), int(min_batch)
-        self._numba_inputs = None
+        self._native_inputs = None
         # ``aggregate_integers``: when an aggregate has no continuous variable
         # left to cancel, cancel its most fractional integer term instead (so
         # pure-integer rows aggregate too). ``max_aggregation``: rows added.
@@ -5198,8 +5198,8 @@ class CutSeparator:
 
     def _separate(self, x):
         x = np.asarray(x, np.float64)
-        if self.backend == "numba":
-            return self._separate_numba(x)
+        if self.backend == "native":
+            return self._separate_native(x)
         jobs = []  # per (row, sense): its covers and its aggregation path
         for r in self.tight_rows(x):
             idx, a = self.row(r)
@@ -5308,13 +5308,13 @@ class CutSeparator:
                 out.append((family, *cleaned))
         return out
 
-    def _separate_numba(self, x):
+    def _separate_native(self, x):
         """``_separate`` with the rows' cuts from one compiled call
-        (``jaddle._separate_numba.separate``): the same cuts in the same
+        (``jaddle._native.separate.separate``): the same cuts in the same
         order, up to rounding in the last bits."""
-        if self._numba_inputs is None:
-            self._numba_inputs = self._numba_arrays()
-        arrays, vb = self._numba_inputs
+        if self._native_inputs is None:
+            self._native_inputs = self._native_arrays()
+        arrays, vb = self._native_inputs
         lower, upper, is_int, is_binary, A_ptr, A_idx, A_val, b, is_eq, C_ptr, C_row, C_val = arrays
         rows = self.tight_rows(x).astype(np.int64)
         cuts = [] if self.conflict_graph is None else self.conflict_graph.cuts(x)
@@ -5325,7 +5325,7 @@ class CutSeparator:
             cleaned = _clean_cut(idx, coef, rhs, self.lower, self.upper)
             if cleaned is not None:
                 out.append((family, *cleaned))
-        separate = _numba_separate().separate
+        separate = _native_separate().separate
         relative = _f64(self.relative)
         gub = np.empty(0, np.int64) if self.gub is None else self.gub
 
@@ -5358,9 +5358,9 @@ class CutSeparator:
                 )
         return out
 
-    def _numba_arrays(self):
+    def _native_arrays(self):
         """The separator's rows, columns, box and variable bounds as the
-        arrays ``jaddle._separate_numba.separate`` takes."""
+        arrays ``jaddle._native.separate.separate`` takes."""
         n = self.A.shape[1]
         A, A_csc = self.A, self.A_csc
         arrays = (
@@ -6974,44 +6974,39 @@ def _jump_with(data, lower, upper, cutoff=None):
     return new
 
 
-@functools.lru_cache(maxsize=None)
-def _numba_propagate():
-    """``jaddle._propagate_numba``, or ``None`` without numba."""
-    try:
-        from jaddle import _propagate_numba
-    except ImportError:
-        return None
-    return _propagate_numba
+# Why a native backend is not there.
+_NO_NATIVE = "this install of Jaddle was built without its native kernels, jaddle._native"
 
 
 @functools.cache
-def _numba_bound():
-    """``jaddle._bound_numba``, or ``None`` without numba."""
+def _native(name):
+    """The compiled kernels ``jaddle._native.<name>`` (``rust/``, built with
+    Jaddle), or ``None`` when this install was built without them."""
     try:
-        from jaddle import _bound_numba
+        from jaddle import _native as kernels
     except ImportError:
         return None
-    return _bound_numba
+    return getattr(kernels, name)
 
 
-@functools.cache
-def _numba_probe():
-    """``jaddle._probe_numba``, or ``None`` without numba."""
-    try:
-        from jaddle import _probe_numba
-    except ImportError:
-        return None
-    return _probe_numba
+def _native_propagate():
+    """``jaddle._native.propagate``, or ``None`` without the native kernels."""
+    return _native("propagate")
 
 
-@functools.cache
-def _numba_separate():
-    """``jaddle._separate_numba``, or ``None`` without numba."""
-    try:
-        from jaddle import _separate_numba
-    except ImportError:
-        return None
-    return _separate_numba
+def _native_bound():
+    """``jaddle._native.bound``, or ``None`` without the native kernels."""
+    return _native("bound")
+
+
+def _native_probe():
+    """``jaddle._native.probe``, or ``None`` without the native kernels."""
+    return _native("probe")
+
+
+def _native_separate():
+    """``jaddle._native.separate``, or ``None`` without the native kernels."""
+    return _native("separate")
 
 
 def _f64(values):
@@ -7040,7 +7035,7 @@ def _lp_solver(name, option):
 
 
 def _separation_threads(threads):
-    """The threads a numba separation round runs on (``separation_threads``):
+    """The threads a native separation round runs on (``separation_threads``):
     ``"auto"`` is the machine's logical CPUs, at most 16."""
     if threads == "auto":
         return max(1, min(os.cpu_count() or 1, 16))
@@ -7094,51 +7089,47 @@ def _row_chunks(rows, A_ptr, n, threads):
 
 
 def _separation_backend(backend):
-    """The cut separation backend for ``backend`` (``"auto"``, ``"numba"``,
-    ``"jax"`` or ``"numpy"``): ``"auto"`` is numba when it is installed,
+    """The cut separation backend for ``backend`` (``"auto"``, ``"native"``,
+    ``"jax"`` or ``"numpy"``): ``"auto"`` is the native kernels when they are built,
     else JAX."""
-    if backend not in ("auto", "numba", "jax", "numpy"):
+    if backend not in ("auto", "native", "jax", "numpy"):
         raise ValueError(
-            f"separation backend must be 'auto', 'numba', 'jax' or 'numpy', not {backend!r}"
+            f"separation backend must be 'auto', 'native', 'jax' or 'numpy', not {backend!r}"
         )
     if backend == "auto":
-        return "numba" if _numba_separate() is not None else "jax"
-    if backend == "numba" and _numba_separate() is None:
+        return "native" if _native_separate() is not None else "jax"
+    if backend == "native" and _native_separate() is None:
         raise ValueError(
-            "the numba separation backend needs numba: pip install jaddle[fast]"
+            f"{_NO_NATIVE} (the native separation backend)"
         )
     return backend
 
 
-def _numba_jump():
-    """``jaddle._jump_numba``, or ``None`` without numba."""
-    try:
-        from jaddle import _jump_numba
-    except ImportError:
-        return None
-    return _jump_numba
+def _native_jump():
+    """``jaddle._native.jump``, or ``None`` without the native kernels."""
+    return _native("jump")
 
 
 def _jump_backend(backend, data=None):
-    """The feasibility jump backend for ``backend`` (``"auto"``, ``"numba"``
+    """The feasibility jump backend for ``backend`` (``"auto"``, ``"native"``
     or ``"jax"``); device ``data`` means JAX."""
-    if backend not in ("auto", "numba", "jax"):
+    if backend not in ("auto", "native", "jax"):
         raise ValueError(
-            f"jump backend must be 'auto', 'numba' or 'jax', not {backend!r}"
+            f"jump backend must be 'auto', 'native' or 'jax', not {backend!r}"
         )
     if backend == "auto":
-        return "jax" if data is not None or _numba_jump() is None else "numba"
-    if backend == "numba":
+        return "jax" if data is not None or _native_jump() is None else "native"
+    if backend == "native":
         if data is not None:
             raise ValueError("data (device arrays) is for the jax jump backend")
-        if _numba_jump() is None:
+        if _native_jump() is None:
             raise ImportError(
-                "the numba jump backend needs numba: pip install jaddle[fast]"
+                f"{_NO_NATIVE} (the native jump backend)"
             )
     return backend
 
 
-_JUMP_CHUNK_MAX = 100_000  # moves per call of the numba jump
+_JUMP_CHUNK_MAX = 100_000  # moves per call of the native jump
 
 
 def _feasibility_jump_host(
@@ -7155,7 +7146,7 @@ def _feasibility_jump_host(
     improve_step=None,
     stop=None,
 ):
-    """``feasibility_jump`` with the numba backend (``x`` already rounded
+    """``feasibility_jump`` with the native backend (``x`` already rounded
     into the box). Runs in chunks of 1,000 moves, doubling up to
     ``_JUMP_CHUNK_MAX`` (about 0.2 s on academictimetablesmall), with the
     deadline checked between them; each chunk recomputes the activities, which
@@ -7163,7 +7154,7 @@ def _feasibility_jump_host(
     on after each point it finds, for better ones (see ``feasibility_jump``),
     and returns the best. ``stop`` (a ``threading.Event``) ends it between
     chunks too."""
-    fj = _numba_jump()
+    fj = _native_jump()
     if improve and cutoff is None:
         cutoff = np.inf  # an objective row to tighten once a point is found
     A, row_lower, row_upper, row_tol, scale = _jump_rows(mip, tol, cutoff)
@@ -7269,13 +7260,9 @@ class _JumpRows:
         self.num_variables = keep.size
 
 
-def _numba_local_search():
-    """``jaddle._local_search_numba``, or ``None`` without numba."""
-    try:
-        from jaddle import _local_search_numba
-    except ImportError:
-        return None
-    return _local_search_numba
+def _native_local_search():
+    """``jaddle._native.local_search``, or ``None`` without the native kernels."""
+    return _native("local_search")
 
 
 def local_mip(
@@ -7294,16 +7281,16 @@ def local_mip(
     2025), an LP-free local search for a point that meets ``mip``'s rows,
     from ``x0``: tight moves from sampled violated rows, scored by the drop
     in weighted violation, with a tabu on reversing a move and row
-    weighting when stuck (``jaddle._local_search_numba.local_mip``). Needs
-    numba. Runs in chunks of moves (doubling from 1,000 to
+    weighting when stuck (``jaddle._native.local_search.local_mip``). Needs
+    the native kernels. Runs in chunks of moves (doubling from 1,000 to
     ``_JUMP_CHUNK_MAX``), with ``deadline`` checked between them. With a
     ``cutoff``, also the row ``c·x <= cutoff``. ``max_iterations`` defaults
     to ``max(100000, 50·(n + m))``. Returns ``(x, feasible, moves)``, as
     ``feasibility_jump``; the caller should still check the point.
     """
-    ls = _numba_local_search()
+    ls = _native_local_search()
     if ls is None:
-        raise ImportError("local_mip needs numba: pip install jaddle[fast]")
+        raise ImportError(f"{_NO_NATIVE} (local_mip)")
     lower = mip.lower if lower is None else np.asarray(lower, np.float64)
     upper = mip.upper if upper is None else np.asarray(upper, np.float64)
     n, m = mip.num_variables, mip.A.shape[0]
@@ -7345,20 +7332,20 @@ def shift_and_propagate(
     Shift-and-propagate (Berthold & Hendel, 2014), an LP-free start
     heuristic: from the box point nearest zero, each integer in turn shifts
     to the value in its box that leaves the fewest of its rows violated
-    (``jaddle._local_search_numba.shift_values``), and is fixed there; bound
+    (``jaddle._native.local_search.shift_values``), and is fixed there; bound
     propagation (``propagator``, a ``BoundPropagator``) runs after each of
     ``chunks`` chunks, so later integers shift within what earlier fixings
     left. Integers go by decreasing column length. A chunk that propagation
     rejects is split in half and shifted again; a single integer that is
     rejected tries its other bound, and if that fails too the heuristic
-    gives up. At most ``max_propagations`` propagations run. Needs numba.
+    gives up. At most ``max_propagations`` propagations run. Needs the native kernels.
 
     Returns the point with every integer fixed and the continuous variables
     shifted too (the caller re-solves them), or ``None``.
     """
-    ls = _numba_local_search()
+    ls = _native_local_search()
     if ls is None:
-        raise ImportError("shift_and_propagate needs numba: pip install jaddle[fast]")
+        raise ImportError(f"{_NO_NATIVE} (shift_and_propagate)")
     lower, upper, infeasible = propagator(
         np.asarray(lower, np.float64), np.asarray(upper, np.float64)
     )
@@ -7456,7 +7443,7 @@ def feasibility_jump(
     Feasibility Jump (Luteberget & Sartor, 2023): an LP-free local search
     for a point that meets ``mip``'s rows, from ``x0``.
 
-    ``substitute`` (numba only): integers that an equality row defines
+    ``substitute`` (native backend only): integers that an equality row defines
     (``jaddle.presolve.defined_integers``: ``z = Σ a_j x_j`` over integers,
     ``|a_z| = 1``, zero cost) are substituted out of the rows the search
     moves in, and recomputed from the point it finds. One move cannot change
@@ -7465,18 +7452,19 @@ def feasibility_jump(
     violated, and with them substituted it found points on every seed in
     1–3 s. ``z``'s bounds become rows over the box searched.
 
-    ``backend``: ``"numba"`` runs the incremental jump on the host
-    (``jaddle._jump_numba``; needs numba, ``pip install jaddle[fast]``). It
+    ``backend``: ``"native"`` runs the incremental jump on the host
+    (``jaddle._native.jump``; needs the native kernels). It
     moves one variable a step and updates only what that variable's rows
     touch, as HiGHS does, so a step costs the nonzeros of those rows. On
     academictimetablesmall that is about 555 nonzeros of 230,000.
     ``"jax"`` is the device version described below, where every step is
     a few passes (and a sort) over all the nonzeros. ``"auto"`` (default)
-    picks numba when it is installed and ``data`` is not given. Under numba
+    picks the native kernels when they are built and ``data`` is not
+    given. Under the native backend
     ``steps`` counts single moves; under JAX each step may move many
     variables.
 
-    ``improve`` (numba only): after each point it finds, the search asks
+    ``improve`` (native backend only): after each point it finds, the search asks
     for a better one. The objective row ``c·x <= cutoff`` (added when
     there is no ``cutoff``) drops below that point's objective by
     ``improve_step`` (``None``: the objective step when objective values
@@ -7485,7 +7473,7 @@ def feasibility_jump(
     returns the best point found. On academictimetablesmall, a loop of
     separate cutoff jumps took the objective from 4,623 to 282 in 27 s,
     mostly in rebuilding the rows each call; this does it within one call.
-    ``stop`` (numba only, a ``threading.Event``) ends the search early when
+    ``stop`` (native backend only, a ``threading.Event``) ends the search early when
     set, as the deadline does.
 
     The device version:
@@ -7514,14 +7502,14 @@ def feasibility_jump(
     n, m = mip.num_variables, mip.A.shape[0]
     backend = _jump_backend(backend, data)
     if max_iterations is None:
-        if backend == "numba":
+        if backend == "native":
             max_iterations = max(100_000, 50 * (n + m))  # single moves
         else:
             max_iterations = max(10_000, 20 * (n + m))
     x = np.clip(np.asarray(x0, np.float64), lower, upper)
     ints = mip.integrality
     x[ints] = np.clip(np.round(x[ints]), lower[ints], upper[ints])
-    if backend == "numba":
+    if backend == "native":
         defined = _jump_substitution(mip) if substitute else None
         if defined is None:
             return _feasibility_jump_host(
@@ -7562,7 +7550,7 @@ def feasibility_jump(
             )
         return point, feasible, steps
     if improve:
-        raise ValueError("improve needs the numba jump backend")
+        raise ValueError("improve needs the native jump backend")
     if data is None:
         data = _jump_data(mip, lower, upper, tol, cutoff)
     m = data["row_lower"].shape[0]  # with the objective row, if any
@@ -8279,7 +8267,7 @@ def _stop_on(highs, stop):
 
 # How long a lane's shutdown waits for its running jobs to finish once told
 # to stop (``_wait_stopped``), in seconds: a job that cannot be interrupted
-# (a numba separation round, a single time-limited LP) ends within its own
+# (a native separation round, a single time-limited LP) ends within its own
 # limit, normally well inside this.
 _SHUTDOWN_WAIT = 30.0
 # The same wait when the user stopped the search (SIGINT, ``request_interrupt``):
@@ -9670,9 +9658,9 @@ def _linking_adjacency(mip, blocks):
 _SMALL_MIP_NNZ = 10_000
 
 
-def _numba_short_jump(mip):
+def _native_short_jump(mip):
     """The default moves of the pump's and the tree's short jumps with the
-    numba backend: ``5·(n + m)``, at least 10,000. About 200,000 moves (half
+    native backend: ``5·(n + m)``, at least 10,000. About 200,000 moves (half
     a second) on academictimetablesmall, and milliseconds on small MIPs,
     where a failing jump (one with an unreachable cutoff) must stay cheap."""
     return max(10_000, 5 * (mip.num_variables + mip.A.shape[0]))
@@ -11882,11 +11870,11 @@ class _HeuristicWorkers:
     so they run while the main thread keeps the device busy with node LPs.
 
     Two lanes, each a thread running one job at a time in the order given:
-    ``"jump"``, the numba feasibility jump (the root's first jumps, then the
+    ``"jump"``, the native feasibility jump (the root's first jumps, then the
     improving jump), and ``"round"``, fix-and-propagate roundings of the
     root LP's, cut rounds' and node LPs' points (``parallel_rounding``). A job is a function of NumPy arrays only, never
     of JAX arrays: JAX's precision settings are per thread, and the search
-    may be inside ``local_settings``. numba releases the GIL while it
+    may be inside ``local_settings``. The native kernels release the GIL while it
     works. The search collects finished jobs with ``finished`` and checks
     their points itself."""
 
@@ -11976,7 +11964,7 @@ def _node_heuristic_job(
         deadline = min(deadline, jump["deadline"])
     jump["deadline"] = deadline
     point, found, _ = feasibility_jump(
-        mip, x, lower, upper, stop=stop, backend="numba", improve=True, **jump
+        mip, x, lower, upper, stop=stop, backend="native", improve=True, **jump
     )
     return point, bool(found), "J"
 
@@ -12867,13 +12855,13 @@ class _BranchAndBound:
             raise ValueError(
                 f"aggregate_integers must be 'auto', True or False, not {aggregate_integers!r}"
             )
-        # ``"auto"``: on for small MIPs, and for every MIP with the numba
+        # ``"auto"``: on for small MIPs, and for every MIP with the native
         # separation backend, where a round costs milliseconds anyway.
         self.aggregate_integers = (
             (
                 small
-                or separation_backend in ("auto", "numba")
-                and _numba_separate() is not None
+                or separation_backend in ("auto", "native")
+                and _native_separate() is not None
             )
             if aggregate_integers == "auto"
             else bool(aggregate_integers)
@@ -13074,13 +13062,13 @@ class _BranchAndBound:
         self.plunge_child = plunge_child
         self.cut_archive = {}
         self.conflict_graph = None
-        if separation_backend not in ("auto", "numba", "jax", "numpy"):
+        if separation_backend not in ("auto", "native", "jax", "numpy"):
             raise ValueError(
-                "separation_backend must be 'auto', 'numba', 'jax' or 'numpy', "
+                "separation_backend must be 'auto', 'native', 'jax' or 'numpy', "
                 f"not {separation_backend!r}"
             )
         self.separation_backend = _separation_backend(separation_backend)
-        # The threads a numba separation round runs on (``separation_threads``).
+        # The threads a native separation round runs on (``separation_threads``).
         self.separation_threads = _separation_threads(separation_threads)
         # Where the batched separation kernels run (``separation_device``):
         # they run in float64, which consumer GPUs are slow at, on rows
@@ -13162,11 +13150,11 @@ class _BranchAndBound:
         self.root_bound_before_cuts = None
         self.use_fix_and_propagate = fix_and_propagate
         self.use_jump, self.jump_iterations = feasibility_jump, jump_iterations
-        # ``"numba"`` (the incremental host jump) or ``"jax"`` (the device
-        # one). A numba step is one move, so the short jumps of the pump and
-        # the tree get ``_numba_short_jump`` of them by default (``None``).
+        # ``"native"`` (the incremental host jump) or ``"jax"`` (the device
+        # one). A native step is one move, so the short jumps of the pump and
+        # the tree get ``_native_short_jump`` of them by default (``None``).
         self.jump_backend = _jump_backend(jump_backend)
-        numba = self.jump_backend == "numba"
+        native = self.jump_backend == "native"
         # CPU heuristics on background threads (``_HeuristicWorkers``); their
         # threads start with the first job.
         self.workers = (
@@ -13384,9 +13372,9 @@ class _BranchAndBound:
         self.jump_slice_from = None
         self.jump_box = None
         if pump_jump_iterations is None:
-            pump_jump_iterations = _numba_short_jump(mip) if numba else 3000
+            pump_jump_iterations = _native_short_jump(mip) if native else 3000
         if tree_jump_iterations is None:
-            tree_jump_iterations = _numba_short_jump(mip) if numba else 3000
+            tree_jump_iterations = _native_short_jump(mip) if native else 3000
         self.use_repair = repair
         if not 0.0 <= float(repair_share) <= 1.0:
             raise ValueError(f"repair_share must be in [0, 1], not {repair_share!r}")
@@ -13796,10 +13784,10 @@ class _BranchAndBound:
         self.tree_kernel_pump_seconds = 0.0
         # The LP-free root heuristics Local-MIP (``local_mip``, moves:
         # ``local_mip_iterations``, None: its default) and
-        # shift-and-propagate (``shift_and_propagate``); both need numba.
-        if (local_mip or shift_and_propagate) and _numba_local_search() is None:
+        # shift-and-propagate (``shift_and_propagate``); both need the native kernels.
+        if (local_mip or shift_and_propagate) and _native_local_search() is None:
             raise ImportError(
-                "local_mip and shift_and_propagate need numba: pip install jaddle[fast]"
+                f"{_NO_NATIVE} (local_mip and shift_and_propagate)"
             )
         self.use_local_mip = bool(local_mip)
         self.local_mip_iterations = local_mip_iterations
@@ -15414,7 +15402,7 @@ class _BranchAndBound:
         """The Lagrangian bound of ``terms`` over a propagated box, widened a
         little on continuous variables against rounding error."""
         started = time.perf_counter()
-        kernel = _numba_bound()
+        kernel = _native_bound()
         if kernel is not None:
             r = _f64(terms[1])
             lower, upper = _f64(lower), _f64(upper)
@@ -15636,7 +15624,7 @@ class _BranchAndBound:
 
     def child_propagate(self, lower, upper):
         """``self.propagator`` on a child's box. With
-        ``incremental_propagation`` (and numba), only from the rows of the
+        ``incremental_propagation`` (and the native kernels), only from the rows of the
         columns whose bounds differ from the root box, through
         ``propagate_changed``: when the root box is a fixed point of this
         propagator (``incremental_base_ok``), rows that touch none of those
@@ -19849,7 +19837,7 @@ class _BranchAndBound:
         objective row at the cutoff, ``heuristic_propagator``) on the
         background ``"round"`` lane, unless it is still busy with an
         earlier point. If the rounding fails and ``jump_seconds`` is
-        positive (with the numba jump), the same job runs an improving
+        positive (with the native jump), the same job runs an improving
         feasibility jump from ``x`` in that box, below the cutoff, for that
         long (``_node_heuristic_job``). Its point comes back through
         ``collect_heuristics`` (``"P"`` or ``"J"``). Returns whether it was
@@ -19862,7 +19850,7 @@ class _BranchAndBound:
         ):
             return False
         jump = None
-        if jump_seconds > 0 and self.use_jump and self.jump_backend == "numba":
+        if jump_seconds > 0 and self.use_jump and self.jump_backend == "native":
             cutoff = self.cutoff(box=False)
             jump = dict(
                 mip=self.base,
@@ -19907,7 +19895,7 @@ class _BranchAndBound:
     def launch_root_jumps(self, lower, upper):
         """The feasibility jump before the root LP (``root_jump_seconds``),
         as HiGHS runs its jump before its first LP: with background workers,
-        the numba jump and no incumbent, each jump lane starts one from the
+        the native jump and no incumbent, each jump lane starts one from the
         bounds nearest zero (its own seed), for up to ``root_jump_seconds``,
         while the device solves the root LP. They need no LP point. They
         stop at the search's first incumbent (``_early_jump_job``). On
@@ -19917,7 +19905,7 @@ class _BranchAndBound:
         if (
             self.workers is None
             or not self.use_jump
-            or self.jump_backend != "numba"
+            or self.jump_backend != "native"
             or self.incumbent is not None
             or self.root_jump_seconds <= 0
             or self.out_of_time()
@@ -19949,7 +19937,7 @@ class _BranchAndBound:
                 deadline=deadline,
                 seed=101 + i,
                 cutoff=self.jump_cutoff(),
-                backend="numba",
+                backend="native",
             )
             started = True
         return started
@@ -20169,7 +20157,7 @@ class _BranchAndBound:
         """With ``parallel_heuristics``: the root heuristics on the first
         root LP, before the cut rounds, as background jobs, so the rounds
         start at once. Fix-and-propagate from the LP point goes to the
-        ``"round"`` lane (``background_rounding``) and, with the numba jump and no incumbent, the
+        ``"round"`` lane (``background_rounding``) and, with the native jump and no incumbent, the
         jumps from the LP point and from the bounds nearest zero to the
         ``"jump"`` lane (each skipped if an incumbent has come by the time
         it starts; together within the heuristic budget). Bulk rounding,
@@ -20190,7 +20178,7 @@ class _BranchAndBound:
         self.background_rounding(x, lower, upper, warm)
         if (
             self.use_jump
-            and self.jump_backend == "numba"
+            and self.jump_backend == "native"
             and self.incumbent is None
             and self.workers.idle("jump")
         ):
@@ -20220,7 +20208,7 @@ class _BranchAndBound:
                     deadline=deadline,
                     seed=seed,
                     cutoff=self.jump_cutoff(),
-                    backend="numba",
+                    backend="native",
                     info=warm,
                 )
         return True
@@ -22350,7 +22338,7 @@ class _BranchAndBound:
         return self.round_repair_seconds <= self.heuristic_effort * elapsed
 
     def schedule_improve_jump(self):
-        """With ``parallel_heuristics`` and the numba jump: improving jumps
+        """With ``parallel_heuristics`` and the native jump: improving jumps
         (``feasibility_jump(improve=True)`` below the cutoff) on every idle
         jump lane (``jump_threads``). A new incumbent gets one slice of
         ``_JUMP_SLICE_SECONDS`` from it; every other idle lane restarts
@@ -22362,7 +22350,7 @@ class _BranchAndBound:
         if (
             self.workers is None
             or not self.use_jump
-            or self.jump_backend != "numba"
+            or self.jump_backend != "native"
             or self.incumbent is None
             or self.out_of_time()
         ):
@@ -22406,7 +22394,7 @@ class _BranchAndBound:
                 # ``jump_gap_share``: below that share of the gap, and as far
                 # again after each point.
                 cutoff=self.gap_target(self.jump_gap_share),
-                backend="numba",
+                backend="native",
                 improve=True,
                 improve_step=self.jump_improve_step(),
                 info=warm,
@@ -23216,7 +23204,7 @@ class _BranchAndBound:
                         self.try_incumbent(point, "B", warm)
             if self.use_jump and self.incumbent[0] >= before and not self.out_of_time():
                 lo, up = self.root_lower, self.root_upper
-                data = None  # the numba jump builds its rows each call (cheap)
+                data = None  # the native jump builds its rows each call (cheap)
                 if self.jump_backend == "jax":
                     if self._tree_jump_data is None:
                         self._tree_jump_data = _jump_data(
@@ -23235,8 +23223,8 @@ class _BranchAndBound:
                     cutoff=cutoff,
                     data=data,
                     backend=self.jump_backend,
-                    # With numba, it goes on below each point it finds.
-                    improve=self.jump_backend == "numba",
+                    # With the native kernels, it goes on below each point it finds.
+                    improve=self.jump_backend == "native",
                     improve_step=self.objective_step,
                 )
                 if feasible:
@@ -23249,7 +23237,7 @@ class _BranchAndBound:
             self.heuristic_seconds += elapsed
 
     def improve_jump(self, start, lower, upper, warm, deadline, seed):
-        """``feasibility_jump`` with ``improve`` (numba) from ``start``, below
+        """``feasibility_jump`` with ``improve`` (native) from ``start``, below
         the cutoff, until ``deadline``; its best point goes through
         ``try_incumbent``. With a finite deadline and no ``jump_iterations``,
         only the deadline stops it: it keeps finding better points."""
@@ -23266,7 +23254,7 @@ class _BranchAndBound:
             deadline=None if not np.isfinite(deadline) else deadline,
             seed=seed,
             cutoff=self.gap_target(self.jump_gap_share),
-            backend="numba",
+            backend="native",
             improve=True,
             improve_step=self.jump_improve_step(),
         )
@@ -23529,7 +23517,7 @@ class _BranchAndBound:
         elif (
             improve
             and self.use_jump
-            and self.jump_backend == "numba"
+            and self.jump_backend == "native"
             and self.incumbent is not None
             and time.time() < deadline
         ):
@@ -25183,7 +25171,7 @@ class _BranchAndBound:
                 self.level_lane.shutdown(wait)
             if self._cut_worker is not None:
                 # The worker's separation stops before its next point and is
-                # waited for: a numba round cannot be interrupted, and left
+                # waited for: a native round cannot be interrupted, and left
                 # running it held four separation threads after ``solve``.
                 self._cut_stop.set()
                 job, self._cut_job = self._cut_job, None
@@ -26908,7 +26896,7 @@ def solve(
       and from aggregates of up to three rows that cancel continuous
       variables; with ``aggregate_integers``
       (default ``True``, the COGNITO seed's; ``"auto"``: on for MIPs with
-      at most 10,000 nonzeros, and for every MIP with the numba separation
+      at most 10,000 nonzeros, and for every MIP with the native separation
       backend, where a round costs milliseconds), aggregates of up to five rows also cancel the
       most fractional integer term, so pure-integer rows combine. On lseu that lifts the root bound
       (exact LPs) from 1,061 to 1,100. ``max_aggregation`` (default 6) sets the
@@ -26993,9 +26981,9 @@ def solve(
       that do not
       reproduce the basis to 1e-7. The cut block is padded to
       power-of-two sizes, so rounds rarely recompile the LP solver.
-      Separation is compiled with numba when it is installed
-      (``separation_backend="auto"``, the default, or ``"numba"``;
-      ``jaddle._separate_numba``): one call per round, without the GIL,
+      Separation is compiled with the native kernels when they are built
+      (``separation_backend="auto"``, the default, or ``"native"``;
+      ``jaddle._native.separate``): one call per round, without the GIL,
       runs every tight row's covers, aggregation path, c-MIR and flow
       cover searches, with the numpy searches' cuts up to rounding in
       near-ties. At the LP point a round took 19 ms on beasleyC3 against
@@ -27013,7 +27001,7 @@ def solve(
       (at least 16; rows of a few hundred entries try them all): on
       rmine11, whose aggregates run to 2,800 entries with 1,500 fractional
       integers, a round went from about 290 s on one thread to 3.5 s.
-      Without numba, ``"auto"`` is ``"jax"``, batched separation:
+      Without the native kernels, ``"auto"`` is ``"jax"``, batched separation:
       once a round has at least 32 base inequalities (rows and their
       aggregates), the c-MIR and flow cover searches run on all of them in
       jitted float64 JAX calls (``batched_cmir_cuts``,
@@ -27227,7 +27215,7 @@ def solve(
       about 7 ms a node, and reduced-cost fixing went from 0 tightenings to
       37,846 in 120 s (``dual_repairs`` in the result: tried, improved,
       seconds).
-      With ``dual_polish`` (on by default; ``DualPolish``, needs numba)
+      With ``dual_polish`` (on by default; ``DualPolish``, needs the native kernels)
       the duals are then moved uphill on the bound itself: the bound is
       concave and piecewise linear in the duals, and along one row's dual
       its maximiser is exact (the kink where the row's residual at the
@@ -27453,11 +27441,11 @@ def solve(
       What each side implies is kept as a ``ProbingCache`` for bulk
       rounding and implied-bound cuts; the JAX backend keeps at most
       ``probing_max_implications`` per side (``None``, the default: all).
-      With numba installed (``probing_backend="auto"``, or ``"numba"``)
+      With the native kernels built (``probing_backend="auto"``, or ``"native"``)
       each side propagates incrementally from the probed variable, visiting
-      only the rows whose variables changed (``jaddle._probe_numba``),
+      only the rows whose variables changed (``jaddle._native.probe``),
       where the numpy and JAX backends sweep every row each pass (on
-      presolved mzzv11 20 ms and 80 ms a variable on the CPU). Under numba
+      presolved mzzv11 20 ms and 80 ms a variable on the CPU). Under the native backend
       a probe that implies a bound on
       another variable is not counted towards ``probing_max_useless``.
       With ``probing_cliques`` (on by default) the pairs of binaries
@@ -27502,22 +27490,22 @@ def solve(
       rounded LP point and from the bounds nearest zero. Bulk rounding, the
       two jump starts and the pump each get an equal share of the
       heuristic time left when they start, so a slow one cannot starve the
-      rest. With numba, the time still left after an incumbent goes to an
+      rest. With the native kernels, the time still left after an incumbent goes to an
       improving jump from it (``feasibility_jump(improve=True)``: it goes
       on below each point it finds), and the tree heuristics' jumps
-      improve the same way. ``jump_backend`` picks the jump: ``"numba"``, the
+      improve the same way. ``jump_backend`` picks the jump: ``"native"``, the
       incremental one on the host (``pip install jaddle[fast]``), moves
       one variable a step and updates only its rows, as HiGHS does;
       ``"jax"`` makes every step a pass over all the nonzeros on the
-      device; ``"auto"`` (default) uses numba when it is installed. On
-      academictimetablesmall the numba jump finds a point in 0.1–1 s,
+      device; ``"auto"`` (default) uses the native kernels when they are built. On
+      academictimetablesmall the native jump finds a point in 0.1–1 s,
       against 12 s to over 90 s on a laptop GPU. Then the
       objective feasibility pump (``feasibility_pump``, off by default) runs for up to
       ``pump_iterations`` warm-started LP solves at ``pump_tolerance``,
       followed by one more jump from the pump's last rounded point. The
       pump is fused with the jump (cuOpt's extended pump): each rounding
       that is not feasible gets a jump of ``pump_jump_iterations`` steps
-      (default 3000; ``None``: 3000 with JAX; with numba, whose steps are
+      (default 3000; ``None``: 3000 with JAX; with the native jump, whose steps are
       single moves, ``5·(n + m)`` and at least 10,000),
       within ``pump_jump_share`` of the pump's time, and when the pump
       cycles the jump's near miss becomes its next rounding. Kernel Pump
@@ -27529,7 +27517,7 @@ def solve(
       (0.1) of the elapsed time. Local-MIP (``local_mip``, off by default;
       log mark ``l``) and shift-and-propagate (``shift_and_propagate``, off
       by default; mark ``s``) are LP-free root heuristics (both need
-      numba): Local-MIP's tight-move local search from the rounded LP point
+      the native kernels): Local-MIP's tight-move local search from the rounded LP point
       (``local_mip_iterations`` moves, ``None``: ``max(100000, 50·(n + m))``),
       and shift-and-propagate first, before the other stages. They
       share ``heuristic_seconds`` (default 10; ``None``: 20% of
@@ -27759,7 +27747,7 @@ def solve(
       1) fixes only that share of the integral integers, drawn at random,
       the others keeping their floor and ceiling: a larger neighbourhood.
     * **Early root jumps** (``root_jump_seconds``, default 60; ``0``:
-      off). With background workers and the numba jump, each jump lane
+      off). With background workers and the native jump, each jump lane
       (``jump_threads``) starts the feasibility jump from the bounds nearest
       zero, with its own seed, before the root LP, as HiGHS jumps before its
       first LP: the jump needs no LP point, and it runs on the CPU while the
@@ -27808,7 +27796,7 @@ def solve(
       and at the bound its locks allow (``trivial_points``), one matvec
       each; a feasible one is the first incumbent, marked ``"Z"``.
     * **Background heuristics** (``parallel_heuristics``, on by default).
-      The numba improving jump runs on a background thread, beside the
+      The native improving jump runs on a background thread, beside the
       node LPs, instead of between them. The search hands a slice over when
       the thread is free and checks the points of finished slices between
       nodes (marked ``"J"``). The root cut rounds do not wait for

@@ -26,6 +26,8 @@ jobs:
           cache: pip
       - name: Install
         run: python -m pip install -e ".[examples,test]"
+      - name: The native kernels are built
+        run: python -c "import jaddle._native"
       - name: Run tests
         run: python -m pytest -v
 
@@ -41,8 +43,10 @@ jobs:
           python -m pip install build twine
           python -m build
           python -m twine check --strict dist/*
-      - name: The wheel holds the compiled dejavu
+      - name: The wheel holds the compiled extensions
         run: |
           unzip -l dist/*.whl | grep -q "jaddle/_dejavu" || { echo "jaddle._dejavu missing from the wheel"; exit 1; }
+          unzip -l dist/*.whl | grep -q "jaddle/_native" || { echo "jaddle._native missing from the wheel"; exit 1; }
+          tar -tzf dist/*.tar.gz | grep -q "rust/src/lib.rs" || { echo "rust missing from the sdist"; exit 1; }
           unzip -l dist/*.whl | grep -q "abi3" || { echo "the wheel is not abi3"; exit 1; }
           tar -tzf dist/*.tar.gz | grep -q "csrc/dejavu/dejavu.h" || { echo "csrc missing from the sdist"; exit 1; }

@@ -20,3 +20,8 @@ __pycache__
 # Compiled dejavu (setup.py, csrc/)
 jaddle/_dejavu*.so
 jaddle/_dejavu*.pyd
+
+# Compiled native kernels (setup.py, rust/)
+jaddle/_native*.so
+jaddle/_native*.pyd
+/rust/target

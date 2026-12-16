@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The MIP solver's CPU kernels are written in Rust (`rust/`, built as
+  `jaddle._native` with PyO3 and setuptools-rust) instead of numba:
+  bound propagation (`jaddle._native.propagate`), probing (`probe`),
+  Lagrangian bounds and the dual polish (`bound`), cut separation
+  (`separate`), the incremental feasibility jump (`jump`), and Local-MIP
+  and shift-and-propagate (`local_search`). They come with every install,
+  in the wheels, instead of behind the `fast` extra, which is gone. The
+  rules are the numba ones step for step: propagation, probing and the
+  Lagrangian bounds give the same results bit for bit. The jumps and
+  Local-MIP draw from their own random number generator (xoshiro256**), so
+  a seed gives a different (still repeatable) run than under numba. Ties in
+  sorts are now broken by position everywhere. A source install needs a
+  Rust toolchain; `JADDLE_NO_NATIVE=1` installs without the kernels, and
+  the solver falls back to its JAX and numpy versions.
+- **Breaking:** the backend name `"numba"` is now `"native"`, everywhere one
+  is chosen: `BoundPropagator(backend=)`, `probe(backend=)`,
+  `CutSeparator(backend=)`, `feasibility_jump(backend=)`, and `solve`'s
+  `probing_backend`, `separation_backend` and `jump_backend`. `"numba"` is
+  rejected with a `ValueError`.
+- numba is no longer a dependency of any extra but `gpu_jump`, whose GPU
+  jump chains (`jaddle._jump_cuda`) stay on numba-cuda.
+
 ## 0.6.0
 
 ### Changed

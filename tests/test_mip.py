@@ -731,7 +731,7 @@ def _bound_at(mip, y, tol=1e-9):
 def test_dual_polish_raises_the_bound_and_stays_below_the_lp(make):
     # Dual ascent from noisy duals: the bound never falls, never passes the
     # LP's optimum, and wins back most of what the noise cost.
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     mip = make()
     optimum, y = _lp_reference(mip)
     polish = jm.DualPolish(mip, mip.integrality)
@@ -761,7 +761,7 @@ def test_dual_polish_raises_the_bound_and_stays_below_the_lp(make):
 def test_dual_polish_takes_a_reduced_cost_off_an_infinite_bound():
     # Columns with no upper bound: noisy duals leave reduced costs that
     # point at it (the bound is -inf), and the ascent moves them off.
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     mip = facility_location()
     assert np.isinf(mip.upper).any()
     optimum, y = _lp_reference(mip)
@@ -788,7 +788,7 @@ def test_dual_sign_fix_spreads_what_one_row_cannot_move():
     # sits at zero reduced cost: lowering one linking row's dual alone
     # only moves the shortfall from z to its x_k, so the ascent's steps
     # stall there. The sign repair moves them together.
-    numba_bound = pytest.importorskip("jaddle._bound_numba")
+    native_bound = pytest.importorskip("jaddle._native").bound
     k = 3
     n = 1 + 2 * k  # z, x_1..x_k, s_1..s_k
     link = sp.hstack([-np.ones((k, 1)), sp.identity(k), sp.csr_matrix((k, k))])
@@ -819,31 +819,47 @@ def test_dual_sign_fix_spreads_what_one_row_cannot_move():
     after, rigorous = _bound_at(mip, polished, tol=0.0)
     assert rigorous and bound - 1e-9 <= after <= optimum + 1e-6 * (1 + abs(optimum))
     # Nothing to do without an infinite bound.
-    boxed, wrong = numba_bound.dual_sign_fix(
+    boxed, wrong = native_bound.dual_sign_fix(
         polish.c, polish.ptr, polish.idx, polish.val, polish.cptr, polish.cidx,
         polish.n_eq, y, np.zeros(n), np.ones(n), polish.margin, 10, 10, 10,
     )
     assert wrong == 0 and np.array_equal(boxed, y)
 
 
-def test_dual_polish_kernel_matches_its_python_source():
-    numba_bound = pytest.importorskip("jaddle._bound_numba")
+def test_dual_ascent_kernel_raises_the_widened_bound():
+    # Each row's step maximises the bound along it, so the coordinate
+    # ascent never lowers the (widened) Lagrangian bound, and moves.
+    native_bound = pytest.importorskip("jaddle._native").bound
     mip = facility_location()
     _, y = _lp_reference(mip)
     A = mip.A.tocsr()
     noisy = y + 0.05 * np.random.default_rng(2).standard_normal(y.size)
+    noisy[mip.n_eq :] = np.maximum(noisy[mip.n_eq :], 0.0)
     args = (
         mip.c, A.indptr.astype(np.int64), A.indices.astype(np.int64), A.data,
         mip.b, mip.n_eq, noisy, mip.lower, mip.upper, mip.integrality, 3, np.inf,
     )
-    compiled, moves = numba_bound.dual_ascent(*args)
-    source, source_moves = numba_bound.dual_ascent.py_func(*args)
-    assert moves == source_moves > 0
-    np.testing.assert_allclose(compiled, source, rtol=1e-12, atol=1e-12)
+    polished, moves = native_bound.dual_ascent(*args)
+    assert moves > 0 and np.all(polished[mip.n_eq :] >= 0.0)
+    A_T = mip.A.T.tocsr()
+
+    def bound(y):
+        constant, r = native_bound.lagrangian_terms(
+            mip.c, A_T.indptr, A_T.indices, A_T.data, mip.b, mip.n_eq, y
+        )
+        return native_bound.widened_box_bound(
+            constant, r, mip.lower, mip.upper, mip.integrality, 0.0
+        )[0]
+
+    before, after = bound(noisy), bound(polished)
+    assert after >= before - 1e-9 * (1 + abs(before)) or not np.isfinite(before)
+    # The same inputs give the same duals (no hidden state).
+    again, again_moves = native_bound.dual_ascent(*args)
+    assert again_moves == moves and np.array_equal(again, polished)
 
 
 def test_dual_polish_option_keeps_the_optimum():
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     keys = {
         "tried", "improved", "closed", "made_rigorous", "gain", "seconds",
         "child_tried", "child_improved", "child_closed", "child_gain",
@@ -866,7 +882,7 @@ def test_dual_polish_option_keeps_the_optimum():
 def test_polish_child_bound_stays_below_the_child_lp():
     # The parent's optimal duals over a child box (one binary fixed), then
     # polished there: higher, and still below the child LP's optimum.
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     mip = knapsack()
     _, y = _lp_reference(mip)
     polish = jm.DualPolish(mip, mip.integrality)
@@ -1285,7 +1301,7 @@ def test_kernel_pump_runs_in_the_tree(monkeypatch):
 def test_local_mip_finds_a_point():
     from jaddle.jaddle_mip import local_mip
 
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     for seed in (3, 5, 7):
         mip = generalised_assignment(seed)
         x, feasible, _ = local_mip(mip, np.zeros(mip.num_variables), seed=seed)
@@ -1295,7 +1311,7 @@ def test_local_mip_finds_a_point():
 def test_shift_and_propagate_finds_a_point():
     from jaddle.jaddle_mip import BoundPropagator, shift_and_propagate
 
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     # At the default tightness (0.8) the greedy shift runs out of room on
     # every seed; at 1.0 it should find each one.
     found = 0
@@ -1311,7 +1327,7 @@ def test_shift_and_propagate_finds_a_point():
 
 @pytest.mark.parametrize("setting, mark", [("local_mip", "l"), ("shift_and_propagate", "s")])
 def test_lp_free_heuristics_in_the_solve(setting, mark):
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     mip = generalised_assignment(5, tightness=1.0)
     result = solve(
         mip,
@@ -1329,7 +1345,7 @@ def test_lp_free_heuristics_in_the_solve(setting, mark):
 def test_propagate_changed_keeps_every_point_and_matches_the_fixed_point():
     import itertools
 
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     rng = np.random.default_rng(1)
     cases = 0
     for _ in range(200):
@@ -1567,7 +1583,7 @@ def test_root_cut_heuristics_run_in_the_background(monkeypatch):
     result = solve(
         mip,
         parallel_heuristics=True,
-        jump_backend="numba",
+        jump_backend="native",
         gomory_cuts=True,
         cut_rounds=5,
         cut_min_progress=1e9,
@@ -2189,8 +2205,8 @@ def test_conflicts_off():
 
 
 # %% Feasibility jump
-NEEDS_NUMBA = pytest.mark.skipif(jm._numba_jump() is None, reason="needs numba")
-JUMP_BACKENDS = ["jax", pytest.param("numba", marks=NEEDS_NUMBA)]
+NEEDS_NATIVE = pytest.mark.skipif(jm._native_jump() is None, reason="needs the native kernels")
+JUMP_BACKENDS = ["jax", pytest.param("native", marks=NEEDS_NATIVE)]
 
 
 def time_indexed(seed=0, jobs=6, horizon=12):
@@ -2297,7 +2313,7 @@ def test_defined_integers_are_the_start_times():
     ) is None
 
 
-@NEEDS_NUMBA
+@NEEDS_NATIVE
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_feasibility_jump_substitutes_defined_integers(seed):
     mip, S = time_indexed(seed)
@@ -2345,15 +2361,15 @@ def test_feasibility_jump_knapsack_and_mixed(backend):
     assert feasible and mip.is_feasible(x)
 
 
-@NEEDS_NUMBA
+@NEEDS_NATIVE
 @pytest.mark.parametrize(
     "make", [generalised_assignment, general_integer, facility_location, knapsack]
 )
-def test_numba_jump_scores_match_a_fresh_computation(make):
+def test_native_jump_scores_match_a_fresh_computation(make):
     # Two-valued variables' scores are updated in place as rows change and
     # weights grow; the rest are recomputed. Either way they must match a
     # computation from scratch at the same point and weights.
-    from jaddle import _jump_numba
+    from jaddle._native import jump as _jump_native
 
     mip = make()
     A, row_lower, row_upper, row_tol, _ = jm._jump_rows(mip, 1e-6)
@@ -2364,8 +2380,8 @@ def test_numba_jump_scores_match_a_fresh_computation(make):
     x = np.clip(np.zeros(mip.num_variables), mip.lower, mip.upper)
     w = np.ones(A.shape[0])
     for moves in (1, 7, 50, 400):
-        done, feasible, target, score = _jump_numba.run(x, w, *rows, *box, moves, 3, *no_improve)
-        _, _, fresh_target, fresh_score = _jump_numba.run(
+        done, feasible, target, score = _jump_native.run(x, w, *rows, *box, moves, 3, *no_improve)
+        _, _, fresh_target, fresh_score = _jump_native.run(
             x.copy(), w.copy(), *rows, *box, 0, 3, *no_improve
         )
         # Equal up to rounding: continuous jump values come from activities
@@ -2376,14 +2392,14 @@ def test_numba_jump_scores_match_a_fresh_computation(make):
             break
 
 
-@NEEDS_NUMBA
+@NEEDS_NATIVE
 @pytest.mark.parametrize("rows", [1, 5, 31, 32, 33, 60])
-def test_numba_jump_value_minimises_the_weighted_violation(rows):
+def test_native_jump_value_minimises_the_weighted_violation(rows):
     # A continuous column in ``rows`` rows: its jump value must reach the
     # least weighted violation over its bounds, which a convex piecewise
     # linear function takes at one of the rows' interval ends. Up to 32 rows
     # (64 ends) they are sorted in place, past that by np.argsort.
-    from jaddle import _jump_numba
+    from jaddle._native import jump as _jump_native
 
     rng = np.random.default_rng(rows)
     a = rng.uniform(0.5, 2.0, rows) * rng.choice([-1.0, 1.0], rows)
@@ -2398,7 +2414,7 @@ def test_numba_jump_value_minimises_the_weighted_violation(rows):
     col_row = np.arange(rows)
     lower, upper = np.array([-10.0]), np.array([10.0])
     buf = np.empty(2 * rows)
-    target, change = _jump_numba._jump(
+    target, change = _jump_native._jump(
         0, np.array([xj]), act, w, col_ptr, col_row, a, row_lower, row_upper,
         lower, upper, np.zeros(1, bool), buf, buf.copy(),
     )
@@ -2414,10 +2430,10 @@ def test_numba_jump_value_minimises_the_weighted_violation(rows):
 
 
 def test_root_jumps_start_before_the_root_lp_on_every_lane(monkeypatch):
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     mip = knapsack()
     search = search_for(
-        mip, monkeypatch, parallel_heuristics=True, jump_backend="numba", jump_threads=3
+        mip, monkeypatch, parallel_heuristics=True, jump_backend="native", jump_threads=3
     )
     submitted = []
     monkeypatch.setattr(
@@ -2438,13 +2454,13 @@ def test_root_jumps_start_before_the_root_lp_on_every_lane(monkeypatch):
     submitted.clear()
     assert not search.launch_root_jumps(mip.lower, mip.upper) and not submitted
     off = search_for(
-        mip, monkeypatch, parallel_heuristics=True, jump_backend="numba",
+        mip, monkeypatch, parallel_heuristics=True, jump_backend="native",
         root_jump_seconds=0,
     )
     assert not off.launch_root_jumps(mip.lower, mip.upper)
 
 
-@NEEDS_NUMBA
+@NEEDS_NATIVE
 def test_early_jump_job_stops_when_done():
     # An infeasible row: the jump would run to its deadline. With ``done``
     # set it stops after its first chunk.
@@ -2465,14 +2481,14 @@ def test_early_jump_job_stops_when_done():
     done.set()
     started = time.time()
     _, feasible, steps = jm._early_jump_job(
-        lambda: False, done, mip, np.zeros(n), deadline=time.time() + 30, backend="numba"
+        lambda: False, done, mip, np.zeros(n), deadline=time.time() + 30, backend="native"
     )
     assert not feasible and steps <= 1000 and time.time() - started < 10
     # Skipped outright once there is an incumbent.
     assert jm._early_jump_job(lambda: True, done, mip, np.zeros(n)) == (None, False, None)
 
 
-@NEEDS_NUMBA
+@NEEDS_NATIVE
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_improving_jump_finds_better_points(seed):
     mip = generalised_assignment(seed)
@@ -2493,12 +2509,12 @@ def test_improving_jump_finds_better_points(seed):
     assert mip.c @ y <= cutoff + 1e-6 * (1 + abs(cutoff))
 
 
-def test_improving_jump_needs_numba():
+def test_improving_jump_needs_native():
     with pytest.raises(ValueError, match="improve"):
         jm.feasibility_jump(knapsack(), np.zeros(15), improve=True, backend="jax")
 
 
-@NEEDS_NUMBA
+@NEEDS_NATIVE
 def test_root_improving_jump_in_the_search(monkeypatch):
     calls = []
     real = jm._BranchAndBound.improve_jump
@@ -2518,6 +2534,21 @@ def test_root_improving_jump_in_the_search(monkeypatch):
     assert result["objective"] <= mip.sign * (calls[0] + mip.offset) + 1e-9
 
 
+def test_numba_backend_name_is_gone():
+    # The compiled kernels are native (Rust) now: the old name is refused.
+    mip = knapsack()
+    with pytest.raises(ValueError, match="native"):
+        jm.feasibility_jump(mip, np.zeros(15), backend="numba")
+    with pytest.raises(ValueError, match="native"):
+        jm.CutSeparator(mip, mip.lower, mip.upper, backend="numba")
+    with pytest.raises(ValueError, match="native"):
+        jm.BoundPropagator(mip.A, mip.row_lower, mip.row_upper, mip.integrality, backend="numba")
+    with pytest.raises(ValueError, match="native"):
+        jm.probe(mip.A, mip.row_lower, mip.row_upper, mip.integrality, mip.lower, mip.upper, backend="numba")
+    with pytest.raises(ValueError, match="native"):
+        solve(mip, separation_backend="numba")
+
+
 def test_jump_backend_is_checked():
     with pytest.raises(ValueError, match="jump backend"):
         jm.feasibility_jump(knapsack(), np.zeros(15), backend="cuda")
@@ -2525,12 +2556,12 @@ def test_jump_backend_is_checked():
         solve(knapsack(), jump_backend="cuda")
 
 
-@NEEDS_NUMBA
-def test_numba_jump_takes_no_device_data():
+@NEEDS_NATIVE
+def test_native_jump_takes_no_device_data():
     mip = knapsack()
     data = jm._jump_data(mip, mip.lower, mip.upper, 1e-6)
     with pytest.raises(ValueError, match="device"):
-        jm.feasibility_jump(mip, np.zeros(15), data=data, backend="numba")
+        jm.feasibility_jump(mip, np.zeros(15), data=data, backend="native")
 
 
 @pytest.mark.parametrize("backend", JUMP_BACKENDS)
@@ -3328,7 +3359,7 @@ def test_node_points_are_rounded_in_the_background(monkeypatch):
             in_tree.append(evaluating[-1] if evaluating else False)
         out = real_submit(self, lane, kind, *args, **kwargs)
         if kind == "fixprop" and lane == "round":
-            # Finish the job now: a slow one (the numba jump's compile on a
+            # Finish the job now: a slow one (a long jump on a
             # slow runner) would keep the lane busy for the whole search,
             # and a busy lane takes no node points.
             self.jobs[lane][-1][1].result()
@@ -3348,7 +3379,7 @@ def test_node_points_are_rounded_in_the_background(monkeypatch):
     mip = generalised_assignment(2)
     ref = reference(mip)
     # Without cuts, which close the model at the root.
-    options = dict(parallel_heuristics=True, jump_backend="numba", max_nodes=60, cuts=False)
+    options = dict(parallel_heuristics=True, jump_backend="native", max_nodes=60, cuts=False)
     result = solve(mip, fix_and_propagate=False, **options)
     assert result["status"] in ("optimal", "node_limit")
     assert result["background_roundings"] == len(in_tree) > 0
@@ -3365,7 +3396,7 @@ def test_node_points_are_rounded_in_the_background(monkeypatch):
 def test_node_heuristic_job_jumps_when_rounding_fails():
     """The background node job: fix-and-propagate, and when that fails, an
     improving jump from the point for the given seconds (marked ``"J"``)."""
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     mip = knapsack()
     x = np.full(mip.num_variables, 0.5)
     rows = jm.BoundPropagator(mip.A, mip.row_lower, mip.row_upper, mip.integrality)
@@ -3393,10 +3424,10 @@ def test_background_jumps_fill_every_lane_with_restarts(monkeypatch):
     """With ``jump_threads`` lanes, a new incumbent gets one improving
     slice and every other idle lane a restart (``jump_restarts``) from a
     perturbed incumbent or a node point; none sits idle."""
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     mip = knapsack()
     search = search_for(
-        mip, monkeypatch, parallel_heuristics=True, jump_backend="numba", jump_threads=3
+        mip, monkeypatch, parallel_heuristics=True, jump_backend="native", jump_threads=3
     )
     assert search.workers.LANES == ("jump", "jump1", "jump2", "round")
     submitted = []
@@ -3413,7 +3444,7 @@ def test_background_jumps_fill_every_lane_with_restarts(monkeypatch):
     search.schedule_improve_jump()
     assert [kind for _, kind in submitted] == ["jumprestart"] * 3
     off = search_for(
-        mip, monkeypatch, parallel_heuristics=True, jump_backend="numba",
+        mip, monkeypatch, parallel_heuristics=True, jump_backend="native",
         jump_threads=2, jump_restarts=False,
     )
     submitted.clear()
@@ -3653,7 +3684,7 @@ def test_gub_cover_cuts_are_valid(seed):
     for cols, coef, rhs in cuts:
         assert np.all(feasible[:, cols] @ coef <= rhs + 1e-9)
         assert coef @ x[cols] > rhs
-    kernel = jm._numba_separate()
+    kernel = jm._native_separate()
     if kernel is not None:
         got = kernel.gub_cover_cuts(
             idx, a, b, x, lower, upper, is_binary, gub, jm._KNAPSACK_TOL
@@ -3769,7 +3800,7 @@ def test_cover_separators_return_each_cut_once():
     keys = {(c.tobytes(), f.tobytes(), r) for c, f, r in cuts}
     assert len(keys) == len(cuts) == 2
     assert any(np.abs(f).max() == 2.0 for _, f, _ in cuts)
-    kernel = jm._numba_separate()
+    kernel = jm._native_separate()
     if kernel is not None:
         got = kernel.cover_cuts(
             idx, w, 0.0, x, lower, upper, is_binary, jm._COVER_ORDERS, jm._KNAPSACK_TOL
@@ -4449,7 +4480,7 @@ def test_variable_bound_cmir_is_stronger():
     assert plain is None or efficacy(substituted) > efficacy(plain) + 1e-6
 
 
-@pytest.mark.parametrize("backend", ["numpy", "jax", "numba"])
+@pytest.mark.parametrize("backend", ["numpy", "jax", "native"])
 def test_variable_bound_ties_give_the_cut_set_inequality(backend):
     # A node set with net demand 1, inflows y0, y1 and outflows y2, y3, each
     # arc y_j <= 82·z_j (beasleyC3's two-node cut sets). At the LP point
@@ -4457,8 +4488,8 @@ def test_variable_bound_ties_give_the_cut_set_inequality(backend):
     # bounds (y = 0 = 82·z). The outflows must take their lower bound (the
     # MIR drops them) and the inflows their VUBs, giving z0 + z1 >= 1. With
     # the VUB taken on every tie the cut had 81·(z2 + z3) − y2 − y3 terms.
-    if backend == "numba" and jm._numba_separate() is None:
-        pytest.skip("needs numba")
+    if backend == "native" and jm._native_separate() is None:
+        pytest.skip("needs the native kernels")
     u = 82.0
     A = np.zeros((5, 8))
     A[0, :4] = [-1.0, -1.0, 1.0, 1.0]  # y2 + y3 − y0 − y1 <= −1
@@ -4505,12 +4536,15 @@ def test_node_bound_stop_keeps_the_optimum(make):
     assert_solved(off, mip, ref)
     assert off["bound_stops"] == 0
     if make is general_integer:
-        # Without sub-MIP heuristics, so the two trees differ only by the
-        # stop, and without zero-half cuts or cut post-processing, which
-        # leave too small a tree for it to save LP work (without any cuts
-        # the two trees differ).
+        # Without sub-MIP heuristics or the feasibility jump (whose random
+        # moves find other incumbents once the stop changes the node
+        # points), so the two trees differ only by the stop, and without
+        # zero-half cuts or cut post-processing, which leave too small a
+        # tree for it to save LP work (without any cuts the two trees
+        # differ).
         plain = dict(
-            rins_seconds=0.0, rens_seconds=0.0, zero_half_cuts=False, cut_postprocess=False
+            rins_seconds=0.0, rens_seconds=0.0, zero_half_cuts=False,
+            cut_postprocess=False, feasibility_jump=False,
         )
         on = solve(mip, node_bound_stop=True, **plain)
         off = solve(mip, node_bound_stop=False, **plain)
@@ -4684,13 +4718,13 @@ def test_batched_separation_matches_numpy(make):
                 )
 
 
-@NEEDS_NUMBA
+@NEEDS_NATIVE
 @pytest.mark.parametrize(
     "make",
     [knapsack, general_integer, facility_location, generalised_assignment,
      lambda: fixed_charge()[0]],
 )
-def test_numba_separation_matches_numpy(make):
+def test_native_separation_matches_numpy(make):
     mip = make()
     x, _ = vertex_and_basis(mip)
     rng = np.random.default_rng(0)
@@ -4704,7 +4738,7 @@ def test_numba_separation_matches_numpy(make):
                 cmir_per_row=width,
             )
             ref = jm.CutSeparator(mip, mip.lower, mip.upper, backend="numpy", **kwargs)(point)
-            got = jm.CutSeparator(mip, mip.lower, mip.upper, backend="numba", **kwargs)(point)
+            got = jm.CutSeparator(mip, mip.lower, mip.upper, backend="native", **kwargs)(point)
             assert [cut[0] for cut in got] == [cut[0] for cut in ref]
             for (_, *mine), (_, *theirs) in zip(got, ref):
                 assert np.array_equal(mine[0], theirs[0])
@@ -4712,13 +4746,13 @@ def test_numba_separation_matches_numpy(make):
                 assert mine[2] == pytest.approx(theirs[2], rel=1e-9, abs=1e-12)
 
 
-@NEEDS_NUMBA
-def test_numba_separation_keeps_clique_and_implied_cuts_first():
+@NEEDS_NATIVE
+def test_native_separation_keeps_clique_and_implied_cuts_first():
     mip = facility_location()
     x, _ = vertex_and_basis(mip)
     graph = jm.ConflictGraph([mip], mip.lower, mip.upper)
     ref = jm.CutSeparator(mip, mip.lower, mip.upper, backend="numpy", conflict_graph=graph)(x)
-    got = jm.CutSeparator(mip, mip.lower, mip.upper, backend="numba", conflict_graph=graph)(x)
+    got = jm.CutSeparator(mip, mip.lower, mip.upper, backend="native", conflict_graph=graph)(x)
     assert [cut[0] for cut in got] == [cut[0] for cut in ref]
 
 
@@ -4885,10 +4919,10 @@ def test_solve_with_cut_settings_finds_the_optimum(settings):
     assert result["objective"] == pytest.approx(reference["objective"], abs=1e-6)
 
 
-def test_auto_separation_backend_is_numba_when_installed():
+def test_auto_separation_backend_is_native_when_installed():
     mip = knapsack()
     separator = jm.CutSeparator(mip, mip.lower, mip.upper)
-    assert separator.backend == ("jax" if jm._numba_separate() is None else "numba")
+    assert separator.backend == ("jax" if jm._native_separate() is None else "native")
     with pytest.raises(ValueError, match="backend"):
         jm.CutSeparator(mip, mip.lower, mip.upper, backend="cuda")
 
@@ -4906,10 +4940,10 @@ def _random_bound_inputs(seed, n=300, m=120):
     return A, c, b, lower, upper, y, rng.random(n) < 0.5
 
 
-@NEEDS_NUMBA
+@NEEDS_NATIVE
 @pytest.mark.parametrize("seed", range(4))
-def test_numba_bounds_match_numpy(seed):
-    from jaddle import _bound_numba
+def test_native_bounds_match_numpy(seed):
+    from jaddle._native import bound as _bound_native
 
     A, c, b, lower, upper, y, is_int = _random_bound_inputs(seed)
     n_eq = 30
@@ -4923,7 +4957,7 @@ def test_numba_bounds_match_numpy(seed):
     # The box bound, with and without infinite terms dropped.
     for tol, rr in ((0.0, r), (1e300, r), (0.0, np.where(np.isfinite(lower) & np.isfinite(upper), r, 0.0))):
         want = jm._box_bound_numpy(constant, rr, lower, upper, tol)
-        got = _bound_numba.box_bound(constant, rr, lower, upper, tol)
+        got = _bound_native.box_bound(constant, rr, lower, upper, tol)
         assert got[1] == want[1]
         assert got[0] == pytest.approx(want[0], rel=1e-12) or got[0] == want[0] == -np.inf
     # Widened continuous bounds (``bound_over``).
@@ -4931,13 +4965,13 @@ def test_numba_bounds_match_numpy(seed):
     wlo = np.where(cont, lower - 1e-7 * (1.0 + np.abs(lower)), lower)
     wup = np.where(cont, upper + 1e-7 * (1.0 + np.abs(upper)), upper)
     want = jm._box_bound_numpy(constant, r, wlo, wup, 1e300)
-    got = _bound_numba.widened_box_bound(constant, r, lower, upper, is_int, 1e300)
+    got = _bound_native.widened_box_bound(constant, r, lower, upper, is_int, 1e300)
     assert got[1] == want[1] and got[0] == pytest.approx(want[0], rel=1e-12)
 
 
-@NEEDS_NUMBA
+@NEEDS_NATIVE
 @pytest.mark.parametrize("seed", range(4))
-def test_numba_exact_side_bound_matches_numpy(seed):
+def test_native_exact_side_bound_matches_numpy(seed):
     A, c, b, lower, upper, y, is_int = _random_bound_inputs(seed)
     mip = types.SimpleNamespace(A=A, b=b, c=c, n_eq=30)
     # Round-off reduced costs at infinite bounds: zeroed, not -inf.
@@ -5089,7 +5123,7 @@ def test_row_chunks_keep_every_row_in_order():
     assert len(jm._row_chunks(rows, A_ptr, 10 * jm._CHUNK_SCRATCH, 4)) <= 4
 
 
-@NEEDS_NUMBA
+@NEEDS_NATIVE
 @pytest.mark.parametrize(
     "make",
     [facility_location, generalised_assignment, lambda: fixed_charge()[0]],
@@ -5099,8 +5133,8 @@ def test_threaded_separation_gives_the_same_cuts(make, monkeypatch):
     mip = make()
     x, _ = vertex_and_basis(mip)
     kwargs = dict(aggregate_integers=True, max_aggregation=4, aggregation_width=3)
-    one = jm.CutSeparator(mip, mip.lower, mip.upper, backend="numba", threads=1, **kwargs)
-    many = jm.CutSeparator(mip, mip.lower, mip.upper, backend="numba", threads=4, **kwargs)
+    one = jm.CutSeparator(mip, mip.lower, mip.upper, backend="native", threads=1, **kwargs)
+    many = jm.CutSeparator(mip, mip.lower, mip.upper, backend="native", threads=4, **kwargs)
     rows = one.tight_rows(x)
     assert len(jm._row_chunks(rows, one.A.indptr, x.size, 4)) > 1
     ref, got = one(x), many(x)
@@ -5153,9 +5187,9 @@ def test_lift_cover_stops_only_when_not_violated(seed):
         # Not violated: no cut (``None``), or lifted in full when no item
         # outside the cover is at zero.
         assert got is None or np.array_equal(got, ref)
-    numba_kernel = jm._numba_separate()
-    if numba_kernel is not None:
-        ok, pi = numba_kernel._lift_cover(cover, w, z, capacity)
+    native_kernel = jm._native_separate()
+    if native_kernel is not None:
+        ok, pi = native_kernel._lift_cover(cover, w, z, capacity)
         assert ok == (got is not None)
         if ok:
             assert np.array_equal(pi, ref)
@@ -6090,7 +6124,7 @@ def restricted_optimum(mip, lower, upper):
     return result.fun if result.success else None
 
 
-PROBE_BACKENDS = ["numpy", "jax", pytest.param("numba", marks=NEEDS_NUMBA)]
+PROBE_BACKENDS = ["numpy", "jax", pytest.param("native", marks=NEEDS_NATIVE)]
 
 
 @pytest.mark.parametrize("backend", PROBE_BACKENDS)
@@ -6155,7 +6189,7 @@ def test_probing_proves_an_empty_box():
         ),
         np.ones(n, bool),
     )
-    for backend in ("numpy", "jax") + (("numba",) if jm._numba_probe() else ()):
+    for backend in ("numpy", "jax") + (("native",) if jm._native_probe() else ()):
         probed = jm.probe(
             mip.A, mip.row_lower, mip.row_upper, mip.integrality, mip.lower, mip.upper,
             backend=backend,
@@ -6991,8 +7025,8 @@ def test_node_lp_options_are_checked():
         )
 
 
-@NEEDS_NUMBA
-def test_numba_jump_is_deterministic():
+@NEEDS_NATIVE
+def test_native_jump_is_deterministic():
     # Chunk sizes follow a fixed schedule, so a run depends only on its inputs.
     mip = generalised_assignment(1)
     start = np.zeros(mip.num_variables)
@@ -7277,8 +7311,8 @@ def test_background_job_errors_reach_the_search():
         workers.shutdown()
 
 
-@NEEDS_NUMBA
-def test_numba_jump_stops_when_asked():
+@NEEDS_NATIVE
+def test_native_jump_stops_when_asked():
     import threading
 
     stop = threading.Event()
@@ -7476,17 +7510,17 @@ def test_probing_follows_chains_past_five_passes(backend):
     assert kept <= 2 if backend == "jax" else kept > 2
 
 
-@NEEDS_NUMBA
+@NEEDS_NATIVE
 @pytest.mark.parametrize(
     "make",
     [knapsack, general_integer, facility_location, generalised_assignment,
      lambda: coverage_chains(depth=8)],
 )
-def test_numba_probing_matches_numpy(make):
+def test_native_probing_matches_numpy(make):
     mip = make()
     args = (mip.A, mip.row_lower, mip.row_upper, mip.integrality, mip.lower, mip.upper)
     ref = jm.probe(*args, backend="numpy")
-    got = jm.probe(*args, backend="numba")
+    got = jm.probe(*args, backend="native")
     assert got.infeasible == ref.infeasible and got.probed == ref.probed
     assert np.array_equal(got.lower, ref.lower) and np.array_equal(got.upper, ref.upper)
     for var, (ref_down, ref_up) in ref.cache.sides.items():
@@ -7536,15 +7570,15 @@ def test_probing_conflicts_join_the_conflict_graph():
     assert graph.add_implications(probed.cache, mip.lower, mip.upper, mip.integrality, max_edges=0) == 0
 
 
-@NEEDS_NUMBA
-def test_numba_probing_counts_implications_as_progress():
+@NEEDS_NATIVE
+def test_native_probing_counts_implications_as_progress():
     # Nothing is fixed or tightened, but each probe implies bounds.
     mip = two_binaries_through_a_link()
     args = (mip.A, mip.row_lower, mip.row_upper, mip.integrality, mip.lower, mip.upper)
     numpy = jm.probe(*args, backend="numpy", max_useless=1)
-    numba = jm.probe(*args, backend="numba", max_useless=1)
-    assert numpy.tightened == numba.tightened == 0
-    assert numpy.probed == 1 and numba.probed == 3
+    native = jm.probe(*args, backend="native", max_useless=1)
+    assert numpy.tightened == native.tightened == 0
+    assert numpy.probed == 1 and native.probed == 3
 
 
 def test_solve_reports_probing_conflicts():
@@ -8796,20 +8830,20 @@ def test_lp_bounds_take_branched_implied_bounds_rounded_outward():
     np.testing.assert_array_equal(jm._BranchAndBound.lp_lower(search, lower), [1.0, 0.0, 0.0])
 
 
-# -- numba bound propagation ----------------------------------------------------------
+# -- native bound propagation ---------------------------------------------------------
 
 
-@pytest.mark.skipif(jm._numba_propagate() is None, reason="needs numba")
+@pytest.mark.skipif(jm._native_propagate() is None, reason="needs the native kernels")
 @pytest.mark.parametrize(
     "make",
     [knapsack, general_integer, facility_location, generalised_assignment,
      lambda: random_binary_rows(4), lambda: penalty_cycle(9)],
 )
-def test_numba_propagation_matches_numpy_bit_for_bit(make):
+def test_native_propagation_matches_numpy_bit_for_bit(make):
     mip = make()
     rng = np.random.default_rng(0)
     args = (mip.A, mip.row_lower, mip.row_upper, mip.integrality)
-    fast = jm.BoundPropagator(*args, backend="numba")
+    fast = jm.BoundPropagator(*args, backend="native")
     slow = jm.BoundPropagator(*args, backend="numpy")
     outcomes = set()
     for trial in range(200):
@@ -8837,12 +8871,12 @@ def test_numba_propagation_matches_numpy_bit_for_bit(make):
     assert outcomes == {True, False}  # both kinds of box were tried
 
 
-@pytest.mark.skipif(jm._numba_propagate() is None, reason="needs numba")
-def test_cutoff_propagator_uses_the_numba_kernel_with_the_cutoff():
+@pytest.mark.skipif(jm._native_propagate() is None, reason="needs the native kernels")
+def test_cutoff_propagator_uses_the_native_kernel_with_the_cutoff():
     mip = knapsack()
     cutoff = [np.inf]
     args = (mip.A, mip.row_lower, mip.row_upper, mip.c, mip.integrality, lambda: cutoff[0])
-    fast = jm.CutoffPropagator(*args, backend="numba")
+    fast = jm.CutoffPropagator(*args, backend="native")
     slow = jm.CutoffPropagator(*args, backend="numpy")
     for value in (np.inf, -60.0, -100.0, -1e9):
         cutoff[0] = value
@@ -10750,8 +10784,8 @@ def test_clean_cut_drops_roundoff_cuts():
     assert kept is not None
 
 
-def test_numba_clean_cut_drops_roundoff_cuts():
-    sn = pytest.importorskip("jaddle._separate_numba")
+def test_native_clean_cut_drops_roundoff_cuts():
+    sn = pytest.importorskip("jaddle._native").separate
     lower, upper = np.zeros(3), np.ones(3)
     ok, *_ = sn._clean_cut(
         np.array([0], np.int64), np.array([6.2e-9]), 1e-9, lower, upper, 1e-6
@@ -11540,7 +11574,7 @@ def test_settings_queue_switches_lean_cuts_off():
 def test_settings_queue_switches_dual_polish_off_in_the_tree():
     # Off at the first poll: only the root's first evaluation, before that
     # poll, is polished, and no child is; the optimum is unchanged.
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     mip = general_integer(seed=4, n=20, m_eq=3, m_ineq=14)
     queue = jm.SettingsQueue()
     queue.put(dual_polish=False)
@@ -11555,7 +11589,7 @@ def test_settings_queue_switches_dual_polish_off_in_the_tree():
 def test_settings_queue_switches_dual_polish_back_on():
     # The polisher is kept while off, so it resumes; one that was off at the
     # start has none to resume and the change is skipped.
-    pytest.importorskip("numba")
+    pytest.importorskip("jaddle._native")
     mip = facility_location()
     ref = reference(mip)
     queue = jm.SettingsQueue()

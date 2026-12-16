@@ -25,10 +25,11 @@ jobs:
             exit 1
           fi
 
-  # Platform wheels with the compiled dejavu (jaddle._dejavu). It uses no
-  # Python API beyond a stub, so one stable-ABI (abi3) wheel per platform
-  # serves Python 3.11 and later. Other platforms install the sdist, which
-  # compiles it if it can and otherwise falls back to igraph.
+  # Platform wheels with the compiled extensions: the native kernels
+  # (jaddle._native, rust/) and dejavu (jaddle._dejavu). Both use the stable
+  # ABI, so one abi3 wheel per platform serves Python 3.11 and later. Other
+  # platforms install the sdist, which needs a Rust toolchain (or
+  # JADDLE_NO_NATIVE=1) and compiles dejavu if it can.
   wheels:
     needs: check-tag
     strategy:
@@ -47,8 +48,11 @@ jobs:
           CIBW_SKIP: "*-musllinux_*"
           CIBW_ARCHS: native
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          # The manylinux images have no Rust: install it in the container.
+          CIBW_BEFORE_ALL_LINUX: curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          CIBW_ENVIRONMENT_LINUX: PATH="$HOME/.cargo/bin:$PATH"
           CIBW_TEST_COMMAND: >-
-            python -c "from jaddle import _bliss; assert _bliss.dejavu_available(), 'jaddle._dejavu missing'"
+            python -c "from jaddle import _bliss, _native; assert _bliss.dejavu_available(), 'jaddle._dejavu missing'"
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}
