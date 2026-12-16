@@ -13,6 +13,14 @@
   slots with arrays; and the propagation after a node's reduced-cost
   fixing starts from the tightened columns' rows alone
   (`incremental_propagation`). Cuts and slots are the same as before.
+- Cheaper reliability branching on the device (`strong_backend="jax"`).
+  No-goods (`learn_nogood`) are minimised on their own thread, with
+  incremental propagation and deletion in halving blocks, and join the
+  conflict pool at the next conflict pass. Strong branching's screen,
+  child LPs and child bounds run on their own thread (on a GPU the LP call
+  only returns when its loop is done), launched for every member of a
+  batch before any is evaluated (`prelaunch_strong`). On ns1830653
+  (threshold 2, 120 s): 185 → 273 strong-branched nodes.
 
 - The MIP solver's CPU kernels are written in Rust (`rust/`, built as
   `jaddle._native` with PyO3 and setuptools-rust) instead of numba:

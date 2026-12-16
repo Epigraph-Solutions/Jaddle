@@ -2190,6 +2190,7 @@ def test_nogood_is_minimal(monkeypatch):
     search.root_lower, search.root_upper = mip.lower.copy(), mip.upper.copy()
     box = np.array([1.0, 1.0, 1.0, 0.0])
     search.learn_nogood(box, box.copy())
+    search.collect_nogoods(wait=True)  # the filter runs on its own thread
     assert len(search.conflicts) == 1
     idx, coef, offset, objective = search.conflicts.rows[0]
     assert list(idx) == [0, 1] and list(coef) == [1.0, 1.0]

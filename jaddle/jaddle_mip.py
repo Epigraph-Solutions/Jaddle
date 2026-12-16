@@ -501,14 +501,7 @@ class BoundPropagator:
         ``__call__``'s but may differ from them. Without the native kernels, ``__call__``."""
         if self._kernel is None or self.vals.size == 0:
             return self(lower, upper)
-        if self._row_ptr is None:
-            csr = sp.csc_matrix(
-                (self.vals, self.rows, self.col_ptr), shape=(self.m, self.n)
-            ).tocsr()
-            csr.sort_indices()
-            self._row_ptr = csr.indptr.astype(np.int64)
-            self._row_cols = csr.indices.astype(np.int64)
-            self._row_vals = csr.data.astype(np.float64)
+        self.row_major()
         lower, upper, infeasible = self._kernel.propagate_changed(
             self.rows,
             self.vals,
@@ -529,6 +522,19 @@ class BoundPropagator:
             _ROUND_SLACK,
         )
         return lower, upper, bool(infeasible)
+
+    def row_major(self):
+        """The rows in CSR (``_row_ptr``, ``_row_cols``, ``_row_vals``), for
+        ``propagate_changed``: built once, then kept. The pointer is set
+        last, so a thread that sees it sees the other two."""
+        if self._row_ptr is None:
+            csr = sp.csc_matrix(
+                (self.vals, self.rows, self.col_ptr), shape=(self.m, self.n)
+            ).tocsr()
+            csr.sort_indices()
+            self._row_cols = csr.indices.astype(np.int64)
+            self._row_vals = csr.data.astype(np.float64)
+            self._row_ptr = csr.indptr.astype(np.int64)
 
     def _activities(self, lower, upper):
         """Per-entry extreme contributions and per-row extreme activities."""
@@ -5121,6 +5127,48 @@ def postprocess_cuts(cuts, lower, upper, integrality):
         (family, idx, coef[ptr[k] : ptr[k + 1]], float(rhs[k]))
         for k, ((family, idx, _, _), _) in enumerate(zip(cuts, idxs))
     ]
+
+
+def _nogood_job(prop, incremental, root_lower, root_upper, lower, upper, fixed):
+    """``_BranchAndBound.learn_nogood``'s deletion filter (on its thread):
+    the binary fixings ``fixed`` of the box ``lower``/``upper``, cut down
+    to a set that ``prop`` still finds infeasible over the root box, or
+    ``None`` when the fixings alone are not infeasible.
+
+    Each trial box differs from the root box only in the fixings it keeps:
+    when the root box is a fixed point of the rows (``incremental``),
+    propagation from those columns' rows alone (``propagate_changed``)
+    suffices, as in ``child_propagate``. Infeasibility it finds is real;
+    one it misses only keeps a fixing, so the no-good stays valid. The
+    deletion goes in blocks, halving the block each pass: a conflict of a
+    few of many fixings sheds most of them in a few large deletions, and
+    the last pass (blocks of one) is the plain deletion filter over what is
+    left, so no single fixing can still be dropped."""
+
+    def infeasible(keep):
+        lo, up = root_lower.copy(), root_upper.copy()
+        lo[keep] = lower[keep]
+        up[keep] = upper[keep]
+        if incremental:
+            return prop.propagate_changed(lo, up, keep)[2]
+        return prop(lo, up)[2]
+
+    if not infeasible(fixed):
+        return None  # the box needed more than its binary fixings
+    kept = np.asarray(fixed)
+    block = max(kept.size // 2, 1)
+    while True:
+        i = 0
+        while i < kept.size:
+            trial = np.concatenate([kept[:i], kept[i + block :]])
+            if trial.size and infeasible(trial):
+                kept = trial
+            else:
+                i += block
+        if block == 1:
+            break
+        block = max(block // 2, 1)
+    return kept
 
 
 class CutSeparator:
@@ -13799,6 +13847,12 @@ class _BranchAndBound:
         self.dive_starts = None  # this batch's GPU dive starts, when due
         self.in_flight = None  # the batch on the device (``pipeline_batches``)
         self._device_thread = None  # dispatches its LPs (``on_device_thread``)
+        self._strong_thread = None  # strong branching's device work (``strong_thread``)
+        self._nogood_thread = None  # no-good deletion filters (``learn_nogood``)
+        self._nogood_jobs = []  # (future, lower, upper) not yet collected
+        # The batch's first pass (``prelaunch_strong``), by member id: its
+        # terms and, when launched, its strong branching's ``pending``.
+        self.prelaunched = {}
         self.pending_children = None  # its children, on the device
         self.deferred_roundings = []
         self.batched_children = 0
@@ -16435,39 +16489,58 @@ class _BranchAndBound:
     def learn_nogood(self, lower, upper, max_size=64):
         """A no-good from a child box that propagation found infeasible: its
         binary fixings (against the root box), cut down by a deletion filter
-        to a set that propagation still finds infeasible."""
+        to a set that propagation still finds infeasible. The filter runs on
+        the no-good thread (``_nogood_job``); ``collect_nogoods`` adds its
+        result to the pool from the main thread. On ns1830653 the filter
+        was a third of strong branching's time on the main thread."""
         if self.conflicts is None or self.propagator is None:
             return
+        self.collect_nogoods()
         root_lower, root_upper = self.root_lower, self.root_upper
         binary = self.is_int & (root_lower == 0.0) & (root_upper == 1.0)
         fixed = np.flatnonzero(binary & (lower == upper))
         if fixed.size == 0 or fixed.size > max_size:
             return
+        prop = self.propagator
+        incremental = self.incremental_propagation and self.incremental_base_ok(prop)
+        if incremental:
+            prop.row_major()  # built here, not by two threads at once
+        lower, upper = np.array(lower, np.float64), np.array(upper, np.float64)
+        if self._nogood_thread is None:
+            from concurrent.futures import ThreadPoolExecutor
 
-        def infeasible(keep):
-            lo, up = root_lower.copy(), root_upper.copy()
-            lo[keep] = lower[keep]
-            up[keep] = upper[keep]
-            return self.propagator(lo, up)[2]
+            self._nogood_thread = ThreadPoolExecutor(1, thread_name_prefix="jaddle-nogood")
+        future = self._nogood_thread.submit(
+            _nogood_job, prop, incremental, root_lower, root_upper, lower, upper, fixed
+        )
+        self._nogood_jobs.append((future, lower, upper))
 
-        if not infeasible(fixed):
-            return  # the box needed more than its binary fixings
-        kept = list(fixed)
-        for j in list(fixed):
-            trial = [k for k in kept if k != j]
-            if trial and infeasible(np.array(trial)):
-                kept = trial
-        kept = np.array(kept)
-        self.bump_conflict(lower, upper, cols=kept)
-        # The root box may hold reduced-cost fixings, which keep only the
-        # solutions better than the cutoff: so does the no-good.
-        self.conflicts.set_cutoff(self.proof_cutoff())
-        self.conflicts.add_nogood(kept[lower[kept] == 1.0], kept[lower[kept] == 0.0])
+    def collect_nogoods(self, wait=False):
+        """Add the no-goods the no-good thread has finished (all of them,
+        waited for, with ``wait``) to the conflict pool."""
+        if not self._nogood_jobs:
+            return
+        left = []
+        for future, lower, upper in self._nogood_jobs:
+            if not (wait or future.done()):
+                left.append((future, lower, upper))
+                continue
+            kept = future.result()
+            if kept is None:
+                continue
+            self.bump_conflict(lower, upper, cols=kept)
+            # The root box may hold reduced-cost fixings, which keep only the
+            # solutions better than the cutoff: so does the no-good.
+            self.conflicts.set_cutoff(self.proof_cutoff())
+            self.conflicts.add_nogood(kept[lower[kept] == 1.0], kept[lower[kept] == 0.0])
+        self._nogood_jobs = left
 
     def conflict_propagate(self, lower, upper):
         """Propagate the conflict pool over a node box, alternating with the
         rows while either tightens it. Returns ``(lower, upper,
         infeasible)``."""
+        if self.conflicts is not None:
+            self.collect_nogoods()
         if self.conflicts is None or not len(self.conflicts):
             return lower, upper, False
         self.conflicts.set_cutoff(self.proof_cutoff())
@@ -17167,13 +17240,13 @@ class _BranchAndBound:
             return out
 
         valid = padded(np.ones(count, bool), False)
-        screened = kernels.screen(
-            np.asarray(lower, np.float64),
-            np.asarray(upper, np.float64),
+        screen_args = (
+            np.array(lower, np.float64),
+            np.array(upper, np.float64),
             padded(candidates.astype(np.int32)),
             valid,
             padded(x[candidates].astype(np.float64), 0.5),
-            np.asarray(terms[1], np.float64),
+            np.array(terms[1], np.float64),
             np.float64(terms[0]),
             padded(est_down.astype(np.float64)),
             padded(est_up.astype(np.float64)),
@@ -17182,34 +17255,64 @@ class _BranchAndBound:
             np.float64(self.cutoff()),
         )
         width = 2 * kernels.k
-        with self.node_settings():
-            warm_starts = jax.tree.map(
-                lambda leaf: jnp.broadcast_to(leaf, (width,) + jnp.shape(leaf)),
-                _cast_warm(warm[0], self.node_dtype),
-            )
         steps = _step_sizes(warm[1])
-        if steps is not None:
-            # The parent's step sizes, for every child.
-            dtype = _wide(self.node_dtype)
-            steps = tuple(jnp.full(width, value, dtype) for value in steps)
-        out, _ = self.node_batch(
-            screened["lp_lower"],
-            screened["lp_upper"],
-            warm_starts,
-            self.strong_epochs,
-            steps,
-        )
-        bounds = kernels.child_bounds(
-            out.solution, screened["sel_lower"], screened["sel_upper"]
+        parent = warm[0]
+
+        def device_work():
+            # The screen, the child LPs and their bounds. On a GPU the LP
+            # call returns only once its loop is done (XLA drives the loop
+            # from the calling thread), so this runs on the strong-branching
+            # thread (``strong_thread``) while the main thread does the
+            # node's heuristics and reduced-cost fixing.
+            screened = kernels.screen(*screen_args)
+            with self.node_settings():
+                warm_starts = jax.tree.map(
+                    lambda leaf: jnp.broadcast_to(leaf, (width,) + jnp.shape(leaf)),
+                    _cast_warm(parent, self.node_dtype),
+                )
+            child_steps = None
+            if steps is not None:
+                # The parent's step sizes, for every child.
+                dtype = _wide(self.node_dtype)
+                child_steps = tuple(jnp.full(width, value, dtype) for value in steps)
+            out, _ = self.node_batch(
+                screened["lp_lower"],
+                screened["lp_upper"],
+                warm_starts,
+                self.strong_epochs,
+                child_steps,
+            )
+            bounds = kernels.child_bounds(
+                out.solution, screened["sel_lower"], screened["sel_upper"]
+            )
+            return screened, out, bounds
+
+        # The worker takes the search's precision (``local_settings`` is
+        # thread-local) as well as its device.
+        future = self.strong_thread().submit(
+            self._on_device, device_work, jo._PROFILE_OVERRIDE.get()
         )
         self.strong_branch_seconds += time.time() - started
         return {
             "box": (np.array(lower, np.float64), np.array(upper, np.float64)),
             "candidates": candidates,
-            "screened": screened,
-            "out": out,
-            "bounds": bounds,
+            "future": future,
         }
+
+    def strong_thread(self):
+        """The thread strong branching's device work runs on
+        (``launch_strong``), started on first use."""
+        if self._strong_thread is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._strong_thread = ThreadPoolExecutor(1, thread_name_prefix="jaddle-strong")
+        return self._strong_thread
+
+    def _on_device(self, fn, precision=None):
+        """``fn()`` at ``precision`` (a ``local_settings`` profile; ``None``:
+        the global one) under the search's device, for a worker thread."""
+        with jo.local_settings(precision=precision, device=self.device):
+            return fn()
 
     def finish_strong(self, pending, x, terms, bound, raw):
         """Read back a ``launch_strong`` pipeline (one transfer) and turn it
@@ -17218,7 +17321,7 @@ class _BranchAndBound:
         holds the candidates whose children got LPs. Child LP solutions stay
         on the device until a chosen child needs one as its warm start."""
         candidates = pending["candidates"]
-        screened, out, bounds = pending["screened"], pending["out"], pending["bounds"]
+        screened, out, bounds = pending["future"].result()
         small = jax.device_get(
             {
                 "infeasible": screened["infeasible"],
@@ -17737,16 +17840,10 @@ class _BranchAndBound:
             node.proven = max(node.proven, self.round_bound(raw))
             self.active_proven = node.proven
 
-    def _evaluate(self, node, lower, upper, lp, result):
-        terms = self.result_terms(result, lower, upper)
-        raw, rigorous = self.bound_over(terms, lower, upper)
-        terms, raw, rigorous = self.repair_terms(
-            result, terms, raw, rigorous, lower, upper
-        )
-        self.last_raw_bound = raw
-        bound = max(self.round_bound(raw), node.bound)
-        self.active_bound = bound
-        self.prove(node, raw, rigorous)
+    def requeues(self, node, lower, upper, result, bound):
+        """Whether a batch member's unconverged LP goes back in the queue for
+        more epochs (continuous batching, in ``_evaluate``) instead of
+        being evaluated."""
         spent = node.epochs + result["epochs"]
         # A node with every integer fixed has nothing to branch on: its LP
         # gets the full ``node_max_epochs`` to converge, even when the
@@ -17761,15 +17858,91 @@ class _BranchAndBound:
             # From the exact lane's band (``overflow_band``): solved to
             # convergence over as many batches as it takes.
             budget = max(budget, self.exact_overflow_epochs)
-            self.overflow_converged += bool(result["converged"])
-        if (
+        return (
             not result["converged"]
             and bound < self.cutoff()
             and not self.out_of_time()
             and self.batch_size > 1
             and not self.exact_plunge_active
             and spent < budget
-        ):
+        )
+
+    def node_terms(self, node, lower, upper, result):
+        """A node LP's Lagrangian terms over its box, repaired
+        (``repair_terms``), with their bound: ``(terms, raw, rigorous)``.
+        Taken from ``prelaunched`` when the batch's first pass computed
+        them already."""
+        pre = self.prelaunched.get(id(node))
+        if pre is not None:
+            return pre["terms"], pre["raw"], pre["rigorous"]
+        terms = self.result_terms(result, lower, upper)
+        raw, rigorous = self.bound_over(terms, lower, upper)
+        return self.repair_terms(result, terms, raw, rigorous, lower, upper)
+
+    def node_fractional(self, x):
+        """The branching candidates of a node point: its fractional integers
+        and, with ``branch_implied``, fractional implied integers."""
+        xi = x[self.is_int]
+        fractional = np.zeros(x.shape[0], dtype=bool)
+        fractional[self.is_int] = np.abs(xi - np.round(xi)) > self.int_tol
+        return fractional
+
+    def prelaunch_strong(self, members, boxes, results, requeued):
+        """The batch's first pass (``_process_batch``): each member that will
+        be branched gets its terms (``node_terms``) and its strong branching
+        launched (``launch_strong``) before any member is evaluated, so the
+        strong-branching thread works through the batch's child LPs while
+        the main thread evaluates the members one after another. On
+        ns1830653 the main thread otherwise waited ~0.22 s a strong-branched
+        node for its own launch. ``_evaluate`` takes the launch when the
+        point and terms it would launch from are still these."""
+        self.prelaunched = {}
+        if self.strong_backend != "jax":
+            return
+        cutoff = self.cutoff()
+        for i, (node, result) in enumerate(zip(members, results)):
+            if i in requeued or node.bound >= cutoff:
+                continue
+            if (node.depth == 0 and node.branch is None) or not self.strong_branching_on(node):
+                continue  # the root may take exact terms instead
+            lower, upper = boxes[i]
+            terms, raw, rigorous = self.node_terms(node, lower, upper, result)
+            entry = {"terms": terms, "raw": raw, "rigorous": rigorous}
+            self.prelaunched[id(node)] = entry
+            bound = max(self.round_bound(raw), node.bound)
+            if bound >= cutoff or self.requeues(node, lower, upper, result, bound):
+                continue
+            x = np.asarray(result["solution"].primal, np.float64)
+            fractional = self.node_fractional(x)
+            if not fractional.any():
+                continue
+            if self.branch_implied_cols is not None:
+                k = self.branch_implied_cols
+                fractional[k] = np.abs(x[k] - np.round(x[k])) > self.int_tol
+            inside = fractional & (x > lower) & (x < upper)
+            entry["pending"] = self.launch_strong(
+                x,
+                inside if inside.any() else fractional,
+                lower,
+                upper,
+                (result["solution"], result["opt_state"]),
+                terms,
+                raw,
+            )
+
+    def _evaluate(self, node, lower, upper, lp, result):
+        pre = self.prelaunched.get(id(node))
+        terms, raw, rigorous = self.node_terms(node, lower, upper, result)
+        # The batch's launch holds while the point and terms are its own.
+        launched = pre is not None and "pending" in pre
+        self.last_raw_bound = raw
+        bound = max(self.round_bound(raw), node.bound)
+        self.active_bound = bound
+        self.prove(node, raw, rigorous)
+        spent = node.epochs + result["epochs"]
+        if node.converge:
+            self.overflow_converged += bool(result["converged"])
+        if self.requeues(node, lower, upper, result, bound):
             # Continuous batching: a batched node LP runs at most
             # ``batch_epochs`` a call, so one slow member cannot hold the
             # batch. An unfinished one goes back, warm-started where it
@@ -17807,6 +17980,7 @@ class _BranchAndBound:
             # rigorous bound, which reduced-cost fixing and proofs need.
             exact_raw, _ = self.bound_over(self.root_terms, lower, upper)
             if not rigorous or exact_raw >= raw:
+                launched = False
                 terms, raw, rigorous = self.root_terms, exact_raw, True
                 bound = max(self.round_bound(raw), node.bound)
                 self.active_bound = bound
@@ -17858,6 +18032,7 @@ class _BranchAndBound:
                 lp = self.node_lp(lower, upper)
             refined = self.refine_lp(lp, result, self.node_refinement, root=False)
             if refined is not result:
+                launched = False
                 result = refined
                 x = np.asarray(result["solution"].primal, np.float64)
                 converged = result["converged"]
@@ -17883,6 +18058,7 @@ class _BranchAndBound:
                 lp = self.node_lp(lower, upper)
             vertex = self.cross_over_node(lp, result["solution"], x)
             if vertex is not None:
+                launched = False
                 x, converged = np.asarray(vertex.primal, np.float64), True
                 new_terms = self.vertex_terms(vertex, lower, upper)
                 new_raw, new_rigorous = self.bound_over(new_terms, lower, upper)
@@ -17901,8 +18077,7 @@ class _BranchAndBound:
                     return
 
         xi = x[self.is_int]
-        fractional = np.zeros(x.shape[0], dtype=bool)
-        fractional[self.is_int] = np.abs(xi - np.round(xi)) > self.int_tol
+        fractional = self.node_fractional(x)
         if not fractional.any():
             feasible = self.try_incumbent(x, "T", warm)
             if converged and feasible:
@@ -17947,7 +18122,9 @@ class _BranchAndBound:
         # Strong branching runs on the device while the host does the
         # heuristics and reduced-cost fixing below.
         pending = None
-        if self.strong_backend == "jax" and self.strong_branching_on(node):
+        if launched:
+            pending = pre["pending"]
+        elif self.strong_backend == "jax" and self.strong_branching_on(node):
             inside = fractional & (x > lower) & (x < upper)
             pending = self.launch_strong(
                 x,
@@ -24871,6 +25048,7 @@ class _BranchAndBound:
             len(members), 1
         )
         results, requeued = self.after_node_solves(members, boxes, results)
+        self.prelaunch_strong(members, boxes, results, requeued)
         self.deferring = self.batch_on_device()
         self.eval_band = batch.get("band")
         try:
@@ -24905,6 +25083,7 @@ class _BranchAndBound:
                     continue
                 self.log(" ", None)
         finally:
+            self.prelaunched = {}
             self.deferring = False
             self.eval_band = None
             self.batch_waiting = []
@@ -25247,6 +25426,13 @@ class _BranchAndBound:
             if self._device_thread is not None:
                 self._device_thread.shutdown(wait=True)
                 self._device_thread = None
+            if self._strong_thread is not None:
+                self._strong_thread.shutdown(wait=True)
+                self._strong_thread = None
+            if self._nogood_thread is not None:
+                self._nogood_thread.shutdown(wait=True, cancel_futures=True)
+                self._nogood_thread = None
+                self._nogood_jobs = []
 
     def _run(self):
         """Rounds of the search: prepare the root box, solve the root, search
