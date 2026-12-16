@@ -4,6 +4,16 @@
 
 ### Changed
 
+- Faster tree on cut-heavy models (ns1830653, GPU, presolved, best first,
+  180 s: 35.7 → 59.5 nodes a second). Cut postprocessing
+  (`postprocess_cuts`) runs as one native call without the GIL
+  (`jaddle._native.separate.postprocess_cuts`) instead of a Python loop a
+  cut on the tree cut thread, which starved the search loop; zero-half
+  cuts are assembled from one sparse product; a tree cut refresh finds
+  slots with arrays; and the propagation after a node's reduced-cost
+  fixing starts from the tightened columns' rows alone
+  (`incremental_propagation`). Cuts and slots are the same as before.
+
 - The MIP solver's CPU kernels are written in Rust (`rust/`, built as
   `jaddle._native` with PyO3 and setuptools-rust) instead of numba:
   bound propagation (`jaddle._native.propagate`), probing (`probe`),

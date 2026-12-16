@@ -4813,19 +4813,34 @@ def zero_half_cuts(A, b, n_eq, x, lower, upper, integrality, max_cuts=200, eps=1
     good = np.flatnonzero(cost < 1.0 - 1e-3)
     good = good[np.argsort(cost[good], kind="stable")]
 
-    cuts, seen = [], set()
+    # The distinct row sets, best first, and all their row sums in one
+    # sparse product (one slice and dense sum a set was most of the tree's
+    # zero-half time on ns1830653). The entries are integers, so the sums
+    # are exact in any order.
+    unique, seen = [], set()
     for i in good:
         key = members[odd_rhs[i]].tobytes()
-        if key in seen:
-            continue
-        seen.add(key)
-        total = np.asarray(sub[in_set[i]].sum(axis=0)).ravel()
-        idx = np.flatnonzero(total)
-        b_tilde = round(rhs_tilde[in_set[i]].sum())
+        if key not in seen:
+            seen.add(key)
+            unique.append(i)
+    if not unique:
+        return []
+    sets = sp.csr_matrix(in_set[unique].astype(np.float64))
+    totals = sets @ sub
+    totals.sort_indices()
+    b_tildes = sets @ rhs_tilde
+
+    cuts = []
+    for row in range(len(unique)):
+        start, end = totals.indptr[row], totals.indptr[row + 1]
+        values = totals.data[start:end]
+        nonzero = values != 0.0
+        idx = totals.indices[start:end][nonzero].astype(np.int64)
+        b_tilde = round(b_tildes[row])
         if b_tilde % 2 == 0 or idx.size == 0:
             continue
         # ⌊ã/2⌋ x̃ <= ⌊b̃/2⌋, back in x.
-        c = np.floor(total[idx] * sign[idx] / 2.0)
+        c = np.floor(values[nonzero] * sign[idx] / 2.0)
         keep = c != 0.0
         idx, c = idx[keep], c[keep]
         if idx.size == 0:
@@ -5075,6 +5090,37 @@ def postprocess_cut(idx, coef, rhs, lower, upper, integrality):
                     rhs = float(np.floor(q + 1e-6 * (1.0 + abs(q))))
                     break
     return idx, coef, rhs
+
+
+def postprocess_cuts(cuts, lower, upper, integrality):
+    """``postprocess_cut`` on each of ``cuts`` (``(family, idx, coef,
+    rhs)``), in one native call (``jaddle._native.separate.
+    postprocess_cuts``, which runs without the GIL) when Jaddle was built
+    with its kernels, else one numpy call a cut."""
+    kernels = _native("separate")
+    if kernels is None or not cuts:
+        return [
+            (family, *postprocess_cut(idx, coef, rhs, lower, upper, integrality))
+            for family, idx, coef, rhs in cuts
+        ]
+    idxs = [np.asarray(idx, np.int64) for _, idx, _, _ in cuts]
+    ptr = np.zeros(len(cuts) + 1, np.int64)
+    np.cumsum([i.size for i in idxs], out=ptr[1:])
+    coef, rhs = kernels.postprocess_cuts(
+        ptr,
+        np.concatenate(idxs),
+        np.concatenate([np.asarray(c, np.float64) for _, _, c, _ in cuts]),
+        np.array([r for _, _, _, r in cuts], np.float64),
+        np.asarray(lower, np.float64),
+        np.asarray(upper, np.float64),
+        np.asarray(integrality, bool),
+        _POSTPROCESS_MAX_DENOMINATOR,
+        _POSTPROCESS_MAX_COEF,
+    )
+    return [
+        (family, idx, coef[ptr[k] : ptr[k + 1]], float(rhs[k]))
+        for k, ((family, idx, _, _), _) in enumerate(zip(cuts, idxs))
+    ]
 
 
 class CutSeparator:
@@ -15675,12 +15721,19 @@ class _BranchAndBound:
         self._incremental_base = (prop, root_lower, root_upper, ok)
         return ok
 
-    def reduced_cost_fix(self, terms, lower, upper):
+    def reduced_cost_fix(self, terms, lower, upper, propagated=False):
         """``reduced_cost_tightening`` of a box against ``proof_cutoff`` (the
         largest objective a better solution can have: with an objective
         step, the multiple of it at or below the cutoff), then propagation.
         Returns ``(lower, upper, infeasible)``, where ``infeasible`` means
         the box holds no solution below the cutoff.
+
+        ``propagated``: the box was propagated already (a node's, by
+        ``child_propagate``), so with ``incremental_propagation`` only the
+        rows of the columns the reduced costs tightened (and the objective
+        row) are propagated again, as ``child_propagate`` does, instead of
+        every row: the full pass after each node's fixing was 14% of the
+        tree's main thread on ns1830653.
 
         The step matters when reduced costs are about one step: on
         CMS750_4 (costs ±1, incumbent 252) every nonzero root reduced cost
@@ -15703,9 +15756,15 @@ class _BranchAndBound:
         )
         if np.any(new_lower > new_upper):
             return new_lower, new_upper, True
-        if self.propagator is not None:
-            return self.propagator(new_lower, new_upper)
-        return new_lower, new_upper, False
+        prop = self.propagator
+        if prop is None:
+            return new_lower, new_upper, False
+        if propagated and self.incremental_propagation and self.incremental_base_ok(prop):
+            changed = np.flatnonzero((new_lower != lower) | (new_upper != upper))
+            if changed.size * 4 < lower.shape[0]:
+                self.incremental_propagations += 1
+                return prop.propagate_changed(new_lower, new_upper, changed)
+        return prop(new_lower, new_upper)
 
     def tighten_root(self):
         """Reduced-cost fixing of the root box with the root's duals, once
@@ -17957,7 +18016,7 @@ class _BranchAndBound:
                 self.close(bound, rigorous, node.proven)
                 return
         node_lower = lower
-        lower, upper, infeasible = self.reduced_cost_fix(terms, lower, upper)
+        lower, upper, infeasible = self.reduced_cost_fix(terms, lower, upper, propagated=True)
         if infeasible:
             self.close(
                 max(bound, self.cutoff_bound()),
@@ -20470,10 +20529,7 @@ class _BranchAndBound:
         ``postprocess_cut`` over the root box ``lower``/``upper``."""
         if not self.use_cut_postprocess:
             return cuts
-        return [
-            (family, *postprocess_cut(idx, coef, rhs, lower, upper, self.cut_int))
-            for family, idx, coef, rhs in cuts
-        ]
+        return postprocess_cuts(cuts, lower, upper, self.cut_int)
 
     def objective_bound_row(self):
         """The objective bound as a row ``-(c/g)·x <= -⌈bound/g⌉`` (a 1×n
@@ -21042,27 +21098,38 @@ class _BranchAndBound:
         nnz = sum(cut["idx"].size for cut in self.cut_list)
         replaced, added, families, dropped = [], [], [], 0
         version = self.cut_version + 1
+        # The slots' ages and sizes as arrays, for the search of a slot to
+        # take (one list comprehension over the block per new cut was 3% of
+        # the tree on ns1830653, with ~2,000 slots).
+        ages = sizes = taken_slot = None
         for key, (family, idx, coef, rhs) in found:
             new = dict(family=family, idx=idx, coef=coef, rhs=rhs, age=0, key=key)
             if len(self.cut_list) < max_rows and nnz + idx.size <= self.tree_nnz_cap:
                 self.slot_version[len(self.cut_list)] = version
                 self.cut_list.append(new)
                 nnz += idx.size
+                ages = None  # the block grew: rebuilt at the next search
             else:
-                slots = [
-                    i
-                    for i, cut in enumerate(self.cut_list)
-                    if cut["age"] >= _TREE_CUT_IDLE_REFRESHES
-                    and i not in replaced
-                    and nnz - cut["idx"].size + idx.size <= self.tree_nnz_cap
-                ]
-                if not slots:
+                if ages is None:
+                    ages = np.array([cut["age"] for cut in self.cut_list], np.float64)
+                    sizes = np.array([cut["idx"].size for cut in self.cut_list])
+                    taken_slot = np.zeros(len(self.cut_list), bool)
+                    taken_slot[replaced] = True
+                # The idle slot not yet replaced with room for the cut that
+                # is oldest, the first among equals.
+                fits = (
+                    (ages >= _TREE_CUT_IDLE_REFRESHES)
+                    & ~taken_slot
+                    & (nnz - sizes + idx.size <= self.tree_nnz_cap)
+                )
+                if not fits.any():
                     dropped += 1  # no room (``tree_cut_rows``, ``tree_cut_nnz``)
                     continue
-                slot = max(slots, key=lambda i: self.cut_list[i]["age"])
-                nnz += idx.size - self.cut_list[slot]["idx"].size
+                slot = int(np.argmax(np.where(fits, ages, -np.inf)))
+                nnz += idx.size - sizes[slot]
                 self.cut_list[slot] = new
                 self.slot_version[slot] = version
+                ages[slot], sizes[slot], taken_slot[slot] = 0.0, idx.size, True
                 replaced.append(slot)
             added.append((idx, coef, rhs))
             families.append(family)

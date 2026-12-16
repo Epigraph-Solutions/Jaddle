@@ -12356,3 +12356,37 @@ def test_status_solver_bounds():
     for b in bounds:
         if b["bound"] is not None:
             assert b["bound"] <= ref + 1e-6 * (1 + abs(ref)), b
+
+
+def test_postprocess_cuts_native_matches_numpy():
+    """``postprocess_cuts`` (one native call) gives ``postprocess_cut``'s
+    cuts: mixed and pure integer cuts, general integers, a column without
+    an upper bound and binaries on ``[-1, 0]``."""
+    if jm._native("separate") is None:
+        pytest.skip("built without the native kernels")
+    rng = np.random.default_rng(0)
+    n = 300
+    lower, upper = np.zeros(n), np.ones(n)
+    upper[200:250] = rng.integers(2, 6, 50)
+    upper[250:260] = np.inf
+    lower[260:270], upper[260:270] = -1.0, 0.0
+    integrality = np.ones(n, bool)
+    integrality[280:] = False
+    cuts = []
+    for t in range(2000):
+        k = rng.integers(1, 25)
+        idx = rng.choice(n, k, replace=False)
+        coef = rng.integers(-20, 21, k) * (1.0 if t % 3 else 0.37)
+        rhs = float(rng.uniform(-5, 40)) if t % 2 else float(rng.integers(0, 40))
+        cuts.append((t % 4, idx, coef, rhs))
+    changed = 0
+    for (family, idx, coef, rhs), got in zip(
+        cuts, jm.postprocess_cuts(cuts, lower, upper, integrality)
+    ):
+        want = jm.postprocess_cut(idx, coef, rhs, lower, upper, integrality)
+        assert got[0] == family
+        np.testing.assert_array_equal(got[1], want[0])
+        np.testing.assert_allclose(got[2], want[1], rtol=1e-12, atol=1e-12)
+        assert got[3] == pytest.approx(want[2], rel=1e-12, abs=1e-12)
+        changed += not np.array_equal(want[1], coef) or want[2] != rhs
+    assert changed > 100

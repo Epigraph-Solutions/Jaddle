@@ -1571,9 +1571,124 @@ fn clean_cut_py<'py>(
     })
 }
 
+/// `jaddle_mip.postprocess_cut` on one cut (`coef` over the columns `idx`),
+/// in place: the strengthened right-hand side.
+#[allow(clippy::too_many_arguments)]
+fn postprocess_cut_k(
+    idx: &[usize],
+    coef: &mut [f64],
+    mut rhs: f64,
+    lower: &[f64],
+    upper: &[f64],
+    is_int: &[bool],
+    max_denominator: i64,
+    max_coef: f64,
+) -> f64 {
+    let n = idx.len();
+    let mut maximum = 0.0;
+    let mut finite = true;
+    for k in 0..n {
+        let (c, j) = (coef[k], idx[k]);
+        let t = if c > 0.0 { c * upper[j] } else { c * lower[j] };
+        if !t.is_finite() {
+            finite = false;
+            break;
+        }
+        maximum += t;
+    }
+    if finite && maximum > rhs {
+        let mut unit: Vec<usize> = (0..n)
+            .filter(|&k| {
+                let j = idx[k];
+                is_int[j] && lower[j].is_finite() && upper[j].is_finite() && upper[j] - lower[j] == 1.0
+            })
+            .collect();
+        // Largest |coefficient| first, ties by position (a stable sort).
+        unit.sort_by(|&a, &b| fcmp(-coef[a].abs(), -coef[b].abs()));
+        for k in unit {
+            let c = coef[k];
+            let d = rhs - (maximum - c.abs());
+            if d <= 1e-9 * (1.0 + rhs.abs()) || d >= c.abs() {
+                continue;
+            }
+            let before = rhs;
+            let j = idx[k];
+            if c > 0.0 {
+                coef[k] = c - d;
+                rhs -= d * (1.0 + lower[j]);
+            } else {
+                coef[k] = c + d;
+                rhs -= d * (1.0 - upper[j]);
+            }
+            maximum += rhs - before;
+        }
+    }
+    if n > 0 && idx.iter().all(|&j| is_int[j]) {
+        let smallest = coef.iter().filter(|c| **c != 0.0).fold(f64::INFINITY, |m, c| m.min(c.abs()));
+        if smallest.is_finite() {
+            for denominator in 1..=max_denominator {
+                let s = denominator as f64 / smallest;
+                if coef.iter().fold(0.0f64, |m, c| m.max((c * s).abs())) > max_coef {
+                    break;
+                }
+                let integral = coef.iter().all(|c| {
+                    let v = c * s;
+                    (v - v.round_ties_even()).abs() <= 1e-9 * v.abs().max(1.0)
+                });
+                if integral {
+                    for c in coef.iter_mut() {
+                        *c = (*c * s).round_ties_even();
+                    }
+                    let q = rhs * s;
+                    rhs = (q + 1e-6 * (1.0 + q.abs())).floor();
+                    break;
+                }
+            }
+        }
+    }
+    rhs
+}
+
+/// `jaddle_mip.postprocess_cut` over many cuts at once: cut `i` has the
+/// entries `ptr[i]..ptr[i+1]` of `idx`/`coef` and right-hand side `rhs[i]`.
+/// Returns the new coefficients (same layout) and right-hand sides.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn postprocess_cuts<'py>(
+    py: Python<'py>,
+    ptr: &Bound<'py, PyAny>,
+    idx: &Bound<'py, PyAny>,
+    coef: &Bound<'py, PyAny>,
+    rhs: &Bound<'py, PyAny>,
+    lower: &Bound<'py, PyAny>,
+    upper: &Bound<'py, PyAny>,
+    is_int: &Bound<'py, PyAny>,
+    max_denominator: i64,
+    max_coef: f64,
+) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
+    let (ptr, idx, coef, rhs) = (ixs(ptr)?, ixs(idx)?, f64s(coef)?, f64s(rhs)?);
+    let (lower, upper, is_int) = (f64s(lower)?, f64s(upper)?, bools(is_int)?);
+    let (ptr, idx) = (ptr.view(), idx.view());
+    let (coef, rhs, lower, upper, is_int) = (slice(&coef), slice(&rhs), slice(&lower), slice(&upper), slice(&is_int));
+    let (c, r) = py.detach(|| {
+        let mut c = coef.to_vec();
+        let mut r = rhs.to_vec();
+        let mut cols = Vec::new();
+        for i in 0..r.len() {
+            let (a, b) = (ptr.at(i), ptr.at(i + 1));
+            cols.clear();
+            cols.extend((a..b).map(|k| idx.at(k)));
+            r[i] = postprocess_cut_k(&cols, &mut c[a..b], r[i], lower, upper, is_int, max_denominator, max_coef);
+        }
+        (c, r)
+    });
+    Ok((out(py, c), out(py, r)))
+}
+
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(clean_cut_py, m)?)?;
     m.add_function(wrap_pyfunction!(separate, m)?)?;
+    m.add_function(wrap_pyfunction!(postprocess_cuts, m)?)?;
     m.add_function(wrap_pyfunction!(cover_cuts, m)?)?;
     m.add_function(wrap_pyfunction!(gub_cover_cuts, m)?)?;
     m.add_function(wrap_pyfunction!(lift_cover_py, m)?)?;
