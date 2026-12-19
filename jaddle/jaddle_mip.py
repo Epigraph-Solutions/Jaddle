@@ -12227,6 +12227,16 @@ _CONFLICT_DECAY = 0.95
 # since, at the root (after its heuristics) and in the tree.
 _RESTART_ROOT_SHARE = 0.025
 _RESTART_TREE_SHARE = 0.10
+# A tree restart must also pay for itself: the re-root (presolve, root
+# rounds) at most this share of the time left, and the tree it throws away
+# at most ``_RESTART_TREE_WORK`` re-roots of work unless the bound has
+# stalled for ``_RESTART_STALL`` re-roots (at least ``_RESTART_STALL_MIN``
+# seconds). On ns1830653 a restart at 71 s threw away 2013 nodes and spent
+# ~45 s re-rooting: LB 11872 at 180 s against 15590 without restarts.
+_RESTART_TIME_SHARE = 0.15
+_RESTART_TREE_WORK = 2.0
+_RESTART_STALL = 1.0
+_RESTART_STALL_MIN = 10.0
 class _CutPool:
     """
     The global cut pool: the cuts the root and tree rounds have found,
@@ -12794,6 +12804,12 @@ class _BranchAndBound:
         # The integers free in the root box when the current round started,
         # and the best bound of the rounds before (a floor for the bound).
         self.restart_free = None
+        # Restart costs: each round's root seconds, when this round's tree
+        # started, the bound's last gain, and why tree restarts were refused.
+        self.round_root_seconds = []
+        self.round_tree_start = None
+        self.restart_bound_mark = None
+        self.restart_refused = {"time": 0, "tree_work": 0, "tree_share": 0}
         self.bound_floor = -np.inf
         self.rins_seen = set()  # neighbourhoods searched by jaddle_rins
         # A warm start for the root LP (a sub-search's, from its parent).
@@ -15868,7 +15884,36 @@ class _BranchAndBound:
         free = np.count_nonzero(self.is_int & (self.root_lower < self.root_upper))
         return (self.restart_free - free) / self.restart_free
 
-    def restart_due(self, share):
+    def reroot_seconds(self):
+        """The expected cost of a restart: the slowest root so far."""
+        return max(self.round_root_seconds, default=0.0)
+
+    def tree_restart_pays(self, share):
+        """Whether a tree restart is worth its cost (``_RESTART_TIME_SHARE``,
+        ``_RESTART_TREE_WORK``): the re-root fits in the time left, and the
+        tree it throws away is small or its bound has stalled; a larger tree
+        also needs a larger fixed share. Counts refusals by reason."""
+        now = time.time()
+        bound = self.global_bound()
+        mark = self.restart_bound_mark
+        if mark is None or bound > mark[1] + 1e-6 * (1.0 + abs(mark[1])):
+            self.restart_bound_mark = mark = (now, bound)
+        reroot = self.reroot_seconds()
+        if self.deadline is not None and reroot > _RESTART_TIME_SHARE * (self.deadline - now):
+            self.restart_refused["time"] += 1
+            return False
+        tree = 0.0 if self.round_tree_start is None else now - self.round_tree_start
+        stalled = now - mark[0] >= max(_RESTART_STALL * reroot, _RESTART_STALL_MIN)
+        if tree > _RESTART_TREE_WORK * reroot and not stalled:
+            self.restart_refused["tree_work"] += 1
+            return False
+        need = share * (1.0 + np.log10(1.0 + len(self.open) / 1000.0))
+        if self.fixed_share() < need:
+            self.restart_refused["tree_share"] += 1
+            return False
+        return True
+
+    def restart_due(self, share, tree=False):
         """Whether to restart: restarts left (``restarts``), time left, at
         least ``share`` of this round's free integers fixed since, and the
         search not already over (``root_closed``: the global bound at the
@@ -15881,6 +15926,7 @@ class _BranchAndBound:
             and not self.out_of_time()
             and self.fixed_share() >= share
             and not self.root_closed()
+            and (not tree or self.tree_restart_pays(share))
         )
 
     def checkpoint_nodes_now(self):
@@ -15957,6 +16003,7 @@ class _BranchAndBound:
         state = dict(
             version=np.int64(_CHECKPOINT_VERSION),
             fingerprint=np.str_(mip_fingerprint(self.original)),
+            presolved=np.bool_(getattr(self, "presolved_search", False)),
             seconds=np.float64(time.time() - self.start),
             nodes_done=np.int64(self.nodes + self.resumed_nodes_done()),
             bound=np.float64(self.global_bound()),
@@ -19140,6 +19187,7 @@ class _BranchAndBound:
             "symmetry": self.symmetry_stats,
             "restarts": len(self.restart_log),
             "restart_log": list(self.restart_log),
+            "restarts_refused": dict(self.restart_refused),
             "rins_calls": self.rins_calls,
             "rens_calls": self.rens_calls,
             "rens_finds": self.rens_finds,
@@ -25447,6 +25495,8 @@ class _BranchAndBound:
                 return self.result("infeasible")
         first = True
         while True:
+            round_started = time.time()
+            self.round_tree_start = self.restart_bound_mark = None
             box = self._prepare(lower, upper, first)
             if isinstance(box, dict):
                 return box
@@ -25454,7 +25504,9 @@ class _BranchAndBound:
                 return self.result(self._highs_only(*box))
             first = False
             out = self._root(*box)
+            self.round_root_seconds.append(time.time() - round_started)
             if out is None:
+                self.round_tree_start = time.time()
                 out = self._lean_tree() if self.tree == "lean" else self._tree()
             if out != "restart":
                 return out if isinstance(out, dict) else self.result(out)
@@ -25980,7 +26032,7 @@ class _BranchAndBound:
                 if not self.tighten_root():
                     self.close_all()
                     break
-                if self.restart_due(_RESTART_TREE_SHARE):
+                if self.restart_due(_RESTART_TREE_SHARE, tree=True):
                     status = "restart"
                     break
                 if self.node_policy is not None:
@@ -26822,7 +26874,7 @@ def solve(
     conflicts=True,
     conflict_pool_size=5000,
     conflict_max_nnz=None,
-    presolve=False,
+    presolve="auto",
     highs_options=None,
     lp_options=None,
     node_lp_options=None,
@@ -28284,6 +28336,11 @@ def solve(
 
     ``presolve=True`` presolves with HiGHS, runs the branch and bound on the
     reduced MIP, and maps the incumbent back with HiGHS's postsolve. The
+    default, ``presolve="auto"``, presolves unless the search must stay in
+    the model's own columns: with ``incumbent_queue``, ``incumbent_callback``,
+    ``cut_queue`` or ``node_queue``, when ``resume_from`` names a checkpoint
+    written without presolve, and for CVXPY problems. On ns1830653 presolve
+    took the bound at 180 s from 8510 to 11872. The
     result then also has ``"postsolve_feasible"``: whether the postsolved
     point passes the feasibility check on the model as given.
     ``highs_options`` (a dict) is applied to the HiGHS instance that reads
@@ -28803,9 +28860,30 @@ def solve(
         status=status,
         node_queue=node_queue,
     )
+    presolve = _resolve_presolve(presolve, model, settings)
     return _solve_model(
         model, presolve, precision, highs_options, feasibility_tolerance, settings
     )
+
+
+def _resolve_presolve(presolve, model, settings):
+    """``solve``'s ``presolve``: True or False as given; ``"auto"`` presolves
+    unless the search must work in the model's own columns (an incumbent,
+    cut or node queue, an incumbent callback, or a checkpoint written
+    without presolve to resume from) or the model is a CVXPY problem."""
+    if presolve != "auto":
+        if presolve not in (True, False):
+            raise ValueError(f"presolve must be 'auto', True or False, not {presolve!r}")
+        return bool(presolve)
+    if _is_cvxpy_problem(model):
+        return False
+    for key in ("incumbent_queue", "incumbent_callback", "cut_queue", "node_queue"):
+        if settings.get(key) is not None:
+            return False
+    if settings.get("resume_from") is not None:
+        state = load_checkpoint(settings["resume_from"])
+        return bool(state.get("presolved", False))
+    return True
 
 
 def _solve_model(model, presolve, precision, highs_options, feasibility_tolerance, settings):
@@ -29056,7 +29134,9 @@ def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):
         return settled("unbounded_or_infeasible")
     if status == PS.kNotReduced:
         settings["mip_start"] = mip_start
-        result = _BranchAndBound(original, **settings).run()
+        search = _BranchAndBound(original, **settings)
+        search.presolved_search = True  # written into checkpoints
+        result = search.run()
         result["presolve"] = status.name
         result["presolve_seconds"] = presolve_seconds
         return result
@@ -29082,7 +29162,9 @@ def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):
             )
             settings["initial_cutoff"] = start_value - allowance - reduced.offset
             settings["cutoff_from_start"] = True
-        result = _BranchAndBound(reduced, **settings).run()
+        search = _BranchAndBound(reduced, **settings)
+        search.presolved_search = True  # written into checkpoints
+        result = search.run()
         result["presolve"] = status.name
         result["presolve_seconds"] = presolve_seconds
         result["mip_start_accepted"] = (

@@ -4,6 +4,17 @@
 
 ### Changed
 
+- `solve(presolve="auto")` is the new default: HiGHS presolve runs unless
+  the search must stay in the model's own columns (incumbent, cut or node
+  queues, `incumbent_callback`, resuming a checkpoint written without
+  presolve, CVXPY problems). Checkpoints record whether they were
+  presolved. Pass `presolve=False` for the old behaviour.
+- Tree restarts must pay for themselves: the re-root (the slowest root so
+  far) at most 15% of the time left, and the tree thrown away at most two
+  re-roots of work unless the bound has stalled; a larger open tree needs a
+  larger fixed share. `result["restarts_refused"]` counts refusals by
+  reason. On ns1830653 a restart at 71 s had thrown away 2013 nodes and
+  ~45 s of re-rooting.
 - Faster tree on cut-heavy models (ns1830653, GPU, presolved, best first,
   180 s: 35.7 → 59.5 nodes a second). Cut postprocessing
   (`postprocess_cuts`) runs as one native call without the GIL

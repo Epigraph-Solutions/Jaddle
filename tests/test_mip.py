@@ -53,6 +53,9 @@ PINNED = dict(
     # On small models a few fixings pass the restart shares, and each
     # restart redoes the root; the restart tests turn them on.
     restarts=0,
+    # solve()'s default became presolve="auto"; the tests were written on
+    # the model as given, and the presolve tests turn it on.
+    presolve=False,
     rins_every=50,
     heuristic_effort=0.1,
     parallel_heuristics=False,
@@ -7164,6 +7167,8 @@ def force_restarts(monkeypatch, root=0.0, tree=0.0):
     monkeypatch.setattr(jm, "_RESTART_ROOT_SHARE", root)
     monkeypatch.setattr(jm, "_RESTART_TREE_SHARE", tree)
     monkeypatch.setattr(jm._BranchAndBound, "root_closed", lambda self: False)
+    # Small models re-root in no time; the cost test has its own tests.
+    monkeypatch.setattr(jm._BranchAndBound, "tree_restart_pays", lambda self, share: True)
 
 
 @pytest.mark.parametrize(
@@ -7206,6 +7211,82 @@ def test_no_restart_once_the_gap_is_closed(monkeypatch):
     monkeypatch.setattr(jm._BranchAndBound, "global_bound", lambda self: 100.0)
     assert search.root_closed()
     assert not search.restart_due(jm._RESTART_TREE_SHARE)
+
+
+def _restart_state(mip, monkeypatch, fixed=0.5, open_nodes=0):
+    search = search_for(mip, monkeypatch, restarts=1, cuts=False)
+    search.restart_free = int(search.is_int.sum())
+    search.root_lower, search.root_upper = mip.lower.copy(), mip.upper.copy()
+    search.open = [None] * open_nodes
+    monkeypatch.setattr(jm._BranchAndBound, "fixed_share", lambda self: fixed)
+    monkeypatch.setattr(jm._BranchAndBound, "root_closed", lambda self: False)
+    monkeypatch.setattr(jm._BranchAndBound, "global_bound", lambda self: 0.0)
+    return search
+
+
+def test_tree_restart_refused_when_the_tree_outweighs_the_reroot(monkeypatch):
+    # ns1830653: a restart threw away 2013 nodes and ~45 s of re-rooting.
+    # With the tree far past two re-roots of work and the bound still
+    # rising, the restart is refused; once the bound stalls it is due.
+    mip = generalised_assignment(1)
+    search = _restart_state(mip, monkeypatch)
+    now = time.time()
+    search.deadline = None
+    search.round_root_seconds = [5.0]
+    search.round_tree_start = now - 60.0
+    bound = [10.0]
+    monkeypatch.setattr(jm._BranchAndBound, "global_bound", lambda self: bound[0])
+    assert not search.restart_due(jm._RESTART_TREE_SHARE, tree=True)
+    assert search.restart_refused["tree_work"] == 1
+    # The root check ignores the tree's cost.
+    assert search.restart_due(jm._RESTART_ROOT_SHARE)
+    # No gain for longer than the stall window: the restart is due.
+    search.restart_bound_mark = (now - 30.0, bound[0])
+    assert search.restart_due(jm._RESTART_TREE_SHARE, tree=True)
+    # A rising bound resets the window.
+    bound[0] = 11.0
+    assert not search.restart_due(jm._RESTART_TREE_SHARE, tree=True)
+
+
+def test_tree_restart_refused_without_time_to_reroot(monkeypatch):
+    mip = generalised_assignment(1)
+    search = _restart_state(mip, monkeypatch)
+    search.round_root_seconds = [20.0]
+    search.round_tree_start = time.time()
+    search.deadline = time.time() + 60.0  # 20 s > 15% of 60 s
+    assert not search.restart_due(jm._RESTART_TREE_SHARE, tree=True)
+    assert search.restart_refused["time"] == 1
+    search.deadline = time.time() + 1000.0
+    assert search.restart_due(jm._RESTART_TREE_SHARE, tree=True)
+
+
+def test_tree_restart_share_grows_with_the_open_tree(monkeypatch):
+    mip = generalised_assignment(1)
+    search = _restart_state(mip, monkeypatch, fixed=0.15, open_nodes=0)
+    search.round_root_seconds, search.round_tree_start = [1.0], time.time()
+    search.deadline = None
+    assert search.restart_due(jm._RESTART_TREE_SHARE, tree=True)
+    search.open = [None] * 9000  # needs 0.10 * (1 + log10(10)) = 0.20
+    assert not search.restart_due(jm._RESTART_TREE_SHARE, tree=True)
+    assert search.restart_refused["tree_share"] == 1
+
+
+def test_presolve_auto_resolution(tmp_path):
+    import queue
+
+    mip = knapsack()
+    assert jm._resolve_presolve("auto", mip, {}) is True
+    assert jm._resolve_presolve("auto", mip, {"incumbent_queue": queue.Queue()}) is False
+    assert jm._resolve_presolve("auto", mip, {"node_queue": queue.Queue()}) is False
+    assert jm._resolve_presolve(False, mip, {}) is False
+    with pytest.raises(ValueError, match="presolve"):
+        jm._resolve_presolve("yes", mip, {})
+    # The default presolves; with a queue it searches the model as given.
+    options = {k: v for k, v in PINNED.items() if k != "presolve"}
+    result = jm.solve(reducible_highs(knapsack()), **options)
+    assert result["presolve"] == "kReduced"
+    result = jm.solve(knapsack(), incumbent_queue=jm.IncumbentQueue(), **options)
+    assert "presolve" not in result
 
 
 def test_restarts_off(monkeypatch):
