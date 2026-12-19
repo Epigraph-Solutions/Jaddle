@@ -2231,13 +2231,18 @@ class DualPolish:
         A = sp.csr_matrix(mip.A)
         self.m = A.shape[0]
         self.n_eq = mip.n_eq
-        self.ptr = A.indptr.astype(np.int64)
-        self.idx = A.indices.astype(np.int64)
+        idx_dtype = (
+            np.int32
+            if A.shape[0] < 2**31 and A.shape[1] < 2**31 and A.nnz < 2**31
+            else np.int64
+        )
+        self.ptr = A.indptr.astype(idx_dtype)
+        self.idx = A.indices.astype(idx_dtype)
         self.val = _f64(A.data)
-        # The rows of each column, for the sign repair's narrow passes.
+        # The rows of each column, for the sign repair and active-set ascent.
         by_column = A.tocsc()
-        self.cptr = by_column.indptr.astype(np.int64)
-        self.cidx = by_column.indices.astype(np.int64)
+        self.cptr = by_column.indptr.astype(idx_dtype)
+        self.cidx = by_column.indices.astype(idx_dtype)
         self.b = _f64(mip.b)
         self.c = _f64(mip.c)
         self.is_int = np.asarray(is_int, bool)
@@ -2258,41 +2263,56 @@ class DualPolish:
             _SIGN_FIX_CHUNK, _SIGN_FIX_CHUNK,
         )
 
+    def evaluate(self, y, lower, upper, A_T, reduced_cost_tol):
+        """Fused exact ``lagrangian_terms`` + ``widened_box_bound`` for ``y``:
+        returns ``(terms, raw, rigorous)`` in one GIL-released call."""
+        constant, r, bound, rigorous = self.kernel.terms_and_widened_bound(
+            self.c, A_T.indptr, A_T.indices, _f64(A_T.data), self.b, self.n_eq,
+            _f64(y), _f64(lower), _f64(upper), self.is_int,
+            float(reduced_cost_tol),
+        )
+        return (float(constant), r), float(bound), bool(rigorous)
+
     def __call__(
         self, y, lower, upper, target=np.inf, sweeps=None,
-        sign_seconds=_SIGN_FIX_SECONDS,
+        sign_seconds=_SIGN_FIX_SECONDS, need_sign_fix=True,
     ):
         """Polished duals for ``y`` (Jaddle's convention), or ``None`` when
         no row moves. ``target``: a bound that is high enough to stop at.
         ``sign_seconds``: how long the sign repair may go on for (it runs
-        ``_SIGN_FIX_CHUNK`` squared passes at least)."""
+        ``_SIGN_FIX_CHUNK`` squared passes at least). Set
+        ``need_sign_fix=False`` when the current bound is already rigorous
+        and finite (zero reduced costs point at infinite bounds)."""
         y = _f64(y)
         if y.shape[0] != self.m or not np.all(np.isfinite(y)):
             return None
         lower, upper = _f64(lower), _f64(upper)
-        # Reduced costs that point at an infinite bound first (the bound is
-        # ``-inf``, or not rigorous when they are dropped): moved off it
-        # for all the columns at once (``dual_sign_fix``), where the
-        # ascent's own steps, one row each, leave some. Then the ascent,
-        # which keeps every sign it is given.
-        # Its last few hundred columns, each short by less than 1e-6, take
-        # a few hundred passes (10 s on buildingenergy's 268,000 rows), so
-        # it runs in chunks within ``sign_seconds``. Stopped short, what it
-        # reached is still the ascent's start: the ascent's own steps
-        # often clear the few left.
-        deadline = time.perf_counter() + sign_seconds
-        fixed, wrong = self.sign_fix(y, lower, upper, _SIGN_FIX_SWEEPS)
-        passes = _SIGN_FIX_CHUNK
-        while wrong and passes < _SIGN_FIX_SQUARE_SWEEPS and time.perf_counter() < deadline:
-            fixed, wrong = self.sign_fix(fixed, lower, upper, 0)
-            passes += _SIGN_FIX_CHUNK
-        moved = not np.array_equal(fixed, y)
-        if moved:
-            y = fixed
+        moved = False
+        if need_sign_fix:
+            # Reduced costs that point at an infinite bound first (the bound is
+            # ``-inf``, or not rigorous when they are dropped): moved off it
+            # for all the columns at once (``dual_sign_fix``), where the
+            # ascent's own steps, one row each, leave some. Then the ascent,
+            # which keeps every sign it is given.
+            # Its last few hundred columns, each short by less than 1e-6, take
+            # a few hundred passes (10 s on buildingenergy's 268,000 rows), so
+            # it runs in chunks within ``sign_seconds``. Stopped short, what it
+            # reached is still the ascent's start: the ascent's own steps
+            # often clear the few left.
+            deadline = time.perf_counter() + sign_seconds
+            fixed, wrong = self.sign_fix(y, lower, upper, _SIGN_FIX_SWEEPS)
+            passes = _SIGN_FIX_CHUNK
+            while wrong and passes < _SIGN_FIX_SQUARE_SWEEPS and time.perf_counter() < deadline:
+                fixed, wrong = self.sign_fix(fixed, lower, upper, 0)
+                passes += _SIGN_FIX_CHUNK
+            moved = not np.array_equal(fixed, y)
+            if moved:
+                y = fixed
         y, moves = self.kernel.dual_ascent(
             self.c, self.ptr, self.idx, self.val, self.b, self.n_eq, y,
             lower, upper, self.is_int,
             self.sweeps if sweeps is None else int(sweeps), float(target),
+            self.cptr, self.cidx,
         )
         return y if moves or moved else None
 
@@ -4108,6 +4128,41 @@ def gomory_cuts(
     selected = candidates[:max_cuts]
     integer_col = integrality & ~col_basic
     sign = np.where(at_upper, -1.0, 1.0)
+    kernels = _native_separate()
+    if kernels is not None:
+        b_f64 = np.asarray(b, np.float64)
+        lower_f64 = np.asarray(lower, np.float64)
+        upper_f64 = np.asarray(upper, np.float64)
+        bound_f64 = np.asarray(bound, np.float64)
+        ineq_arr = np.flatnonzero(ineq_row) if tableau_mir else np.empty(0, np.int64)
+        empty_f = np.empty(0, np.float64)
+        empty_b = np.empty(0, bool)
+        for first in range(0, len(selected), _GOMORY_BLOCK):
+            block = selected[first : first + _GOMORY_BLOCK]
+            q = len(block)
+            P = np.array([p for _, p, _ in block], dtype=np.int64)
+            K = np.array([k for _, _, k in block], dtype=np.int64)
+            E = np.zeros((m, q))
+            E[P, np.arange(q)] = 1.0
+            U = lu.solve(E, trans="T").reshape(m, q)
+            ABAR = AT @ U
+            kinds, idxs, coefs, rhss = kernels.gomory_post_lu(
+                np.ascontiguousarray(ABAR.T, dtype=np.float64),
+                np.ascontiguousarray(U.T, dtype=np.float64),
+                A.indptr, A.indices, np.asarray(A.data, np.float64), b_f64,
+                x, lower_f64, upper_f64, bound_f64,
+                col_basic, free, at_upper, sign, integer_col, nonbasic_slack,
+                basic_cols, P, frac[K], ineq_arr,
+                ext_x if tableau_mir else empty_f,
+                ext_lower if tableau_mir else empty_f,
+                ext_upper if tableau_mir else empty_f,
+                ext_int if tableau_mir else empty_b,
+                int(max_nnz), bool(tableau_mir), float(_CUT_TINY),
+            )
+            for kind, ci, cc, cr in zip(kinds, idxs, coefs, rhss):
+                name = "tableau_mir" if kind == 1 else "gomory"
+                cuts.append((name, ci, cc, float(cr)))
+        return cuts
     for first in range(0, len(selected), _GOMORY_BLOCK):
         block = selected[first : first + _GOMORY_BLOCK]
         q = len(block)
@@ -4761,6 +4816,17 @@ def zero_half_cuts(A, b, n_eq, x, lower, upper, integrality, max_cuts=200, eps=1
     upper = np.asarray(upper, np.float64)
     b = np.asarray(b, np.float64)
     integrality = np.asarray(integrality, bool)
+    kernels = _native_separate()
+    if kernels is not None:
+        idxs, coefs, rhss = kernels.zero_half_cuts(
+            A.indptr, A.indices, A.data, b, int(n_eq), x, lower, upper,
+            integrality, int(max_cuts), float(eps), int(_ZERO_HALF_MAX_ROWS),
+            int(_ZERO_HALF_WORK), float(_CUT_TINY),
+        )
+        return [
+            ("zerohalf", i, c, float(r))
+            for i, c, r in zip(idxs, coefs, rhss)
+        ]
 
     # Each variable from its nearer bound: x̃ = sign · (x − shift).
     with np.errstate(invalid="ignore"):
@@ -4990,6 +5056,30 @@ def approx_gomory_cuts(
         return (coef @ x[idx] - rhs) / np.linalg.norm(coef)
 
     cuts = []
+    kernels = _native_separate()
+    if kernels is not None:
+        a_val_f64 = np.asarray(A.data, np.float64)
+        for first in range(0, targets.size, _APPROX_BLOCK):
+            block = targets[first : first + _APPROX_BLOCK]
+            E = np.zeros((J.size, block.size))
+            E[position[block], np.arange(block.size)] = 1.0
+            if rows_side:
+                U = M.T @ lu.solve(E)
+            else:
+                U = lu.solve(np.asarray(M.T @ E))
+            U = np.asarray(U).reshape(T.size, block.size)
+            ABAR = A_T_rows @ U
+            idxs, coefs, rhss = kernels.approx_gomory_post_lu(
+                np.ascontiguousarray(U.T, dtype=np.float64),
+                np.ascontiguousarray(ABAR.T, dtype=np.float64),
+                block, T, slot,
+                A.indptr, A.indices, a_val_f64, b, ineq,
+                x, lower, upper, ext_x, ext_lower, ext_upper, ext_int,
+                int(max_nnz), float(_CUT_TINY),
+            )
+            for ci, cc, cr in zip(idxs, coefs, rhss):
+                cuts.append(("approxgomory", ci, cc, float(cr)))
+        return cuts
     for first in range(0, targets.size, _APPROX_BLOCK):
         block = targets[first : first + _APPROX_BLOCK]
         E = np.zeros((J.size, block.size))
@@ -12396,16 +12486,25 @@ class _CutPool:
         ``min_efficacy``, other than those keyed in ``exclude``."""
         return [cut for _, _, cut in self.best_violated([x], exclude, min_efficacy)]
 
-    def best_violated(self, points, exclude=(), min_efficacy=_CUT_POOL_MIN_EFFICACY):
+    def best_violated(
+        self, points, exclude=(), min_efficacy=_CUT_POOL_MIN_EFFICACY, matrix=None
+    ):
         """The kept cuts that any of ``points`` violates by an efficacy of
         at least ``min_efficacy``, other than those keyed in ``exclude``:
         ``(key, efficacy, cut)`` each, the efficacy its largest over the
         points, in one product for all of them. (A tree refresh asked point
         by point and then scored each cut again in Python: on binkar10_1,
         1.5 million calls in 45 refreshes.)"""
-        if not self.cuts or not len(points):
+        if not self.cuts or (matrix is None and not len(points)):
             return []
-        n = np.shape(points[0])[0]
+        X = (
+            np.column_stack([np.asarray(x, np.float64) for x in points])
+            if matrix is None
+            else matrix
+        )
+        if X.shape[1] == 0:
+            return []
+        n = X.shape[0]
         if self._view is None or self._view[0].shape[1] != n:
             m = len(self._row_keys)
             nnz = self._indptr[-1]
@@ -12420,7 +12519,6 @@ class _CutPool:
                 np.asarray(self._alive, bool),
             )
         rows, rhs, norms, alive = self._view
-        X = np.column_stack([np.asarray(x, np.float64) for x in points])
         efficacy = ((rows @ X).max(axis=1) - rhs) / norms
         exclude = exclude if isinstance(exclude, (set, frozenset)) else set(exclude)
         self._clock += 1
@@ -13968,6 +14066,7 @@ class _BranchAndBound:
         self.in_flight = None  # the batch on the device (``pipeline_batches``)
         self._device_thread = None  # dispatches its LPs (``on_device_thread``)
         self._strong_thread = None  # strong branching's device work (``strong_thread``)
+        self._polish_pool = None  # parallel batch DualPolish (``prepolish_batch``)
         self._nogood_thread = None  # no-good deletion filters (``learn_nogood``)
         self._nogood_jobs = []  # (future, lower, upper) not yet collected
         self.nogood_stats = {
@@ -13977,6 +14076,7 @@ class _BranchAndBound:
         # The batch's first pass (``prelaunch_strong``), by member id: its
         # terms and, when launched, its strong branching's ``pending``.
         self.prelaunched = {}
+        self.prepolished = {}
         self.pending_children = None  # its children, on the device
         self.deferred_roundings = []
         self.batched_children = 0
@@ -15721,20 +15821,19 @@ class _BranchAndBound:
         if polisher is not None and raw < self.cutoff():
             started = time.perf_counter()
             target = self.node_bound_target()
+            need_sign_fix = not (rigorous and np.isfinite(raw))
             polished = polisher(
                 y, lower, upper, np.inf if target is None else target,
-                sign_seconds=sign_seconds,
+                sign_seconds=sign_seconds, need_sign_fix=need_sign_fix,
             )
             stats = self.dual_polish_stats
             stats["tried"] += 1
             if polished is not None:
                 # From the duals alone, not the reduced costs the ascent
-                # updated as it went.
-                new_terms = lagrangian_terms(
-                    self.mip.c, self.mip.A, self.mip.b, self.mip.n_eq, polished,
-                    A_T=self.A_T,
+                # updated as it went (fused exact recompute + widened bound).
+                new_terms, new_raw, new_rigorous = polisher.evaluate(
+                    polished, lower, upper, self.A_T, self.reduced_cost_tol
                 )
-                new_raw, new_rigorous = self.bound_over(new_terms, lower, upper)
                 # A rigorous bound wins over one that dropped reduced costs
                 # (which can overshoot the LP's optimum), as a crossover's.
                 exact = new_rigorous and not rigorous and np.isfinite(new_raw)
@@ -15828,13 +15927,12 @@ class _BranchAndBound:
             polished = self.dual_polisher(
                 y, lower, upper, np.inf if target is None else target,
                 sweeps=self.child_polish_sweeps,
+                need_sign_fix=not (rigorous and np.isfinite(raw)),
             )
         if polished is not None:
-            new_terms = lagrangian_terms(
-                self.mip.c, self.mip.A, self.mip.b, self.mip.n_eq, polished,
-                A_T=self.A_T,
+            new_terms, new_raw, new_rigorous = self.dual_polisher.evaluate(
+                polished, lower, upper, self.A_T, self.reduced_cost_tol
             )
-            new_raw, new_rigorous = self.bound_over(new_terms, lower, upper)
             if new_raw > raw and (new_rigorous or not rigorous):
                 stats["child_improved"] += 1
                 if np.isfinite(raw):
@@ -18059,9 +18157,100 @@ class _BranchAndBound:
         pre = self.prelaunched.get(id(node))
         if pre is not None:
             return pre["terms"], pre["raw"], pre["rigorous"]
+        pol = self.prepolished.get(id(node))
+        if pol is not None:
+            terms, raw, rigorous, adopted = pol
+            if adopted is not None:
+                self.polished_duals = (terms[1], adopted)
+            return terms, raw, rigorous
         terms = self.result_terms(result, lower, upper)
         raw, rigorous = self.bound_over(terms, lower, upper)
         return self.repair_terms(result, terms, raw, rigorous, lower, upper)
+
+    def prepolish_batch(self, members, boxes, results, requeued):
+        """Run ``DualPolish`` + fused exact bound recompute in parallel across
+        CPU cores for every eligible member in a batch (the Rust kernels
+        release the GIL). Single-node batches stay inline."""
+        self.prepolished = {}
+        polisher = self.dual_polisher if self.dual_polish_live else None
+        if polisher is None or len(members) < 2:
+            return
+        if not self.polish_pays(
+            self.dual_polish_stats["closed"],
+            self.dual_polish_stats["seconds"],
+            self.dual_polish_stats["tried"],
+        ):
+            return
+        cutoff = self.cutoff()
+        target = self.node_bound_target()
+        target_f = np.inf if target is None else float(target)
+        A_T = self.A_T
+        rc_tol = self.reduced_cost_tol
+        jobs = []
+        for i, (node, result) in enumerate(zip(members, results)):
+            if (
+                i in requeued
+                or node.bound >= cutoff
+                or result.get("stop_reason") == "exact"
+            ):
+                continue
+            lower, upper = boxes[i]
+            terms = self.result_terms(result, lower, upper)
+            raw, rigorous = self.bound_over(terms, lower, upper)
+            if raw >= cutoff:
+                self.prepolished[id(node)] = (terms, raw, rigorous, None)
+                continue
+            if self.dual_repairer is not None:
+                # DualRepair runs on the host and may update terms/raw/rigorous
+                # before polish; fall back to the inline path for this member.
+                continue
+            y = self.duals(result["solution"], self.m_ineq)
+            need_sign_fix = not (rigorous and np.isfinite(raw))
+            jobs.append((node, terms, raw, rigorous, lower, upper, y, need_sign_fix))
+        if len(jobs) < 2:
+            return
+        if self._polish_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            workers = min(max(1, os.cpu_count() or 1), 8)
+            self._polish_pool = ThreadPoolExecutor(
+                workers, thread_name_prefix="jaddle-polish"
+            )
+        started = time.perf_counter()
+
+        def _work(item):
+            _, _, raw, rigorous, lower, upper, y, need_sign_fix = item
+            polished = polisher(
+                y, lower, upper, target_f, need_sign_fix=need_sign_fix
+            )
+            if polished is None:
+                return None
+            new_terms, new_raw, new_rigorous = polisher.evaluate(
+                polished, lower, upper, A_T, rc_tol
+            )
+            return polished, new_terms, new_raw, new_rigorous
+
+        outcomes = list(self._polish_pool.map(_work, jobs))
+        elapsed = time.perf_counter() - started
+        stats = self.dual_polish_stats
+        stats["seconds"] += elapsed
+        for (node, terms, raw, rigorous, _, _, _, _), out in zip(jobs, outcomes):
+            stats["tried"] += 1
+            adopted = None
+            if out is not None:
+                polished, new_terms, new_raw, new_rigorous = out
+                exact = new_rigorous and not rigorous and np.isfinite(new_raw)
+                if exact or (new_raw > raw and (new_rigorous or not rigorous)):
+                    stats["improved"] += 1
+                    stats["made_rigorous"] += bool(new_rigorous and not rigorous)
+                    if np.isfinite(raw) and new_raw > raw:
+                        stats["gain"] += float(new_raw - raw)
+                    stats["closed"] += bool(
+                        self.round_bound(new_raw) >= cutoff
+                    )
+                    terms, raw, rigorous = new_terms, new_raw, new_rigorous
+                    adopted = polished
+            self.prepolished[id(node)] = (terms, raw, rigorous, adopted)
 
     def node_fractional(self, x):
         """The branching candidates of a node point: its fractional integers
@@ -21349,17 +21538,31 @@ class _BranchAndBound:
         base = self.base
         n = base.num_variables
         base_m = base.A.shape[0] - base.n_eq
-        points = [np.asarray(sol.primal, np.float64) for sol in solutions]
+        X = (
+            np.column_stack([np.asarray(sol.primal, np.float64) for sol in solutions])
+            if solutions
+            else np.empty((n, 0), np.float64)
+        )
         k = len(self.cut_list)
         R = rhs = held_rows = None
         if k:
             idle_all = np.ones(k, bool)
             R, rhs, held_rows, held = self.held_block(n)
-            for sol, x in zip(solutions, points if separate else ()):
-                y = np.asarray(sol.dual_ineq, np.float64)[base_m : base_m + k]
-                y_scale = 1e-9 * (1.0 + np.abs(y).max(initial=0.0))
-                slack = rhs - R @ x
-                idle_all &= (slack > 1e-6 * (1.0 + np.abs(rhs))) & (y <= y_scale)
+            if separate and solutions:
+                # One SpMM across the batch instead of a Python loop of R @ x.
+                Y = np.column_stack(
+                    [
+                        np.asarray(sol.dual_ineq, np.float64)[base_m : base_m + k]
+                        for sol in solutions
+                    ]
+                )
+                y_scale = 1e-9 * (1.0 + np.abs(Y).max(axis=0))
+                slack = rhs[:, None] - R @ X
+                idle_all = np.all(
+                    (slack > (1e-6 * (1.0 + np.abs(rhs)))[:, None])
+                    & (Y <= y_scale[None, :]),
+                    axis=1,
+                )
             if separate:
                 for i, cut in enumerate(self.cut_list):
                     cut["age"] = cut["age"] + 1 if idle_all[i] else 0
@@ -21383,7 +21586,7 @@ class _BranchAndBound:
 
         pooled = set()
         with self._shared_lock:
-            for key, efficacy, cut in self.cut_pool.best_violated(points, held):
+            for key, efficacy, cut in self.cut_pool.best_violated((), held, matrix=X):
                 if cut[1].size == 0 or cut[1].size > self.tree_cut_max_nnz:
                     continue
                 pooled.add(key)
@@ -25259,6 +25462,7 @@ class _BranchAndBound:
             len(members), 1
         )
         results, requeued = self.after_node_solves(members, boxes, results)
+        self.prepolish_batch(members, boxes, results, requeued)
         self.prelaunch_strong(members, boxes, results, requeued)
         self.deferring = self.batch_on_device()
         self.eval_band = batch.get("band")
@@ -25295,6 +25499,7 @@ class _BranchAndBound:
                 self.log(" ", None)
         finally:
             self.prelaunched = {}
+            self.prepolished = {}
             self.deferring = False
             self.eval_band = None
             self.batch_waiting = []
@@ -25640,6 +25845,9 @@ class _BranchAndBound:
             if self._strong_thread is not None:
                 self._strong_thread.shutdown(wait=True)
                 self._strong_thread = None
+            if self._polish_pool is not None:
+                self._polish_pool.shutdown(wait=True)
+                self._polish_pool = None
             if self._nogood_thread is not None:
                 self._nogood_thread.shutdown(wait=True, cancel_futures=True)
                 self._nogood_thread = None

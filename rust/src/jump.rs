@@ -121,6 +121,7 @@ fn jump_value(
     is_int: &[bool],
     buf_v: &mut [f64],
     buf_w: &mut [f64],
+    buf_ord: &mut Vec<usize>,
 ) -> (f64, f64) {
     let start = cols.ptr.at(j);
     let k = cols.ptr.at(j + 1) - start;
@@ -173,9 +174,9 @@ fn jump_value(
         }
     } else if size > 0 {
         // Long columns: insertion sort would be quadratic.
-        let order = argsort(&buf_v[..size]);
+        argsort_unstable_into(&buf_v[..size], buf_ord);
         let mut running = 0.0;
-        for &o in &order {
+        for &o in buf_ord.iter() {
             running += buf_w[o];
             if running >= threshold {
                 best = buf_v[o];
@@ -226,6 +227,7 @@ struct State {
     good: Set,
     buf_v: Vec<f64>,
     buf_w: Vec<f64>,
+    buf_ord: Vec<usize>,
 }
 
 impl State {
@@ -233,7 +235,7 @@ impl State {
     fn refresh(&mut self, k: usize, md: Model, x: &[f64], act: &[f64], w: &[f64], row_upper: &[f64]) {
         let (t, chg) = jump_value(
             k, x, act, w, md.cols, md.row_lower, row_upper, md.lower, md.upper, md.is_int,
-            &mut self.buf_v, &mut self.buf_w,
+            &mut self.buf_v, &mut self.buf_w, &mut self.buf_ord,
         );
         self.x_target[k] = t;
         let movable = (t - x[k]).abs() > EPS;
@@ -297,6 +299,7 @@ fn run_k(
         good: Set::new(n),
         buf_v: vec![0.0; 2 * longest],
         buf_w: vec![0.0; 2 * longest],
+        buf_ord: Vec::with_capacity(if 2 * longest > INSERTION_SORT_MAX { 2 * longest } else { 0 }),
     };
     for j in 0..n {
         st.refresh(j, md, x, &act, w, row_upper);
@@ -558,9 +561,10 @@ fn jump_py(
     let (rl, ru, lo, up, ii) = (f64s(row_lower)?, f64s(row_upper)?, f64s(lower)?, f64s(upper)?, bools(is_int)?);
     let (mut bv, mut bw) = (rw::<f64>(buf_v, "buf_v")?, rw::<f64>(buf_w, "buf_w")?);
     let cols = Sparse { ptr: cp.view(), idx: cr.view(), val: slice(&cv) };
+    let mut buf_ord = Vec::new();
     Ok(jump_value(
         j, slice(&x), slice(&act), slice(&w), cols, slice(&rl), slice(&ru), slice(&lo),
-        slice(&up), slice(&ii), slice_mut(&mut bv), slice_mut(&mut bw),
+        slice(&up), slice(&ii), slice_mut(&mut bv), slice_mut(&mut bw), &mut buf_ord,
     ))
 }
 

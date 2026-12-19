@@ -1223,7 +1223,12 @@ class _Compiler:
             axis, keepdims = getattr(e, "axis", None), getattr(e, "keepdims", False)
             return lambda x: jnp.sum(f(x) ** 2, axis=axis, keepdims=keepdims) / g(x)
         if isinstance(e, QuadForm):
-            f, P = self._args(e)
+            x_expr, P_expr = e.args
+            f = self.expr(x_expr)
+            if isinstance(P_expr, (Constant, Parameter)) and sp.issparse(P_expr.value):
+                P = self.constant(P_expr.value, dense=False)
+                return lambda x: f(x) @ (P @ f(x))
+            P = self.expr(P_expr)
             return lambda x: f(x) @ (P(x) @ f(x))
         if isinstance(e, Power):
             p = float(getattr(e, "_p_orig", e.p.value))
@@ -1434,6 +1439,9 @@ def compile_problem(problem, epigraph=True, detect_bounds=True, eliminate=True):
         compiler.add_variable(var)
 
     # Constraints held as box bounds; the box keeps the tightest of several.
+    # Blocks are allocated one per variable before any epigraph block,
+    # so the variable's block index is its position.
+    var_block = {var_id: i for i, var_id in enumerate(compiler.variables)}
     bound_constraints = []
     general = []
     for constraint in problem.constraints:
@@ -1446,9 +1454,7 @@ def compile_problem(problem, epigraph=True, detect_bounds=True, eliminate=True):
         size = int(np.prod(shape, dtype=int))
         value = np.broadcast_to(np.asarray(value, float), shape).ravel()
         box = compiler.lower if side < 0 else compiler.upper
-        # Blocks are allocated one per variable before any epigraph block,
-        # so the variable's block index is its position.
-        block = list(compiler.variables).index(var.id)
+        block = var_block[var.id]
         box[block] = np.maximum(box[block], value) if side < 0 else np.minimum(
             box[block], value
         )
@@ -1600,41 +1606,41 @@ def _unpack(problem, compiled, result):
             size = int(np.prod(shape, dtype=int))
             dual_vars[constraint_id] = y[offset : offset + size].reshape(shape)
 
-        # The Lagrangian over the full vector, with the duals of the
-        # eliminated rows found so far.
-        eliminated_duals = []
+        if compiled.eliminated or compiled.bounds:
+            # Gradient of the uneliminated Lagrangian over the full vector;
+            # each eliminated row adds vjp(row)(y) to it in a single backward
+            # pass (O(k) instead of re-differentiating a growing Lagrangian).
+            def base_lagrangian(z):
+                return (
+                    compiled.objective(z)
+                    + jnp.dot(state.dual_eq, compiled.eq_rows(z))
+                    + jnp.dot(state.dual_ineq, compiled.ineq_rows(z))
+                )
 
-        def lagrangian(z):
-            value = (
-                compiled.objective(z)
-                + jnp.dot(state.dual_eq, compiled.eq_rows(z))
-                + jnp.dot(state.dual_ineq, compiled.ineq_rows(z))
-            )
-            for row, y in eliminated_duals:
-                value = value + jnp.dot(y, row(z))
-            return value
+            g = jax.grad(base_lagrangian)(z)
 
-        # An eliminated variable is free, so ∇_v L = 0, and it enters its
-        # own row as sign * v: the row's dual is -sign * ∇_v of the rest of
-        # L. Later definitions may use earlier variables but not the reverse,
-        # so the rows are solved last to first.
-        for constraint_id, _, var_sign, offset, shape, row in reversed(
-            compiled.eliminated
-        ):
-            size = int(np.prod(shape, dtype=int))
-            y = -var_sign * jax.grad(lagrangian)(z)[offset : offset + size]
-            eliminated_duals.append((row, y))
-            dual_vars[constraint_id] = np.asarray(y, np.float64).reshape(shape)
+            # An eliminated variable is free, so ∇_v L = 0, and it enters its
+            # own row as sign * v: the row's dual is -sign * ∇_v of the rest of
+            # L. Later definitions may use earlier variables but not the reverse,
+            # so the rows are solved last to first.
+            for constraint_id, _, var_sign, offset, shape, row in reversed(
+                compiled.eliminated
+            ):
+                size = int(np.prod(shape, dtype=int))
+                y = -var_sign * g[offset : offset + size]
+                dual_vars[constraint_id] = np.asarray(y, np.float64).reshape(shape)
+                _, vjp_row = jax.vjp(row, z)
+                g = g + vjp_row(y)[0]
 
-        if compiled.bounds:
-            # A bound's dual is the reduced gradient it absorbs: for x >= l,
-            # ∇L - y = 0 with y >= 0, so y = max(∇L, 0); for x <= u, max(-∇L, 0).
-            gradient = np.asarray(jax.grad(lagrangian)(z), np.float64)
-            for constraint_id, (var_id, side, mask) in compiled.bounds.items():
-                offset, shape = compiled.variables[var_id]
-                g = gradient[offset : offset + mask.size]
-                dual = np.where(mask, np.maximum(-side * g, 0.0), 0.0)
-                dual_vars[constraint_id] = dual.reshape(shape)
+            if compiled.bounds:
+                # A bound's dual is the reduced gradient it absorbs: for x >= l,
+                # ∇L - y = 0 with y >= 0, so y = max(∇L, 0); for x <= u, max(-∇L, 0).
+                gradient = np.asarray(g, np.float64)
+                for constraint_id, (var_id, side, mask) in compiled.bounds.items():
+                    offset, shape = compiled.variables[var_id]
+                    g_slice = gradient[offset : offset + mask.size]
+                    dual = np.where(mask, np.maximum(-side * g_slice, 0.0), 0.0)
+                    dual_vars[constraint_id] = dual.reshape(shape)
         objective = float(compiled.sign * compiled.cp.objective(state.primal))
         solution = Solution(status, objective, primal_vars, dual_vars, attr)
     problem.unpack(solution)

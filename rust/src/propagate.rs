@@ -46,14 +46,11 @@ struct Activities {
 
 /// Per-row least and largest finite activity and the counts of infinite
 /// contributions to each, summed in entry order.
-fn activities(p: Csc, lower: &[f64], upper: &[f64]) -> Activities {
-    let m = p.row_lower.len();
-    let mut s = Activities {
-        min_act: vec![0.0; m],
-        max_act: vec![0.0; m],
-        n_min_inf: vec![0; m],
-        n_max_inf: vec![0; m],
-    };
+fn fill_activities(s: &mut Activities, p: Csc, lower: &[f64], upper: &[f64]) {
+    s.min_act.fill(0.0);
+    s.max_act.fill(0.0);
+    s.n_min_inf.fill(0);
+    s.n_max_inf.fill(0);
     let n = p.col_ptr.len() - 1;
     for j in 0..n {
         let (lo, up) = (lower[j], upper[j]);
@@ -72,6 +69,17 @@ fn activities(p: Csc, lower: &[f64], upper: &[f64]) -> Activities {
             }
         }
     }
+}
+
+fn activities(p: Csc, lower: &[f64], upper: &[f64]) -> Activities {
+    let m = p.row_lower.len();
+    let mut s = Activities {
+        min_act: vec![0.0; m],
+        max_act: vec![0.0; m],
+        n_min_inf: vec![0; m],
+        n_max_inf: vec![0; m],
+    };
+    fill_activities(&mut s, p, lower, upper);
     s
 }
 
@@ -156,8 +164,15 @@ fn propagate_k(
     let n = p.col_ptr.len() - 1;
     let mut new_lower = vec![0.0; n];
     let mut new_upper = vec![0.0; n];
+    let m = p.row_lower.len();
+    let mut s = Activities {
+        min_act: vec![0.0; m],
+        max_act: vec![0.0; m],
+        n_min_inf: vec![0; m],
+        n_max_inf: vec![0; m],
+    };
     for _ in 0..max_passes.max(0) {
-        let s = activities(p, &lower, &upper);
+        fill_activities(&mut s, p, &lower, &upper);
         if rows_missed(&s, p.row_lower, p.row_upper, tol) {
             return (lower, upper, true);
         }

@@ -1106,19 +1106,21 @@ def _device_solver(
         )
 
     has_dual_bound = cp.dual_bound is not None
+    residuals_fn = getattr(cp, "residuals", None)
 
     def compute_epoch_metrics(average_state):
-        (
-            objective_value,
-            primal_grad_norm,
-            constraint_bound,
-            complementarity_slack,
-        ) = _kkt_residuals(cp, average_state)
-
-        if getattr(cp, "residuals", None) is not None:
-            primal_grad_norm, constraint_bound, complementarity_slack = cp.residuals(
+        if residuals_fn is not None:
+            objective_value = cp.objective(average_state.primal)
+            primal_grad_norm, constraint_bound, complementarity_slack = residuals_fn(
                 average_state
             )
+        else:
+            (
+                objective_value,
+                primal_grad_norm,
+                constraint_bound,
+                complementarity_slack,
+            ) = _kkt_residuals(cp, average_state)
 
         if has_dual_bound:
             dual_bound = cp.dual_bound(
@@ -1380,22 +1382,34 @@ def _device_solver(
                     primal_grad_norm, complementarity_slack, constraint_bound
                 )
 
-                # Two-point restart: pick the better of average and iterate.
-                # With report_best the metrics already describe the better one.
+                cycle_exhausted = epochs_since >= cycle_cap
                 restart_used_avg = used_avg
                 restart_point = _select(used_avg, avg, state) if average else state
                 restart_merit = merit
                 if average and not report_best:
-                    st = compute_epoch_metrics(state)
-                    state_merit = kkt_merit(st[1], st[2], st[3])
-                    iterate_better = state_merit < merit
+                    # report_best is off, so the iterate's metrics were not
+                    # computed yet. Only pay for them on epochs where a restart
+                    # can actually fire (or while mal is still unseeded).
+                    need = (
+                        cycle_exhausted
+                        | ~jnp.isfinite(mal)
+                        | (merit <= restart_decay * mal)
+                    )
+                    state_merit = jax.lax.cond(
+                        need,
+                        lambda s: kkt_merit(*compute_epoch_metrics(s)[1:4]).astype(
+                            merit.dtype
+                        ),
+                        lambda s: jnp.full((), jnp.inf, merit.dtype),
+                        state,
+                    )
+                    iterate_better = need & (state_merit < merit)
                     restart_point = _select(iterate_better, state, restart_point)
                     restart_merit = jnp.where(iterate_better, state_merit, merit)
                     restart_used_avg = ~iterate_better
 
                 mal = jnp.where(jnp.isfinite(mal), mal, restart_merit)
                 sufficient_progress = restart_merit <= restart_decay * mal
-                cycle_exhausted = epochs_since >= cycle_cap
                 restarted = sufficient_progress | cycle_exhausted
 
                 if k_scaling:

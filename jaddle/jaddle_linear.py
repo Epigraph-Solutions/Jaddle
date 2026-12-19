@@ -143,6 +143,65 @@ def estimate_augmented_inf_norm(lp: JaddleLP):
 
 # %%
 # Solvers for constrained linear optimisation via saddle point formulation
+@functools.partial(jax.jit, static_argnums=(2,))
+def _bcoo_to_csr_arrays(data, indices, m):
+    """Convert a row-sorted BCOO matrix's ``(data, indices)`` to CSR
+    ``(data, col_indices, indptr)`` on device in a single ``searchsorted``."""
+    rows = indices[:, 0].astype(jnp.int32)
+    cols = indices[:, 1].astype(jnp.int32)
+    indptr = jnp.searchsorted(rows, jnp.arange(m + 1, dtype=jnp.int32)).astype(
+        jnp.int32
+    )
+    return data, cols, indptr
+
+
+def _csr_spmv(data, indices, indptr, x, m, n):
+    """CSR matrix-vector product whose ``vmap`` over ``x`` lowers to a
+    single cuSPARSE ``csr_matmat`` (SpMM) instead of ``B`` vector passes.
+
+    Below 32 bits (the float16 profile), compute runs in float32 because
+    cuSPARSE has no float16 ``csr_matmat`` lowering (fallback is ~30x slower).
+    """
+
+    @jax.custom_batching.custom_vmap
+    def _mv(d, i, p, v):
+        dt = jnp.result_type(d, v)
+        if jnp.dtype(dt).itemsize < 4:
+            out = jsp.CSR((d.astype(jnp.float32), i, p), shape=(m, n)) @ v.astype(
+                jnp.float32
+            )
+            return out.astype(dt)
+        return jsp.CSR((d, i, p), shape=(m, n)) @ v
+
+    @_mv.def_vmap
+    def _mv_vmap(axis_size, in_batched, d, i, p, v):
+        d_b, i_b, p_b, v_b = in_batched
+        if not (d_b or i_b or p_b):
+            if not v_b:
+                return _mv(d, i, p, v), False
+            dt = jnp.result_type(d, v)
+            if jnp.dtype(dt).itemsize < 4:
+                out = (
+                    jsp.CSR((d.astype(jnp.float32), i, p), shape=(m, n))
+                    @ v.astype(jnp.float32).T
+                ).T
+                return out.astype(dt), True
+            return (jsp.CSR((d, i, p), shape=(m, n)) @ v.T).T, True
+        return jax.vmap(_mv)(d, i, p, v), True
+
+    return _mv(data, indices, indptr, x)
+
+
+def _lp_spmv(lp, transpose, x):
+    """``spmv`` using cuSPARSE CSR SpMM under ``vmap`` when ``lp`` carries
+    CSR arrays (set by ``solve_many`` on GPU), else standard BCOO ``spmv``."""
+    csr = getattr(lp, "_A_T_csr" if transpose else "_A_csr", None)
+    if csr is not None:
+        m, n = lp.A_T.shape if transpose else lp.A.shape
+        return _csr_spmv(csr[0], csr[1], csr[2], x, m, n)
+    return spmv(lp.A_T if transpose else lp.A, x)
+
+
 def _make_epoch_fn(
     lp: JaddleLP,
     primal_damping=0.0,
@@ -213,7 +272,7 @@ def _make_epoch_fn(
     def grad_primal_only(state):
         # Primal partial: c + Aᵀd (+ damping). One sparse matvec (Aᵀ @ d).
         dual = jnp.concatenate([state.dual_eq, state.dual_ineq])
-        ATd = spmv(lp.A_T, dual)
+        ATd = _lp_spmv(lp, True, dual)
         return lp.c + ATd + primal_damping * state.primal
 
     def grad_dual_only_from_Ax(Ax, state):
@@ -289,7 +348,7 @@ def _make_epoch_fn(
                 x_new, roots = projection_primal(state.primal - tau * gp, roots)
             else:
                 x_new = projection_primal(state.primal - tau * gp)
-            Ax_new = spmv(lp.A, x_new)
+            Ax_new = _lp_spmv(lp, False, x_new)
             A_dx = Ax_new - Ax_old
             Ax_bar = Ax_old + (1.0 + theta) * A_dx
             gd_ineq, gd_eq = grad_dual_only_from_Ax(Ax_bar, state)
@@ -428,12 +487,12 @@ def _make_epoch_fn(
                 k0,
                 eta0,
                 anchor0,
-                spmv(lp.A, anchor0.primal),
-                spmv(lp.A, state.primal),
+                _lp_spmv(lp, False, anchor0.primal),
+                _lp_spmv(lp, False, state.primal),
             )
         else:
             k0, eta0 = opt_state
-            opt_state = (k0, eta0, spmv(lp.A, state.primal))
+            opt_state = (k0, eta0, _lp_spmv(lp, False, state.primal))
         if exp_on:
             opt_state = opt_state + (jnp.full(lp.cones.exp, jnp.nan, state.primal.dtype),)
 
@@ -807,8 +866,8 @@ def _device_solver(
             objective_value = (_report_c @ average_state.primal) * c_max
 
         dual_avg = jnp.concatenate([average_state.dual_eq, average_state.dual_ineq])
-        Ax_avg = spmv(lp.A, average_state.primal)
-        grad_primal = lp.c + spmv(lp.A_T, dual_avg)
+        Ax_avg = _lp_spmv(lp, False, average_state.primal)
+        grad_primal = lp.c + _lp_spmv(lp, True, dual_avg)
         Ax_minus_b = Ax_avg - lp.b
         grad_dual_eq = Ax_minus_b[: lp.n_eq]
         grad_dual_ineq = Ax_minus_b[lp.n_eq :]
@@ -1335,7 +1394,7 @@ def _device_solver(
         if not bound_stop:
             return jnp.asarray(-jnp.inf, _wide(lp.c.dtype))
         y = jnp.concatenate([point.dual_eq, jnp.maximum(point.dual_ineq, 0.0)])
-        r = lp.c + spmv(lp.A_T, y)
+        r = lp.c + _lp_spmv(lp, True, y)
         term = jnp.where(
             r > 0, r * lp.lower_bounds, jnp.where(r < 0, r * lp.upper_bounds, 0.0)
         )
@@ -1907,9 +1966,9 @@ _DEVICE_DATA = (
 )
 
 
-def _lp_arrays(lp):
+def _lp_arrays(lp, A_csr=None, A_T_csr=None):
     """A ``JaddleLP``'s arrays as a pytree, to pass into a jitted function."""
-    return dict(
+    out = dict(
         c=lp.c,
         b_eq=lp.b_eq,
         b_ineq=lp.b_ineq,
@@ -1921,6 +1980,10 @@ def _lp_arrays(lp):
         A=lp.A,
         A_T=lp.A_T,
     )
+    if A_csr is not None and A_T_csr is not None:
+        out["_A_csr"] = A_csr
+        out["_A_T_csr"] = A_T_csr
+    return out
 
 
 def _lp_from_arrays(arrays, n_eq, cones):
@@ -2495,20 +2558,12 @@ def solve(
         dual_eq=initial_solution.dual_eq.astype(_state_dtype),
     )
 
-    # Convert to jax arrays for use inside jitted functions. Match the state
-    # dtype so dividing by the scales doesn't upcast the state back out of the
-    # profile precision (numpy float64 scale * jax float16 -> float64). Sliced
-    # and cast on the host, then uploaded: each eager device slice/cast would
-    # compile its own per-shape kernel.
-    _row_scale_host = np.asarray(row_scale)
-    _state_np_dtype = jnp.dtype(_state_dtype)
-    jnp_row_scale_ineq = jax.device_put(
-        _row_scale_host[len(lp.b_eq) :].astype(_state_np_dtype)
+    # Split and cast scaling vectors on device in a single jitted call,
+    # avoiding a device -> host -> device round-trip. Match the state dtype so
+    # dividing by the scales doesn't upcast out of the profile precision.
+    jnp_row_scale_ineq, jnp_row_scale_eq, col_scale = _split_scales(
+        row_scale, col_scale, len(lp.b_eq), jnp.dtype(_state_dtype)
     )
-    jnp_row_scale_eq = jax.device_put(
-        _row_scale_host[: len(lp.b_eq)].astype(_state_np_dtype)
-    )
-    col_scale = jax.device_put(np.asarray(col_scale).astype(_state_np_dtype))
 
     # --- Vertex-biasing cost perturbation (Mangasarian tie-break) -------------
     # First-order saddle methods converge to the analytic centre of the optimal
@@ -3035,7 +3090,16 @@ def solve_many(
     )
     held = _MANY_PREPARED
     if held is not None and held[0] is given and held[1] == key:
-        lp, row_scale_ineq, row_scale_eq, col_scale, c_max, step_size = held[2]
+        (
+            lp,
+            row_scale_ineq,
+            row_scale_eq,
+            col_scale,
+            c_max,
+            step_size,
+            a_csr,
+            a_t_csr,
+        ) = held[2]
     else:
         if scale:
             lp, row_scale, col_scale, c_max = scale_problem(
@@ -3056,18 +3120,36 @@ def solve_many(
         if step_size == "auto":
             step_size = 0.99 / float(estimate_augmented_spectral_norm(lp))
         _np_dtype = jnp.dtype(_wide(lp.c.dtype))
-        _row_scale_host = np.asarray(row_scale)
-        row_scale_ineq = jax.device_put(
-            _row_scale_host[len(lp.b_eq) :].astype(_np_dtype)
+        row_scale_ineq, row_scale_eq, col_scale = _split_scales(
+            row_scale, col_scale, len(lp.b_eq), _np_dtype
         )
-        row_scale_eq = jax.device_put(
-            _row_scale_host[: len(lp.b_eq)].astype(_np_dtype)
-        )
-        col_scale = jax.device_put(np.asarray(col_scale).astype(_np_dtype))
+        # Precompute CSR views once per LP on GPU so batched vmap lowers to
+        # cuSPARSE csr_matmat (SpMM) instead of B separate BCOO scatter-adds.
+        a_csr = a_t_csr = None
+        if (
+            lp.A.nse > 0
+            and lp.A_T.nse > 0
+            and lp.A.shape[0] > 0
+            and lp.A.shape[1] > 0
+            and lp.A.indices_sorted
+            and lp.A_T.indices_sorted
+            and any(d.platform == "gpu" for d in lp.A.data.devices())
+        ):
+            a_csr = _bcoo_to_csr_arrays(lp.A.data, lp.A.indices, lp.A.shape[0])
+            a_t_csr = _bcoo_to_csr_arrays(lp.A_T.data, lp.A_T.indices, lp.A_T.shape[0])
         _MANY_PREPARED = (
             given,
             key,
-            (lp, row_scale_ineq, row_scale_eq, col_scale, c_max, step_size),
+            (
+                lp,
+                row_scale_ineq,
+                row_scale_eq,
+                col_scale,
+                c_max,
+                step_size,
+                a_csr,
+                a_t_csr,
+            ),
         )
     _state_dtype = _wide(lp.c.dtype)
 
@@ -3076,6 +3158,7 @@ def solve_many(
     if lower.ndim != 2 or lower.shape != upper.shape:
         raise ValueError("lower_bounds and upper_bounds must be (batch, n) arrays")
     size = lower.shape[0]
+    use_csr = size > 1 and a_csr is not None and a_t_csr is not None
     scaled_lower = lower / col_scale.astype(lower.dtype)
     scaled_upper = upper / col_scale.astype(upper.dtype)
     m_ineq, m_eq = lp.A_ineq.shape[0], lp.A_eq.shape[0]
@@ -3151,7 +3234,7 @@ def solve_many(
     )
     programs = _solve_programs(lp.n_eq, lp.cones, tuple(settings.items()))
     shared = dict(
-        lp=_lp_arrays(lp),
+        lp=_lp_arrays(lp, a_csr, a_t_csr) if use_csr else _lp_arrays(lp),
         c_true=lp.c,
         c_max=jnp.asarray(c_max, _state_dtype),
         col_scale=col_scale,
@@ -5101,6 +5184,18 @@ def __scale_problem_jax(
         lower_bounds,
         upper_bounds,
         c_max,
+    )
+
+
+@functools.partial(jax.jit, static_argnums=(2, 3))
+def _split_scales(row_scale, col_scale, n_eq, dtype):
+    """Split ``row_scale`` into ``(ineq, eq)`` and cast all three on device."""
+    row_scale = jnp.asarray(row_scale)
+    col_scale = jnp.asarray(col_scale)
+    return (
+        row_scale[n_eq:].astype(dtype),
+        row_scale[:n_eq].astype(dtype),
+        col_scale.astype(dtype),
     )
 
 

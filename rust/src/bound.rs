@@ -135,8 +135,8 @@ const WALL_MARGIN: f64 = 1e-10;
 const SLOPE_TOL: f64 = 1e-12;
 
 /// The step `t` of one row's dual that maximises the Lagrangian bound
-/// along it (`dual_ascent`), with `t >= floor`. `bp`/`wt` are scratch of
-/// at least the row's length.
+/// along it (`dual_ascent`), with `t >= floor`. `bp`/`wt`/`order` are scratch
+/// buffers sized for at least the row's length.
 #[allow(clippy::too_many_arguments)]
 fn row_step(
     idx: Ix,
@@ -150,6 +150,7 @@ fn row_step(
     up: &[f64],
     bp: &mut [f64],
     wt: &mut [f64],
+    order: &mut Vec<usize>,
 ) -> f64 {
     let (mut tlo, mut thi) = (floor, INF);
     for k in start..end {
@@ -242,9 +243,9 @@ fn row_step(
     }
     let tol = SLOPE_TOL * scale + 1e-300;
     if right > tol && t0 < thi {
-        let order = argsort(&bp[..count]);
+        argsort_unstable_into(&bp[..count], order);
         let mut t = t0;
-        for &o in &order {
+        for &o in order.iter() {
             let w = bp[o];
             if w <= t0 {
                 continue;
@@ -265,7 +266,7 @@ fn row_step(
         return t; // unbounded above (the row is infeasible): its last kink
     }
     if left < -tol && t0 > tlo {
-        let order = argsort(&bp[..count]);
+        argsort_unstable_into(&bp[..count], order);
         let mut t = t0;
         for &o in order.iter().rev() {
             let w = bp[o];
@@ -309,6 +310,7 @@ fn dual_ascent_k(
     is_int: &[bool],
     sweeps: usize,
     target: f64,
+    cols: Option<(Ix, Ix)>,
 ) -> (Vec<f64>, i64) {
     let m = b.len();
     let n = c.len();
@@ -332,18 +334,50 @@ fn dual_ascent_k(
             }
         }
     }
+    let mut constant = if target < INF { constant_of(b, &y) } else { 0.0 };
     let mut bp = vec![0.0; width];
     let mut wt = vec![0.0; width];
+    let mut order = Vec::with_capacity(width);
+    // Column-dirty active-set narrowing: O(nnz) with no column-index scatter
+    // writes, so dense columns stay cheap. When more than half the columns
+    // moved in the previous sweep, skip the check and run a plain full sweep.
+    let mut prev_col_dirty = vec![true; n];
+    let mut next_col_dirty = vec![false; n];
+    let mut check_dirty = false;
+    let mut dirty_col_count = n;
     let mut moves = 0i64;
-    for _ in 0..sweeps {
+    let mut hit_target = false;
+    let _ = cols;
+    for sweep in 0..sweeps {
         let mut moved = 0i64;
+        let use_dirty = check_dirty && sweep > 0;
+        if use_dirty && dirty_col_count == 0 {
+            break;
+        }
+        next_col_dirty.fill(false);
+        let mut next_dirty_cols = 0usize;
+        let mut track_dirty = true;
         for i in 0..m {
             let (start, end) = (ptr.at(i), ptr.at(i + 1));
             if start == end {
                 continue;
             }
+            if use_dirty {
+                let mut touched = false;
+                for k in start..end {
+                    if prev_col_dirty[idx.at(k)] {
+                        touched = true;
+                        break;
+                    }
+                }
+                if !touched {
+                    continue;
+                }
+            }
             let floor = if i >= n_eq { -y[i] } else { -INF };
-            let mut t = row_step(idx, val, start, end, b[i], floor, &r, &lo, &up, &mut bp, &mut wt);
+            let mut t = row_step(
+                idx, val, start, end, b[i], floor, &r, &lo, &up, &mut bp, &mut wt, &mut order,
+            );
             if t == 0.0 {
                 continue;
             }
@@ -353,17 +387,46 @@ fn dual_ascent_k(
             } else {
                 y[i] += t;
             }
-            for k in start..end {
-                r[idx.at(k)] += val[k] * t;
+            if target < INF {
+                constant -= b[i] * t;
+            }
+            if track_dirty {
+                for k in start..end {
+                    let j = idx.at(k);
+                    r[j] += val[k] * t;
+                    if !next_col_dirty[j] {
+                        next_col_dirty[j] = true;
+                        next_dirty_cols += 1;
+                    }
+                }
+                if next_dirty_cols > n / 2 {
+                    track_dirty = false;
+                }
+            } else {
+                for k in start..end {
+                    r[idx.at(k)] += val[k] * t;
+                }
             }
             moved += 1;
+            if target < INF && moved % 512 == 0 && box_value(constant, &r, &lo, &up) >= target {
+                hit_target = true;
+                break;
+            }
         }
         moves += moved;
-        if moved == 0 {
+        if hit_target || moved == 0 {
             break;
         }
-        if target < INF && box_value(constant_of(b, &y), &r, &lo, &up) >= target {
-            break;
+        if target < INF {
+            constant = constant_of(b, &y);
+            if box_value(constant, &r, &lo, &up) >= target {
+                break;
+            }
+        }
+        check_dirty = track_dirty;
+        dirty_col_count = next_dirty_cols;
+        if check_dirty {
+            std::mem::swap(&mut prev_col_dirty, &mut next_col_dirty);
         }
     }
     (y, moves)
@@ -385,28 +448,29 @@ fn reduced_costs_by_row(c: &[f64], ptr: Ix, idx: Ix, val: &[f64], y: &[f64]) -> 
     (r, width)
 }
 
-/// Passes of `dual_sign_fix` on the total shortfall: the new duals.
+/// Passes of `dual_sign_fix` on the total shortfall: returns whether any
+/// column still had shortfall (mutates `y` and `r` in place).
 #[allow(clippy::too_many_arguments)]
 fn sign_fix_abs(
-    c: &[f64],
     ptr: Ix,
     idx: Ix,
     val: &[f64],
     n_eq: usize,
-    y: Vec<f64>,
+    y: &mut [f64],
+    r: &mut [f64],
+    width: usize,
     lo: &[f64],
     up: &[f64],
     margin: &[f64],
     sweeps: usize,
-) -> Vec<f64> {
+) -> bool {
     let m = ptr.len() - 1;
-    let mut y = y;
-    let (mut r, width) = reduced_costs_by_row(c, ptr, idx, val, &y);
-    let mut bp = vec![0.0; 2 * width];
-    let mut wt = vec![0.0; 2 * width];
+    let mut bp = Vec::new();
+    let mut wt = Vec::new();
+    let mut order = Vec::new();
     for sweep in 0..=sweeps {
         let mut total = 0.0;
-        for j in 0..c.len() {
+        for j in 0..r.len() {
             if up[j] == INF && r[j] < margin[j] {
                 total += margin[j] - r[j];
             }
@@ -414,8 +478,16 @@ fn sign_fix_abs(
                 total += r[j] + margin[j];
             }
         }
-        if total == 0.0 || sweep == sweeps {
-            break;
+        if total == 0.0 {
+            return false;
+        }
+        if sweep == sweeps {
+            return true;
+        }
+        if bp.is_empty() && width > 0 {
+            bp.resize(2 * width, 0.0);
+            wt.resize(2 * width, 0.0);
+            order.reserve(2 * width);
         }
         for i in 0..m {
             let (start, end) = (ptr.at(i), ptr.at(i + 1));
@@ -468,7 +540,7 @@ fn sign_fix_abs(
             }
             let mut t = 0.0;
             if right < -1e-12 {
-                let order = argsort(&bp[..count]);
+                argsort_unstable_into(&bp[..count], &mut order);
                 for &o in &order {
                     let w = bp[o];
                     if w <= 0.0 {
@@ -481,7 +553,7 @@ fn sign_fix_abs(
                     }
                 }
             } else if left > 1e-12 && floor < 0.0 {
-                let order = argsort(&bp[..count]);
+                argsort_unstable_into(&bp[..count], &mut order);
                 for &o in order.iter().rev() {
                     let w = bp[o];
                     if w >= 0.0 {
@@ -512,21 +584,22 @@ fn sign_fix_abs(
             }
         }
     }
-    y
+    true
 }
 
 /// Passes of `dual_sign_fix` on the squared shortfall. Returns `(y,
 /// wrong)`, `wrong` the reduced costs still pointing at an infinite bound.
 #[allow(clippy::too_many_arguments)]
 fn sign_fix_square(
-    c: &[f64],
     ptr: Ix,
     idx: Ix,
     val: &[f64],
     cptr: Ix,
     cidx: Ix,
     n_eq: usize,
-    y: Vec<f64>,
+    mut y: Vec<f64>,
+    mut r: Vec<f64>,
+    width: usize,
     lo: &[f64],
     up: &[f64],
     margin: &[f64],
@@ -535,11 +608,10 @@ fn sign_fix_square(
     sweeps: usize,
 ) -> (Vec<f64>, i64) {
     let m = ptr.len() - 1;
-    let mut y = y;
-    let (mut r, width) = reduced_costs_by_row(c, ptr, idx, val, &y);
     let mut bw = vec![0.0; 2 * width];
     let mut ba = vec![0.0; 2 * width];
     let mut bd = vec![0.0; 2 * width];
+    let mut order = Vec::with_capacity(2 * width);
     let mut visit = vec![true; m];
     let mut last_count = 0i64;
     for sweep in 0..=sweeps {
@@ -550,7 +622,7 @@ fn sign_fix_square(
         if narrow {
             visit.iter_mut().for_each(|v| *v = false);
         }
-        for j in 0..c.len() {
+        for j in 0..r.len() {
             let mut bad = false;
             if up[j] == INF && r[j] < -slack[j] {
                 cnt += 1;
@@ -613,7 +685,7 @@ fn sign_fix_square(
             if g0 == 0.0 {
                 continue;
             }
-            let order = argsort(&bw[..count]);
+            argsort_unstable_into(&bw[..count], &mut order);
             let mut t = 0.0;
             if g0 < 0.0 {
                 // move right
@@ -753,11 +825,14 @@ fn dual_sign_fix_k(
             margin[j] = 0.0;
         }
     }
+    let (mut r, width) = reduced_costs_by_row(c, ptr, idx, val, &y);
     if sweeps > 0 {
-        y = sign_fix_abs(c, ptr, idx, val, n_eq, y, lower, upper, &margin, sweeps);
+        if !sign_fix_abs(ptr, idx, val, n_eq, &mut y, &mut r, width, lower, upper, &margin, sweeps) {
+            return (y, 0);
+        }
     }
     sign_fix_square(
-        c, ptr, idx, val, cptr, cidx, n_eq, y, lower, upper, &margin, &slack, full_sweeps,
+        ptr, idx, val, cptr, cidx, n_eq, y, r, width, lower, upper, &margin, &slack, full_sweeps,
         square_sweeps,
     )
 }
@@ -821,6 +896,40 @@ fn lagrangian_terms<'py>(
         (constant_of(b, &y), r)
     });
     Ok((constant, out(py, r)))
+}
+
+/// Fused exact `lagrangian_terms` + `widened_box_bound` in one GIL-released
+/// pass: returns `(constant, r, bound, rigorous)` with `r = c + Aᵀy` summed
+/// in CSR-of-`Aᵀ` order.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn terms_and_widened_bound<'py>(
+    py: Python<'py>,
+    c: &Bound<'py, PyAny>,
+    ptr: &Bound<'py, PyAny>,
+    idx: &Bound<'py, PyAny>,
+    val: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    n_eq: i64,
+    y: &Bound<'py, PyAny>,
+    lower: &Bound<'py, PyAny>,
+    upper: &Bound<'py, PyAny>,
+    is_int: &Bound<'py, PyAny>,
+    tol: f64,
+) -> PyResult<(f64, Bound<'py, PyArray1<f64>>, f64, bool)> {
+    let (c, ptr, idx, val, b, y) = (f64s(c)?, ixs(ptr)?, ixs(idx)?, f64s(val)?, f64s(b)?, f64s(y)?);
+    let (lower, upper, is_int) = (f64s(lower)?, f64s(upper)?, bools(is_int)?);
+    let (c, ptr, idx, val, b, y) = (slice(&c), ptr.view(), idx.view(), slice(&val), slice(&b), slice(&y));
+    let (lower, upper, is_int) = (slice(&lower), slice(&upper), slice(&is_int));
+    let (constant, r, bound, rigorous) = py.detach(|| {
+        let mut y = y.to_vec();
+        clip_duals(&mut y, count(n_eq));
+        let r: Vec<f64> = (0..c.len()).map(|j| reduced_cost(c, ptr, idx, val, &y, j)).collect();
+        let constant = constant_of(b, &y);
+        let (bound, rigorous) = widened_box_bound_k(constant, &r, lower, upper, is_int, tol);
+        (constant, r, bound, rigorous)
+    });
+    Ok((constant, out(py, r), bound, rigorous))
 }
 
 /// `jaddle_mip._exact_side_bound` in one pass: the duals assembled and
@@ -900,6 +1009,7 @@ fn exact_side_bound(
 /// nothing or the bound reaches `target`. Returns `(y, moves)`; `y` is a
 /// new array.
 #[pyfunction]
+#[pyo3(signature = (c, ptr, idx, val, b, n_eq, y, lower, upper, is_int, sweeps, target, cptr=None, cidx=None))]
 #[allow(clippy::too_many_arguments)]
 fn dual_ascent<'py>(
     py: Python<'py>,
@@ -915,13 +1025,23 @@ fn dual_ascent<'py>(
     is_int: &Bound<'py, PyAny>,
     sweeps: i64,
     target: f64,
+    cptr: Option<&Bound<'py, PyAny>>,
+    cidx: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Bound<'py, PyArray1<f64>>, i64)> {
     let (c, ptr, idx, val, b, y) = (f64s(c)?, ixs(ptr)?, ixs(idx)?, f64s(val)?, f64s(b)?, f64s(y)?);
     let (lower, upper, is_int) = (f64s(lower)?, f64s(upper)?, bools(is_int)?);
+    let cptr_arr = cptr.map(ixs).transpose()?;
+    let cidx_arr = cidx.map(ixs).transpose()?;
+    let cols = match (cptr_arr.as_ref(), cidx_arr.as_ref()) {
+        (Some(cp), Some(ci)) => Some((cp.view(), ci.view())),
+        _ => None,
+    };
     let (c, ptr, idx, val, b, y) = (slice(&c), ptr.view(), idx.view(), slice(&val), slice(&b), slice(&y));
     let (lower, upper, is_int) = (slice(&lower), slice(&upper), slice(&is_int));
     let (y, moves) = py.detach(|| {
-        dual_ascent_k(c, ptr, idx, val, b, count(n_eq), y, lower, upper, is_int, count(sweeps), target)
+        dual_ascent_k(
+            c, ptr, idx, val, b, count(n_eq), y, lower, upper, is_int, count(sweeps), target, cols,
+        )
     });
     Ok((out(py, y), moves))
 }
@@ -970,6 +1090,7 @@ pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(box_bound, m)?)?;
     m.add_function(wrap_pyfunction!(widened_box_bound, m)?)?;
     m.add_function(wrap_pyfunction!(lagrangian_terms, m)?)?;
+    m.add_function(wrap_pyfunction!(terms_and_widened_bound, m)?)?;
     m.add_function(wrap_pyfunction!(exact_side_bound, m)?)?;
     m.add_function(wrap_pyfunction!(dual_ascent, m)?)?;
     m.add_function(wrap_pyfunction!(dual_sign_fix, m)?)?;

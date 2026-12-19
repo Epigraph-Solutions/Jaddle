@@ -178,6 +178,13 @@ pub fn argsort(v: &[f64]) -> Vec<usize> {
     order
 }
 
+/// Unstable argsort into a reusable scratch buffer (no allocation once sized).
+pub fn argsort_unstable_into(v: &[f64], order: &mut Vec<usize>) {
+    order.clear();
+    order.extend(0..v.len());
+    order.sort_unstable_by(|&i, &j| fcmp(v[i], v[j]));
+}
+
 /// `np.argsort(v, kind="stable")` of integers.
 pub fn argsort_int(v: &[i64]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..v.len()).collect();
