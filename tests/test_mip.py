@@ -3780,6 +3780,31 @@ def test_spread_out_over_many_blocks_matches_one_dense_pass(fill, count, n):
     assert len(expected) < count
 
 
+@pytest.mark.parametrize("seed", range(4))
+def test_native_spread_out_matches_block_products(seed):
+    # The native greedy pass takes the same cuts as the blocked sparse
+    # products, with held rows, repeats, empty held sets and a cap.
+    if jm._native_separate() is None or not hasattr(jm._native_separate(), "spread_out"):
+        pytest.skip("built without the native kernels")
+    rng = np.random.default_rng(seed)
+    n, count = 300, 3000
+    lengths = rng.integers(1, 12, count // 3)
+    rows = [np.sort(rng.choice(n, k, replace=False)) for k in lengths]
+    vals = [rng.normal(size=k) for k in lengths]
+    vals = [v / np.linalg.norm(v) for v in vals]
+    base = sp.csr_matrix(
+        (np.concatenate(vals), np.concatenate(rows), np.concatenate([[0], np.cumsum(lengths)])),
+        shape=(lengths.size, n),
+    )
+    candidates = base[rng.integers(0, lengths.size, count)]
+    order = rng.permutation(count)
+    for held in (None, base[rng.integers(0, lengths.size, 400)]):
+        for cap in (50, count):
+            native = jm._spread_out(candidates, order, cap, held=held)
+            blocks = jm._spread_out_blocks(candidates, order, cap, held=held)
+            assert native == [int(i) for i in blocks]
+
+
 def test_unique_cuts_keeps_the_first_of_each():
     a = ("cover", np.array([0, 2]), np.array([1.0, 1.0]), 1.0)
     b = ("mir", np.array([0, 2]), np.array([1.0, 1.0]), 1.0)  # a again
@@ -12472,3 +12497,39 @@ def test_postprocess_cuts_native_matches_numpy():
         assert got[3] == pytest.approx(want[2], rel=1e-12, abs=1e-12)
         changed += not np.array_equal(want[1], coef) or want[2] != rhs
     assert changed > 100
+
+
+def test_cut_pool_incremental_rows_match_a_rebuilt_block():
+    # Adds, re-adds, evictions and compactions: ``best_violated`` finds the
+    # same cuts, in the same order and with the same efficacies, as a block
+    # rebuilt from the pool's cuts.
+    rng = np.random.default_rng(3)
+    n = 40
+    pool = jm._CutPool(60)
+    made = []
+    for step in range(40):
+        batch = []
+        for _ in range(int(rng.integers(1, 12))):
+            if made and rng.random() < 0.3:
+                batch.append(made[int(rng.integers(len(made)))])
+                continue
+            k = int(rng.integers(1, 6))
+            idx = np.sort(rng.choice(n, k, replace=False)).astype(np.int64)
+            cut = ("mir", idx, rng.normal(size=k), float(rng.normal()))
+            made.append(cut)
+            batch.append(cut)
+        pool.add(batch)
+        points = [rng.normal(size=n) for _ in range(3)]
+        found = pool.best_violated(points, min_efficacy=0.0)
+        X = np.column_stack(points)
+        expected = []
+        for key, cut in pool.cuts.items():
+            _, idx, coef, rhs = cut
+            eff = ((coef @ X[idx]).max() - rhs) / max(np.linalg.norm(coef), 1e-12)
+            if eff >= 0.0:
+                expected.append((key, eff))
+        assert [key for key, _, _ in found] == [key for key, _ in expected]
+        np.testing.assert_allclose(
+            [e for _, e, _ in found], [e for _, e in expected], rtol=1e-12, atol=1e-12
+        )
+        assert len(pool) <= 60

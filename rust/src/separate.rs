@@ -1685,7 +1685,96 @@ fn postprocess_cuts<'py>(
     Ok((out(py, c), out(py, r)))
 }
 
+
+/// `jaddle_mip._spread_out`'s greedy pass: candidates (unit rows, CSR
+/// `d_ptr`/`d_idx`/`d_val`) taken in `order`, skipping each whose |cosine|
+/// with a held row (unit rows, CSR `h_*`) or with a candidate taken before
+/// it exceeds `max_parallelism`; stops at `max_cuts`. Returns the taken
+/// candidates. Each candidate's cosines come from a column index of the
+/// held and taken rows, accumulated into a dense buffer that only the rows
+/// it touched are reset in: no product matrix is formed.
+#[allow(clippy::too_many_arguments)]
+fn spread_out_k(
+    d_ptr: &[i64], d_idx: &[i64], d_val: &[f64], order: &[i64], max_cuts: usize,
+    h_ptr: &[i64], h_idx: &[i64], h_val: &[f64], n: usize, max_parallelism: f64,
+) -> Vec<i64> {
+    let held = h_ptr.len().saturating_sub(1);
+    // Column -> (row, value) over the held rows, then the taken ones.
+    let mut by_col: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
+    for r in 0..held {
+        for k in h_ptr[r] as usize..h_ptr[r + 1] as usize {
+            by_col[h_idx[k] as usize].push((r as u32, h_val[k]));
+        }
+    }
+    let mut dots = vec![0.0f64; held + max_cuts];
+    let mut touched: Vec<u32> = Vec::new();
+    let mut chosen = Vec::with_capacity(max_cuts.min(order.len()));
+    for &i in order {
+        if chosen.len() >= max_cuts {
+            break;
+        }
+        let (a, b) = (d_ptr[i as usize] as usize, d_ptr[i as usize + 1] as usize);
+        for k in a..b {
+            let v = d_val[k];
+            for &(r, w) in &by_col[d_idx[k] as usize] {
+                let slot = &mut dots[r as usize];
+                if *slot == 0.0 {
+                    touched.push(r);
+                }
+                *slot += v * w;
+                if *slot == 0.0 {
+                    *slot = f64::MIN_POSITIVE; // stays marked as touched
+                }
+            }
+        }
+        let mut parallel = false;
+        for &r in &touched {
+            if dots[r as usize].abs() > max_parallelism {
+                parallel = true;
+            }
+            dots[r as usize] = 0.0;
+        }
+        touched.clear();
+        if parallel {
+            continue;
+        }
+        let id = (held + chosen.len()) as u32;
+        for k in a..b {
+            by_col[d_idx[k] as usize].push((id, d_val[k]));
+        }
+        chosen.push(i);
+    }
+    chosen
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn spread_out<'py>(
+    py: Python<'py>,
+    d_ptr: &Bound<'py, PyAny>,
+    d_idx: &Bound<'py, PyAny>,
+    d_val: &Bound<'py, PyAny>,
+    order: &Bound<'py, PyAny>,
+    max_cuts: usize,
+    h_ptr: &Bound<'py, PyAny>,
+    h_idx: &Bound<'py, PyAny>,
+    h_val: &Bound<'py, PyAny>,
+    n: usize,
+    max_parallelism: f64,
+) -> PyResult<Bound<'py, PyArray1<i64>>> {
+    let (d_ptr, d_idx, d_val, order) =
+        (ro::<i64>(d_ptr, "int64")?, ro::<i64>(d_idx, "int64")?, f64s(d_val)?, ro::<i64>(order, "int64")?);
+    let (h_ptr, h_idx, h_val) = (ro::<i64>(h_ptr, "int64")?, ro::<i64>(h_idx, "int64")?, f64s(h_val)?);
+    let (dp, di, dv, o, hp, hi, hv) = (
+        slice(&d_ptr), slice(&d_idx), slice(&d_val), slice(&order),
+        slice(&h_ptr), slice(&h_idx), slice(&h_val),
+    );
+    let chosen = py.detach(|| spread_out_k(dp, di, dv, o, max_cuts, hp, hi, hv, n, max_parallelism));
+    Ok(out(py, chosen))
+}
+
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(spread_out, m)?)?;
     m.add_function(wrap_pyfunction!(clean_cut_py, m)?)?;
     m.add_function(wrap_pyfunction!(separate, m)?)?;
     m.add_function(wrap_pyfunction!(postprocess_cuts, m)?)?;

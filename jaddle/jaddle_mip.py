@@ -1646,6 +1646,12 @@ class ConflictPool:
         self._fresh = []  # whether each row is unused since it was added
         self._sides = None  # the propagator's rows, split by sign
         self.added = {"objective": 0, "farkas": 0, "nogood": 0}
+        # Why offered proofs were not kept (``add``/``_add_row``), for
+        # diagnosing a pool that learns little.
+        self.rejected = {
+            "offered": 0, "degenerate": 0, "no_tighter": 0, "no_slack": 0,
+            "unbounded": 0, "nnz": 0, "not_excluding": 0,
+        }
         self._propagator = None
         self._objective = None  # mask of objective rows in the propagator
         self._offsets = None
@@ -1702,8 +1708,11 @@ class ConflictPool:
         Returns whether it was kept: it must exclude the local box (given the
         cutoff, for an objective proof) and be short enough."""
         r = np.asarray(r, np.float64)
+        rejected = self.rejected
+        rejected["offered"] += 1
         scale = np.abs(r).max(initial=0.0)
         if scale == 0.0 or not np.isfinite(constant):
+            rejected["degenerate"] += 1
             return False
         significant = np.abs(r) > 1e-9 * scale
         tighter = np.where(
@@ -1711,11 +1720,13 @@ class ConflictPool:
         )
         keep = significant & tighter
         if not keep.any():
+            rejected["no_tighter"] += 1
             return False
         with np.errstate(invalid="ignore"):
             global_least = np.where(r > 0, r * global_lower, r * global_upper)
             local_least = np.where(r > 0, r * local_lower, r * local_upper)
         if not np.all(np.isfinite(global_least[~keep & (r != 0)])):
+            rejected["unbounded"] += 1
             return False
         # Relax the kept variables that do least to exclude the node (their
         # local worst case over the global one), while it stays excluded.
@@ -1728,15 +1739,18 @@ class ConflictPool:
         gain = np.where(np.isfinite(gain), gain, np.inf)  # never relaxed
         slack = local_least[kept].sum() - rhs
         if not (np.isfinite(rhs) and slack > 0):
+            rejected["no_slack"] += 1
             return False
         margin = self.tol * (1.0 + abs(rhs)) + 1e-9 * (1.0 + abs(constant))
         order = np.argsort(gain, kind="stable")
         relaxable = np.cumsum(gain[order]) < slack - 2.0 * margin
         relax = kept[order[relaxable & np.isfinite(gain[order])]]
         if relax.size and not np.all(np.isfinite(global_least[relax])):
+            rejected["unbounded"] += 1
             return False
         keep[relax] = False
         if np.count_nonzero(keep) > self.max_nnz:
+            rejected["nnz"] += 1
             return False
         rest = ~keep & (r != 0)
         worst = global_least[rest]
@@ -1771,6 +1785,7 @@ class ConflictPool:
                     coef > 0, coef * local_lower[idx], coef * local_upper[idx]
                 ).sum()
             if not (np.isfinite(least) and least > rhs + self.tol * (1.0 + abs(rhs))):
+                self.rejected["not_excluding"] += 1
                 return False
         if len(self.rows) >= self.max_rows:
             # The row idle longest (the oldest among those never used).
@@ -5145,6 +5160,12 @@ def _nogood_job(prop, incremental, root_lower, root_upper, lower, upper, fixed):
     the last pass (blocks of one) is the plain deletion filter over what is
     left, so no single fixing can still be dropped."""
 
+    start = time.perf_counter()
+    kept = _nogood_filter(prop, incremental, root_lower, root_upper, lower, upper, fixed)
+    return kept, time.perf_counter() - start, len(fixed)
+
+
+def _nogood_filter(prop, incremental, root_lower, root_upper, lower, upper, fixed):
     def infeasible(keep):
         lo, up = root_lower.copy(), root_upper.copy()
         lo[keep] = lower[keep]
@@ -5827,7 +5848,40 @@ def _spread_out(directions, order, max_cuts, held=None):
     ``_SPREAD_BLOCK`` candidates whatever ``max_cuts`` is: at four times
     ``max_cuts``, as it was, 10,000 cuts a round made each block's cosines
     a dense 40,000 by 40,000 array (12.8 GB)."""
+    kernel = _native_separate()
+    if kernel is not None and hasattr(kernel, "spread_out"):
+        # One pass per candidate over a column index of the held and taken
+        # rows (``jaddle._native.separate.spread_out``): the same greedy
+        # choice without the block products, which were over a third of a
+        # tree cut refresh on ns1830653 (~2,000 held cuts).
+        directions = sp.csr_matrix(directions)
+        if held is None:
+            h_ptr, h_idx, h_val = np.zeros(1, np.int64), np.zeros(0, np.int64), np.zeros(0)
+        else:
+            held = sp.csr_matrix(held)
+            h_ptr, h_idx, h_val = held.indptr, held.indices, held.data
+        chosen = kernel.spread_out(
+            np.asarray(directions.indptr, np.int64),
+            np.asarray(directions.indices, np.int64),
+            np.asarray(directions.data, np.float64),
+            np.asarray(order, np.int64),
+            int(max_cuts),
+            np.asarray(h_ptr, np.int64),
+            np.asarray(h_idx, np.int64),
+            np.asarray(h_val, np.float64),
+            int(directions.shape[1]),
+            float(_CUT_MAX_PARALLELISM),
+        )
+        return [int(i) for i in chosen]
+    return _spread_out_blocks(directions, order, max_cuts, held)
+
+
+def _spread_out_blocks(directions, order, max_cuts, held=None):
+    """``_spread_out`` without the native kernels, in blocks of sparse
+    products."""
     block_size = min(max(4 * max_cuts, 256), _SPREAD_BLOCK)
+    # Transposed once, not per block (a CSC view converted at each product).
+    held_t = held.T.tocsr() if held is not None and held.shape[0] else None
     chosen = []
     for start in range(0, order.size, block_size):
         block = order[start : start + block_size]
@@ -5836,8 +5890,8 @@ def _spread_out(directions, order, max_cuts, held=None):
         nearest = np.zeros(block.size)
         if chosen:
             nearest = _row_max(D @ directions[chosen].T)
-        if held is not None and held.shape[0]:
-            np.maximum(nearest, _row_max(D @ held.T), out=nearest)
+        if held_t is not None:
+            np.maximum(nearest, _row_max(D @ held_t), out=nearest)
         cosines = None  # the block's |cosines|, once a cut in it is chosen
         sparse = False
         for j, i in enumerate(block):
@@ -12248,6 +12302,12 @@ class _CutPool:
     Each was separated over the root box of its time, which only shrinks,
     so each holds at every later node, across restarts too. ``violated``
     finds those an LP point cuts off, to go back into the LP.
+
+    The cuts' rows live in growable CSR buffers: a new cut is appended, an
+    evicted one is only marked dead, and the buffers are compacted once
+    half their rows are dead. Rebuilding the whole matrix whenever a cut
+    arrived (nearly every tree refresh) was a sixth of a refresh on
+    ns1830653.
     """
 
     def __init__(self, size):
@@ -12255,21 +12315,68 @@ class _CutPool:
         self.cuts = {}  # key -> (family, idx, coef, rhs)
         self.stamps = {}  # key -> the tick of its last use
         self._clock = 0
-        self._block = None  # (keys, CSR rows, rhs) of ``cuts``
+        self._reset_rows()
+
+    def _reset_rows(self):
+        self._data = np.zeros(1024)
+        self._indices = np.zeros(1024, np.int64)
+        self._indptr = [0]
+        self._row_keys = []  # the key of each row (None once dead)
+        self._row_of = {}  # key -> its row
+        self._rhs = []
+        self._norms = []
+        self._alive = []
+        self._dead = 0
+        self._view = None  # (CSR rows, rhs, norms, alive) of the buffers
 
     def __len__(self):
         return len(self.cuts)
 
+    def _append_row(self, key, cut):
+        _, idx, coef, rhs = cut
+        idx = np.asarray(idx, np.int64)
+        coef = np.asarray(coef, np.float64)
+        start = self._indptr[-1]
+        end = start + idx.size
+        if end > self._data.size:
+            grow = max(end, 2 * self._data.size)
+            self._data = np.concatenate([self._data, np.zeros(grow - self._data.size)])
+            self._indices = np.concatenate(
+                [self._indices, np.zeros(grow - self._indices.size, np.int64)]
+            )
+        self._data[start:end] = coef
+        self._indices[start:end] = idx
+        self._indptr.append(end)
+        self._row_of[key] = len(self._row_keys)
+        self._row_keys.append(key)
+        self._rhs.append(float(rhs))
+        self._norms.append(max(float(np.sqrt(coef @ coef)), 1e-12))
+        self._alive.append(True)
+        self._view = None
+
+    def _drop_row(self, key):
+        row = self._row_of.pop(key)
+        self._row_keys[row] = None
+        self._alive[row] = False
+        self._dead += 1
+        self._view = None
+
+    def _compact(self):
+        """Rebuild the buffers from the live cuts, in their row order."""
+        live = [key for key in self._row_keys if key is not None]
+        self._reset_rows()
+        for key in live:
+            self._append_row(key, self.cuts[key])
+
     def add(self, cuts):
         """Keep ``cuts`` (``(family, idx, coef, rhs)``); returns their keys."""
         keys = []
-        changed = False
         self._clock += 1
         for cut in cuts:
             key = _cut_key(cut)
             if key not in self.cuts:
                 self.cuts[key] = cut
-                changed = True
+                self._append_row(key, cut)
             self.stamps[key] = self._clock
             keys.append(key)
         if len(self.cuts) > self.size:
@@ -12279,11 +12386,9 @@ class _CutPool:
             idle = sorted(self.cuts, key=self.stamps.__getitem__)
             for key in idle[: len(self.cuts) - keep]:
                 del self.cuts[key], self.stamps[key]
-            changed = True
-        if changed:
-            # Only a new or evicted cut stales the block (``violated``):
-            # cuts re-added (moved to the newest) keep their rows there.
-            self._block = None
+                self._drop_row(key)
+        if self._dead * 2 > len(self._row_keys):
+            self._compact()
         return keys
 
     def violated(self, x, exclude=(), min_efficacy=_CUT_POOL_MIN_EFFICACY):
@@ -12300,29 +12405,28 @@ class _CutPool:
         1.5 million calls in 45 refreshes.)"""
         if not self.cuts or not len(points):
             return []
-        if self._block is None:
-            keys = list(self.cuts)
-            cuts = [self.cuts[key] for key in keys]
-            lengths = [cut[1].size for cut in cuts]
+        n = np.shape(points[0])[0]
+        if self._view is None or self._view[0].shape[1] != n:
+            m = len(self._row_keys)
+            nnz = self._indptr[-1]
             rows = sp.csr_matrix(
-                (
-                    np.concatenate([np.asarray(cut[2], np.float64) for cut in cuts]),
-                    np.concatenate([cut[1] for cut in cuts]).astype(np.int64),
-                    np.concatenate([[0], np.cumsum(lengths)]),
-                ),
-                shape=(len(cuts), np.shape(points[0])[0]),
+                (self._data[:nnz], self._indices[:nnz], np.asarray(self._indptr, np.int64)),
+                shape=(m, n),
             )
-            norms = np.sqrt(rows.multiply(rows).sum(axis=1)).A1
-            rhs = np.array([cut[3] for cut in cuts], np.float64)
-            self._block = (keys, rows, rhs, np.maximum(norms, 1e-12))
-        keys, rows, rhs, norms = self._block
+            self._view = (
+                rows,
+                np.asarray(self._rhs, np.float64),
+                np.asarray(self._norms, np.float64),
+                np.asarray(self._alive, bool),
+            )
+        rows, rhs, norms, alive = self._view
         X = np.column_stack([np.asarray(x, np.float64) for x in points])
         efficacy = ((rows @ X).max(axis=1) - rhs) / norms
         exclude = exclude if isinstance(exclude, (set, frozenset)) else set(exclude)
         self._clock += 1
         found = []
-        for i in np.flatnonzero(efficacy >= min_efficacy).tolist():
-            key = keys[i]
+        for i in np.flatnonzero(alive & (efficacy >= min_efficacy)).tolist():
+            key = self._row_keys[i]
             self.stamps[key] = self._clock  # in use, held in the LP or not
             if key not in exclude:
                 found.append((key, float(efficacy[i]), self.cuts[key]))
@@ -13866,6 +13970,10 @@ class _BranchAndBound:
         self._strong_thread = None  # strong branching's device work (``strong_thread``)
         self._nogood_thread = None  # no-good deletion filters (``learn_nogood``)
         self._nogood_jobs = []  # (future, lower, upper) not yet collected
+        self.nogood_stats = {
+            "attempted": 0, "no_fixings": 0, "too_many": 0, "not_infeasible": 0,
+            "found": 0, "kept": 0, "fixings_in": 0, "fixings_out": 0, "seconds": 0.0,
+        }
         # The batch's first pass (``prelaunch_strong``), by member id: its
         # terms and, when launched, its strong branching's ``pending``.
         self.prelaunched = {}
@@ -16546,7 +16654,13 @@ class _BranchAndBound:
         root_lower, root_upper = self.root_lower, self.root_upper
         binary = self.is_int & (root_lower == 0.0) & (root_upper == 1.0)
         fixed = np.flatnonzero(binary & (lower == upper))
-        if fixed.size == 0 or fixed.size > max_size:
+        stats = self.nogood_stats
+        stats["attempted"] += 1
+        if fixed.size == 0:
+            stats["no_fixings"] += 1
+            return
+        if fixed.size > max_size:
+            stats["too_many"] += 1
             return
         prop = self.propagator
         incremental = self.incremental_propagation and self.incremental_base_ok(prop)
@@ -16572,14 +16686,22 @@ class _BranchAndBound:
             if not (wait or future.done()):
                 left.append((future, lower, upper))
                 continue
-            kept = future.result()
+            kept, seconds, n_in = future.result()
+            stats = self.nogood_stats
+            stats["seconds"] += seconds
             if kept is None:
+                stats["not_infeasible"] += 1
                 continue
+            stats["found"] += 1
+            stats["fixings_in"] += n_in
+            stats["fixings_out"] += kept.size
             self.bump_conflict(lower, upper, cols=kept)
             # The root box may hold reduced-cost fixings, which keep only the
             # solutions better than the cutoff: so does the no-good.
             self.conflicts.set_cutoff(self.proof_cutoff())
-            self.conflicts.add_nogood(kept[lower[kept] == 1.0], kept[lower[kept] == 0.0])
+            stats["kept"] += bool(
+                self.conflicts.add_nogood(kept[lower[kept] == 1.0], kept[lower[kept] == 0.0])
+            )
         self._nogood_jobs = left
 
     def conflict_propagate(self, lower, upper):
@@ -16591,17 +16713,32 @@ class _BranchAndBound:
         if self.conflicts is None or not len(self.conflicts):
             return lower, upper, False
         self.conflicts.set_cutoff(self.proof_cutoff())
+        prop = self.propagator
+        # The box comes in propagated by the rows (``child_propagate``), so
+        # after the pool tightens a few columns only those columns' rows can
+        # imply more: ``propagate_changed`` from them, not a full O(nnz)
+        # pass (a fifth of the main thread on ns1830653). Its bounds are as
+        # valid as the full pass's, if it misses some, which only weakens.
+        incremental = (
+            prop is not None
+            and self.incremental_propagation
+            and self.incremental_base_ok(prop)
+        )
         for _ in range(3):
             new_lower, new_upper, infeasible = self.conflicts.propagate(lower, upper)
             if infeasible:
                 return new_lower, new_upper, True
-            changed = int(np.count_nonzero((new_lower != lower) | (new_upper != upper)))
-            if not changed:
+            moved = np.flatnonzero((new_lower != lower) | (new_upper != upper))
+            if not moved.size:
                 break
-            self.conflict_tightenings += changed
+            self.conflict_tightenings += int(moved.size)
             lower, upper = new_lower, new_upper
-            if self.propagator is not None:
-                lower, upper, infeasible = self.propagator(lower, upper)
+            if prop is not None:
+                if incremental and moved.size * 4 < lower.shape[0]:
+                    self.incremental_propagations += 1
+                    lower, upper, infeasible = prop.propagate_changed(lower, upper, moved)
+                else:
+                    lower, upper, infeasible = prop(lower, upper)
                 if infeasible:
                     return lower, upper, True
         return lower, upper, False
@@ -19234,6 +19371,10 @@ class _BranchAndBound:
                     0 if self.conflicts is None else self.conflicts.evicted_unused
                 ),
             },
+            "conflict_rejected": (
+                {} if self.conflicts is None else dict(self.conflicts.rejected)
+            ),
+            "nogood_stats": dict(self.nogood_stats),
             "conflict_passes_skipped": self.conflict_passes_skipped,
             "conflict_pruned": self.conflict_pruned,
             "conflict_tightenings": self.conflict_tightenings,
@@ -21210,19 +21351,10 @@ class _BranchAndBound:
         base_m = base.A.shape[0] - base.n_eq
         points = [np.asarray(sol.primal, np.float64) for sol in solutions]
         k = len(self.cut_list)
+        R = rhs = held_rows = None
         if k:
             idle_all = np.ones(k, bool)
-            rhs = np.array([cut["rhs"] for cut in self.cut_list])
-            R = sp.csr_matrix(
-                (
-                    np.concatenate([cut["coef"] for cut in self.cut_list]),
-                    np.concatenate([cut["idx"] for cut in self.cut_list]),
-                    np.concatenate(
-                        [[0], np.cumsum([cut["idx"].size for cut in self.cut_list])]
-                    ),
-                ),
-                shape=(k, n),
-            )
+            R, rhs, held_rows, held = self.held_block(n)
             for sol, x in zip(solutions, points if separate else ()):
                 y = np.asarray(sol.dual_ineq, np.float64)[base_m : base_m + k]
                 y_scale = 1e-9 * (1.0 + np.abs(y).max(initial=0.0))
@@ -21232,7 +21364,8 @@ class _BranchAndBound:
                 for i, cut in enumerate(self.cut_list):
                     cut["age"] = cut["age"] + 1 if idle_all[i] else 0
 
-        held = {cut.get("key") or _cut_key(_as_cut(cut)) for cut in self.cut_list}
+        if not k:
+            held = set()
         best = {}  # key -> (efficacy, cut)
 
         def consider(cut, x):
@@ -21287,11 +21420,6 @@ class _BranchAndBound:
             # the candidates at once. A product per candidate per cut taken
             # was a quarter of the tree's time on ns1830653 (thousands of
             # pooled candidates a refresh).
-            held_rows = None
-            if self.cut_list:
-                held_rows = sp.csr_matrix(R.multiply(1.0 / np.maximum(
-                    np.sqrt(np.asarray(R.multiply(R).sum(axis=1)).ravel()), 1e-12
-                )[:, None]))
             lengths = np.array([cut[1].size for _, (_, cut) in ranked])
             rows = np.repeat(np.arange(len(ranked)), lengths)
             cols = np.concatenate(
@@ -21366,6 +21494,41 @@ class _BranchAndBound:
         self.tree_cut_families.update(families)
         self.set_mip(base.with_rows(*self.tree_block()), rows_only=True)
         return replaced, added
+
+    def held_block(self, n):
+        """The LP's tree cut block as ``refresh_cuts`` reads it: ``(R, rhs,
+        held_rows, keys)``, the rows (CSR), their right-hand sides, the rows
+        scaled to unit length (for ``_spread_out``) and the cuts' keys.
+        Kept while ``cut_list`` holds the same cut objects (checked by
+        identity: many places replace or edit the list without bumping
+        ``cut_version``); a pool refresh runs after every batch, and
+        rebuilding these from ~2,000 cuts each time was a large part of it."""
+        cuts = self.cut_list
+        held = getattr(self, "_held_block", None)
+        if (
+            held is not None
+            and held[0] == n
+            and len(held[1]) == len(cuts)
+            and all(a is b for a, b in zip(held[1], cuts))
+        ):
+            return held[2]
+        k = len(cuts)
+        R = sp.csr_matrix(
+            (
+                np.concatenate([cut["coef"] for cut in cuts]),
+                np.concatenate([cut["idx"] for cut in cuts]),
+                np.concatenate([[0], np.cumsum([cut["idx"].size for cut in cuts])]),
+            ),
+            shape=(k, n),
+        )
+        rhs = np.array([cut["rhs"] for cut in cuts])
+        held_rows = sp.csr_matrix(R.multiply(1.0 / np.maximum(
+            np.sqrt(np.asarray(R.multiply(R).sum(axis=1)).ravel()), 1e-12
+        )[:, None]))
+        keys = {cut.get("key") or _cut_key(_as_cut(cut)) for cut in cuts}
+        out = (R, rhs, held_rows, keys)
+        self._held_block = (n, list(cuts), out)
+        return out
 
     def feasibility_pump(self, lower, upper, result, deadline, source="F"):
         """
