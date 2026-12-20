@@ -8,6 +8,7 @@ import numpy as np
 import copy
 import functools
 import inspect
+import math
 import os
 from typing import NamedTuple
 import threading
@@ -7377,3 +7378,325 @@ def detect_infeasibility(
         "seconds": time.time() - entry_time,
         "result": result,
     }
+
+
+def _obbt_spectral_norm(A, A_T, use_csr, a_csr, a_t_csr, iterations=30):
+    """Power-iteration estimate of ``||A||_2`` (multiplied by 1.05 margin)."""
+    m, n = A.shape
+    dtype = _wide(A.data.dtype)
+    if m == 0 or n == 0 or A.nse == 0:
+        return 1.0
+
+    def mv(tr, v):
+        if use_csr:
+            csr = a_t_csr if tr else a_csr
+            mm, nn = (n, m) if tr else (m, n)
+            return _csr_spmv(csr[0], csr[1], csr[2], v, mm, nn)
+        return spmv(A_T if tr else A, v)
+
+    @jax.jit
+    def _estimate():
+        key = jax.random.PRNGKey(0)
+        v = jax.random.normal(key, (n,), dtype=dtype)
+        v = v / jnp.maximum(jnp.linalg.norm(v), 1e-12)
+
+        def body(_, vec):
+            u = mv(False, vec)
+            w = mv(True, u)
+            norm = jnp.linalg.norm(w)
+            return jnp.where(norm > 0, w / norm, vec)
+
+        v = jax.lax.fori_loop(0, iterations, body, v)
+        return jnp.linalg.norm(mv(False, v))
+
+    return max(float(_estimate()) * 1.05, 1e-6)
+
+
+@jo._with_local_settings
+def obbt_bounds(
+    lp,
+    vars_idx,
+    lower,
+    upper,
+    is_int=None,
+    x_init=None,
+    batch_size=64,
+    max_iterations=256,
+    scale=True,
+    polish_sweeps=3,
+    round_slack=1e-6,
+    cont_widen=1e-7,
+    ruiz_iterations=20,
+    pc_iterations=1,
+):
+    """GPU-batched optimality-based bound tightening (OBBT) with **rigorous**
+    Lagrangian dual certification.
+
+    For each column ``j`` in ``vars_idx``, runs two batched PDHG solves:
+    ``min (+e_j)^T x`` (lower bound) and ``min (-e_j)^T x`` (upper bound) over
+    ``lp``'s constraints and ``[lower, upper]``. On GPU, all ``batch_size``
+    objectives share a single cuSPARSE CSR SpMM per iteration (``_csr_spmv``).
+
+    Soundness: primal objective values are NEVER trusted. Every tightened
+    bound comes from the unscaled exact ``float64`` Lagrangian dual bound
+    with zero reduced-cost tolerance (``r = ±e_j + A^T y``), rounded inward
+    for integers (``ceil(L - round_slack)`` / ``floor(U + round_slack)``) and
+    widened outward for continuous variables (``cont_widen * (1 + |val|)``).
+
+    Returns ``(new_lower, new_upper, infeasible, stats)``.
+    """
+    import scipy.sparse as sp
+
+    started = time.perf_counter()
+    n = int(lp.c.shape[0])
+    lower = np.array(lower, dtype=np.float64, copy=True)
+    upper = np.array(upper, dtype=np.float64, copy=True)
+    if is_int is None:
+        is_int = np.zeros(n, dtype=bool)
+    else:
+        is_int = np.asarray(is_int, dtype=bool)
+    vars_idx = np.asarray(vars_idx, dtype=np.int64).reshape(-1)
+    # Filter to valid, unfixed columns.
+    vars_idx = vars_idx[
+        (vars_idx >= 0) & (vars_idx < n) & (upper[vars_idx] - lower[vars_idx] > 1e-6)
+    ]
+    stats = dict(
+        tried=int(vars_idx.size),
+        tightened=0,
+        fixed=0,
+        infeasible=False,
+        seconds=0.0,
+    )
+    if vars_idx.size == 0 or max_iterations <= 0:
+        stats["seconds"] = time.perf_counter() - started
+        return lower, upper, False, stats
+
+    # Build a working LP with zero objective and the current box.
+    if isinstance(lp, JaddleLP):
+        if lp.A.shape[0] == 0:
+            stats["seconds"] = time.perf_counter() - started
+            return lower, upper, False, stats
+        A_host = __convert_to_scipy(lp.A).tocsr()
+        AT_host = A_host.T.tocsr()
+        b_host = np.asarray(lp.b, dtype=np.float64)
+        n_eq = int(lp.n_eq)
+        lp_work = lp.with_values(
+            lp.values()._replace(
+                c=jnp.zeros_like(lp.c),
+                lower_bounds=jnp.asarray(lower, dtype=lp.lower_bounds.dtype),
+                upper_bounds=jnp.asarray(upper, dtype=lp.upper_bounds.dtype),
+            )
+        )
+    else:
+        A_eq = sp.csr_matrix(lp.A_eq)
+        A_ineq = sp.csr_matrix(lp.A_ineq)
+        if A_eq.shape[0] + A_ineq.shape[0] == 0:
+            stats["seconds"] = time.perf_counter() - started
+            return lower, upper, False, stats
+        A_host = sp.vstack([A_eq, A_ineq], format="csr")
+        AT_host = A_host.T.tocsr()
+        b_host = np.concatenate(
+            [np.asarray(lp.b_eq, np.float64), np.asarray(lp.b_ineq, np.float64)]
+        )
+        n_eq = int(A_eq.shape[0])
+        lp_work = LP(
+            np.zeros(n, np.float64),
+            A_eq,
+            np.asarray(lp.b_eq, np.float64),
+            A_ineq,
+            np.asarray(lp.b_ineq, np.float64),
+            lower,
+            upper,
+        )
+        lp_work = to_jaddle_sparse(lp_work)
+
+    m = int(A_host.shape[0])
+    m_eq = n_eq
+    m_ineq = m - m_eq
+    if scale:
+        lp_s, row_scale, col_scale, _ = scale_problem(
+            lp_work,
+            scaled_objective=False,
+            scaled_rhs=True,
+            augmented=False,
+            ruiz_iter=ruiz_iterations,
+            pc_iter=pc_iterations,
+            cost_col_floor=0.0,
+        )
+        dr_host = np.asarray(row_scale, dtype=np.float64)
+        dc_host = np.asarray(col_scale, dtype=np.float64)
+    else:
+        lp_s = lp_work
+        dr_host = np.ones(m, dtype=np.float64)
+        dc_host = np.ones(n, dtype=np.float64)
+
+    state_dtype = _wide(lp_s.c.dtype)
+    use_csr = (
+        lp_s.A.nse > 0
+        and lp_s.A_T.nse > 0
+        and m > 0
+        and n > 0
+        and lp_s.A.indices_sorted
+        and lp_s.A_T.indices_sorted
+        and any(d.platform == "gpu" for d in lp_s.A.data.devices())
+    )
+    a_csr = a_t_csr = None
+    if use_csr:
+        a_csr = _bcoo_to_csr_arrays(lp_s.A.data, lp_s.A.indices, m)
+        a_t_csr = _bcoo_to_csr_arrays(lp_s.A_T.data, lp_s.A_T.indices, n)
+
+    norm_a = _obbt_spectral_norm(lp_s.A, lp_s.A_T, use_csr, a_csr, a_t_csr)
+    step = jnp.asarray(0.99 / norm_a, dtype=state_dtype)
+    b_s = lp_s.b.astype(state_dtype)
+    lo_s = lp_s.lower_bounds.astype(state_dtype)
+    up_s = lp_s.upper_bounds.astype(state_dtype)
+    if x_init is not None:
+        x0_host = np.asarray(x_init, dtype=np.float64) / np.where(dc_host > 0, dc_host, 1.0)
+        x0 = jnp.clip(jnp.asarray(x0_host, dtype=state_dtype), lo_s, up_s)
+    else:
+        x0 = jnp.clip(jnp.zeros((n,), dtype=state_dtype), lo_s, up_s)
+
+    def _run_batch_pdhg(c_mat):
+        def mv(tr, vec):
+            if use_csr:
+                csr = a_t_csr if tr else a_csr
+                mm, nn = (n, m) if tr else (m, n)
+                return _csr_spmv(csr[0], csr[1], csr[2], vec, mm, nn)
+            return spmv(lp_s.A_T if tr else lp_s.A, vec)
+
+        def single(c_row):
+            x = x0
+            y = jnp.zeros((m,), dtype=state_dtype)
+            y_avg = y
+            ax = mv(False, x)
+            half = max_iterations // 2
+
+            def body(i, carry):
+                x, y, y_avg, ax = carry
+                aty = mv(True, y)
+                x_new = jnp.clip(x - step * (c_row + aty), lo_s, up_s)
+                ax_new = mv(False, x_new)
+                ax_bar = 2.0 * ax_new - ax
+                y_raw = y + step * (ax_bar - b_s)
+                if m_eq > 0 and m_ineq > 0:
+                    y_new = jnp.concatenate(
+                        [y_raw[:m_eq], jnp.maximum(y_raw[m_eq:], 0.0)]
+                    )
+                elif m_ineq > 0:
+                    y_new = jnp.maximum(y_raw, 0.0)
+                else:
+                    y_new = y_raw
+                # Tail averaging over the second half gives cleaner duals.
+                w = jnp.where(i >= half, 1.0 / jnp.maximum(i - half + 1, 1), 0.0).astype(
+                    state_dtype
+                )
+                y_avg_new = y_avg + w * (y_new - y_avg)
+                return (x_new, y_new, y_avg_new, ax_new)
+
+            _, _, y_avg_out, _ = jax.lax.fori_loop(
+                0, max_iterations, body, (x, y, y_avg, ax)
+            )
+            return y_avg_out
+
+        return jax.vmap(single)(c_mat)
+
+    run_batch = jax.jit(_run_batch_pdhg)
+
+    # Build (2 * K) jobs: (var, +1) for lower bound, (var, -1) for upper bound.
+    jobs = []
+    for j in vars_idx.tolist():
+        jobs.append((j, 1.0))
+        jobs.append((j, -1.0))
+
+    # Native box bound kernel if built (exact float64 certification, zero tol).
+    try:
+        from jaddle import _native as _jnative
+
+        bound_kernel = _jnative.bound
+    except Exception:
+        bound_kernel = None
+
+    b_size = max(1, int(batch_size))
+    tightened_cols = set()
+    infeasible = False
+    # Precompute CSR int32 indices for optional Rust dual_ascent polish.
+    idx_dtype = np.int32 if (m < 2**31 and n < 2**31 and A_host.nnz < 2**31) else np.int64
+    a_ptr = A_host.indptr.astype(idx_dtype)
+    a_idx = A_host.indices.astype(idx_dtype)
+    a_val = np.asarray(A_host.data, dtype=np.float64)
+    at_ptr = AT_host.indptr.astype(idx_dtype)
+    at_idx = AT_host.indices.astype(idx_dtype)
+    at_val = np.asarray(AT_host.data, dtype=np.float64)
+    for start in range(0, len(jobs), b_size):
+        chunk = jobs[start : start + b_size]
+        pad = b_size - len(chunk)
+        full_chunk = chunk + [chunk[-1]] * pad
+        c_np = np.zeros((b_size, n), dtype=np.float64)
+        for p, (j, sg) in enumerate(full_chunk):
+            c_np[p, j] = sg
+        y_batch = np.asarray(
+            run_batch(jnp.asarray(c_np, dtype=state_dtype)), dtype=np.float64
+        )
+        for p, (j, sg) in enumerate(chunk):
+            dc_j = dc_host[j] if dc_host[j] > 0 else 1.0
+            y = y_batch[p] * (dr_host / dc_j)
+            if m_ineq > 0:
+                y[m_eq:] = np.maximum(y[m_eq:], 0.0)
+            if not np.all(np.isfinite(y)):
+                continue
+            if bound_kernel is not None:
+                c_vec = np.zeros(n, dtype=np.float64)
+                c_vec[j] = sg
+                if polish_sweeps > 0:
+                    y, _ = bound_kernel.dual_ascent(
+                        c_vec, a_ptr, a_idx, a_val, b_host, m_eq, y,
+                        lower, upper, is_int, int(polish_sweeps), np.inf,
+                    )
+                # Recompute exact r = sg * e_j + A^T y and certify with tol = 0.0.
+                _, _, lb_val, rigorous = bound_kernel.terms_and_widened_bound(
+                    c_vec, at_ptr, at_idx, at_val,
+                    b_host, m_eq, y, lower, upper, is_int, 0.0,
+                )
+            else:
+                r = AT_host @ y
+                r[j] += sg
+                cont = ~is_int
+                lo_w = np.where(cont, lower - cont_widen * (1.0 + np.abs(lower)), lower)
+                up_w = np.where(cont, upper + cont_widen * (1.0 + np.abs(upper)), upper)
+                terms = np.where(r > 0.0, r * lo_w, np.where(r < 0.0, r * up_w, 0.0))
+                if not np.all(np.isfinite(terms)):
+                    continue
+                lb_val = float(-(b_host @ y) + np.sum(terms))
+                rigorous = True
+            if not (rigorous and np.isfinite(lb_val)):
+                continue
+            if sg > 0.0:
+                cand = (
+                    math.ceil(lb_val - round_slack)
+                    if is_int[j]
+                    else lb_val - cont_widen * (1.0 + abs(lb_val))
+                )
+                if cand > lower[j] + 1e-9 * (1.0 + abs(lower[j])):
+                    lower[j] = cand
+                    tightened_cols.add(j)
+            else:
+                ub_raw = -lb_val
+                cand = (
+                    math.floor(ub_raw + round_slack)
+                    if is_int[j]
+                    else ub_raw + cont_widen * (1.0 + abs(ub_raw))
+                )
+                if cand < upper[j] - 1e-9 * (1.0 + abs(upper[j])):
+                    upper[j] = cand
+                    tightened_cols.add(j)
+            if lower[j] > upper[j] + (0.0 if is_int[j] else 1e-9 * (1.0 + abs(upper[j]))):
+                infeasible = True
+                break
+        if infeasible:
+            break
+
+    stats["tightened"] = len(tightened_cols)
+    stats["fixed"] = int(sum(upper[j] - lower[j] <= 1e-9 for j in tightened_cols))
+    stats["infeasible"] = infeasible
+    stats["seconds"] = time.perf_counter() - started
+    return lower, upper, infeasible, stats

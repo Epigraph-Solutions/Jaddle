@@ -4942,6 +4942,67 @@ def zero_half_cuts(A, b, n_eq, x, lower, upper, integrality, max_cuts=200, eps=1
     return cuts
 
 
+# Mod-k Chvátal–Gomory cuts (``mod_k_cuts``): GF(k) elimination uses a
+# dense k×k byte matrix, so ``_MOD_K_MAX_ROWS`` keeps it inside L3 cache.
+_MOD_K_MAX_ROWS = 2_000
+_MOD_K_WORK = 100_000_000
+
+
+def mod_k_cuts(
+    A,
+    b,
+    n_eq,
+    x,
+    lower,
+    upper,
+    integrality,
+    moduli=(3, 5),
+    max_cuts=200,
+    eps=1e-6,
+):
+    """
+    Mod-k Chvátal–Gomory cuts for small odd primes (``moduli``, default
+    ``(3, 5)``), extending ``zero_half_cuts`` (``k = 2``) via the Rust
+    native kernel (``jaddle._native.separate.mod_k_cuts``).
+
+    Every multiplier lies in ``0..k-1`` (non-negative), so the cuts are
+    provably valid for both ``<=`` and ``=`` rows over integer variables
+    with integral nearer bounds. After GF(k) elimination, every nonzero
+    scalar ``α ∈ 1..k-1`` is evaluated to maximize violation. Returns
+    ``("mod_k", idx, coef, rhs)`` for ``coef · x[idx] <= rhs``, at most
+    ``max_cuts``. Requires the native extension (returns ``[]`` without it).
+    """
+    kernels = _native_separate()
+    if kernels is None or max_cuts <= 0 or not moduli:
+        return []
+    A = sp.csr_matrix(A, dtype=np.float64)
+    A.sum_duplicates()
+    m, n = A.shape
+    if m == 0 or A.nnz == 0:
+        return []
+    x = np.asarray(x, np.float64)
+    lower = np.asarray(lower, np.float64)
+    upper = np.asarray(upper, np.float64)
+    b = np.asarray(b, np.float64)
+    integrality = np.asarray(integrality, bool)
+    cuts = []
+    for k in moduli:
+        rem = int(max_cuts) - len(cuts)
+        if rem <= 0:
+            break
+        k = int(k)
+        if k < 3:
+            continue
+        idxs, coefs, rhss = kernels.mod_k_cuts(
+            A.indptr, A.indices, A.data, b, int(n_eq), x, lower, upper,
+            integrality, k, rem, float(eps), int(_MOD_K_MAX_ROWS),
+            int(_MOD_K_WORK), float(_CUT_TINY),
+        )
+        for ci, cc, cr in zip(idxs, coefs, rhss):
+            cuts.append((f"mod{k}", ci, cc, float(cr)))
+    return cuts
+
+
 # Approximate tableau rows (``approx_gomory_cuts``): a row is tight when its
 # slack is within ``_APPROX_TIGHT`` of 1 + |b|, a column interior when it is
 # more than ``_APPROX_INTERIOR`` (times 1 + |x|) from both its bounds; the
@@ -12655,7 +12716,12 @@ class _BranchAndBound:
         clique_cuts=True,
         gub_cover_cuts=True,
         zero_half_cuts=True,
+        mod_k_cuts=False,
         approx_gomory_cuts=False,
+        obbt=False,
+        obbt_max_vars=128,
+        obbt_iterations=256,
+        obbt_batch_size=64,
         cut_postprocess=True,
         objective_cuts=True,
         cut_age=_CUT_AGE,
@@ -13220,6 +13286,14 @@ class _BranchAndBound:
         # Zero-half cuts (``zero_half_cuts``) from the LP's rows, its cuts
         # included, at each root and tree round.
         self.use_zero_half = bool(zero_half_cuts)
+        # Mod-k Chvátal–Gomory cuts (``mod_k_cuts``, k = 3, 5) in Rust.
+        self.use_mod_k = bool(mod_k_cuts)
+        # GPU-batched root OBBT (``obbt``) with rigorous Lagrangian bounds.
+        self.use_obbt = bool(obbt)
+        self.obbt_max_vars = max(0, int(obbt_max_vars))
+        self.obbt_iterations = max(0, int(obbt_iterations))
+        self.obbt_batch_size = max(1, int(obbt_batch_size))
+        self.obbt_stats = None
         # Gomory-like cuts from approximate tableau rows at the PDHG point
         # (``approx_gomory_cuts``) at each root round: no vertex needed.
         self.use_approx_gomory = bool(approx_gomory_cuts)
@@ -19503,6 +19577,7 @@ class _BranchAndBound:
             "reduced_cost_tightenings": self.reduced_cost_tightenings,
             "dual_repairs": dict(self.dual_repair_stats),
             "dual_polish": dict(self.dual_polish_stats),
+            "obbt": None if self.obbt_stats is None else dict(self.obbt_stats),
             "support_gate": dict(self.support_gate_stats),
             "children_pruned": self.children_pruned,
             "lp_repairs": self.lp_repairs,
@@ -21049,7 +21124,7 @@ class _BranchAndBound:
         over the box ``lower``/``upper`` (the root's, so the cuts hold
         everywhere). The cut rows count too: on bab5, combining them takes
         the root bound (exact LPs, 20 rounds) from −108,341 to −107,410."""
-        if not self.use_zero_half:
+        if not (self.use_zero_half or self.use_mod_k):
             return []
         mip = self.mip if mip is None else mip  # a worker passes the rows it took
         A, b = mip.A, mip.b
@@ -21057,9 +21132,16 @@ class _BranchAndBound:
         if objective is not None:
             A = sp.vstack([sp.csr_matrix(A), objective[0]], format="csr")
             b = np.append(b, objective[1])
-        cuts = zero_half_cuts(
-            A, b, mip.n_eq, x, lower, upper, self.cut_int, max_cuts=max_cuts
-        )
+        cuts = []
+        if self.use_zero_half:
+            cuts += zero_half_cuts(
+                A, b, mip.n_eq, x, lower, upper, self.cut_int, max_cuts=max_cuts
+            )
+        if self.use_mod_k and len(cuts) < max_cuts:
+            cuts += mod_k_cuts(
+                A, b, mip.n_eq, x, lower, upper, self.cut_int,
+                max_cuts=max_cuts - len(cuts),
+            )
         if objective is not None:
             row, rhs = objective
             if float((row @ np.asarray(x, np.float64))[0]) > rhs + 1e-6:
@@ -26043,6 +26125,73 @@ class _BranchAndBound:
             status = "interrupted"
         return status
 
+    def run_obbt(self, lower, upper, result):
+        """GPU-batched root OBBT (``jaddle_linear.obbt_bounds``) over the top
+        ``obbt_max_vars`` fractional integers and widest finite-bounded
+        columns, including ``c^T x <= incumbent`` when an incumbent exists.
+        Tightens ``lower`` / ``upper`` in place using rigorous dual bounds
+        only (``tol = 0.0``), then cascades via ``self.propagator``. Returns
+        ``True`` if infeasibility is proved."""
+        n = self.mip.num_variables
+        x = np.asarray(result["solution"].primal, np.float64)
+        width = upper - lower
+        open_mask = width > 1e-6
+        if not open_mask.any():
+            return False
+        # Priority 1: fractional integers nearest 0.5.
+        frac = np.abs(x - np.round(x))
+        is_frac = self.is_int & open_mask & (frac > self.int_tol)
+        frac_cols = np.flatnonzero(is_frac)
+        if frac_cols.size:
+            frac_order = np.argsort(np.abs(frac[frac_cols] - 0.5), kind="stable")
+            frac_cols = frac_cols[frac_order]
+        chosen = list(frac_cols[: self.obbt_max_vars])
+        # Priority 2: widest remaining finite-bounded columns.
+        if len(chosen) < self.obbt_max_vars:
+            rem = self.obbt_max_vars - len(chosen)
+            taken = np.zeros(n, dtype=bool)
+            taken[chosen] = True
+            wide_cols = np.flatnonzero(open_mask & ~taken & np.isfinite(width))
+            if wide_cols.size:
+                wide_order = np.argsort(-width[wide_cols], kind="stable")
+                chosen.extend(wide_cols[wide_order[:rem]].tolist())
+        if not chosen:
+            return False
+        # Add cutoff row c^T x <= incumbent (preserves all optimal points).
+        mip_work = self.mip
+        if self.incumbent is not None:
+            cutoff_val = float(self.incumbent[0])
+            c_arr = np.asarray(mip_work.c, np.float64)
+            c_idx = np.flatnonzero(c_arr)
+            if c_idx.size and np.isfinite(cutoff_val):
+                c_row = sp.csr_matrix(
+                    (c_arr[c_idx], c_idx, [0, c_idx.size]), shape=(1, n)
+                )
+                mip_work = mip_work.with_rows(c_row, np.array([cutoff_val], np.float64))
+        new_lo, new_up, infeasible, stats = jl.obbt_bounds(
+            mip_work.lp,
+            chosen,
+            lower,
+            upper,
+            is_int=self.is_int,
+            x_init=x,
+            batch_size=self.obbt_batch_size,
+            max_iterations=self.obbt_iterations,
+        )
+        self.obbt_stats = stats
+        if infeasible:
+            return True
+        if stats["tightened"] > 0:
+            lower[:] = new_lo
+            upper[:] = new_up
+            if self.propagator is not None:
+                prop_lo, prop_up, prop_inf = self.propagator(lower, upper)
+                if prop_inf:
+                    return True
+                lower[:] = prop_lo
+                upper[:] = prop_up
+        return False
+
     def _root(self, lower, upper):
         """The root: its LP, cut rounds, heuristics, reduced-cost fixing and
         evaluation. Returns ``None`` (on to the tree), ``"restart"``, or the
@@ -26171,6 +26320,11 @@ class _BranchAndBound:
                 self.submip_last = "dualfix"
             else:
                 self.feed_submip()
+        if self.use_obbt and self.obbt_max_vars > 0 and not self.out_of_time():
+            infeasible = self.run_obbt(lower, upper, result)
+            self.root_phase("root OBBT")
+            if infeasible:
+                return self.empty_root(self.proven_bound())
         if cut_loop_due and not self.out_of_time():
             result = self.cut_loop(lower, upper, result)
             self.root_phase("cut rounds")
@@ -27142,7 +27296,12 @@ def solve(
     clique_cuts=True,
     gub_cover_cuts=True,
     zero_half_cuts=True,
+    mod_k_cuts=False,
     approx_gomory_cuts=False,
+    obbt=False,
+    obbt_max_vars=128,
+    obbt_iterations=256,
+    obbt_batch_size=64,
     cut_postprocess=True,
     objective_cuts=True,
     cut_age=100,
@@ -29076,7 +29235,12 @@ def solve(
         mir_cuts=mir_cuts,
         clique_cuts=clique_cuts,
         zero_half_cuts=zero_half_cuts,
+        mod_k_cuts=mod_k_cuts,
         approx_gomory_cuts=approx_gomory_cuts,
+        obbt=obbt,
+        obbt_max_vars=obbt_max_vars,
+        obbt_iterations=obbt_iterations,
+        obbt_batch_size=obbt_batch_size,
         cut_postprocess=cut_postprocess,
         objective_cuts=objective_cuts,
         cut_age=cut_age,

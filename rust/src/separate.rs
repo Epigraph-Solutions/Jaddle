@@ -2097,6 +2097,386 @@ fn zero_half_cuts_k(
     cuts
 }
 
+/// Multiplicative inverse of `a` modulo a small prime `p` (via Fermat).
+#[inline(always)]
+fn mod_inv(a: u8, p: u8) -> u8 {
+    let mut base = a % p;
+    let mut exp = p - 2;
+    let mut res = 1u8;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            res = ((res as u16 * base as u16) % p as u16) as u8;
+        }
+        base = ((base as u16 * base as u16) % p as u16) as u8;
+        exp >>= 1;
+    }
+    res
+}
+
+/// Mod-k Chvátal–Gomory cuts for a prime modulus `modulus` (typically 3, 5, 7).
+/// Mirrors `zero_half_cuts_k` over GF(k): every weight `λ_i` lies in `0..k`
+/// (non-negative), so the combined row `Σ λ_i ã_i · x̃ <= Σ λ_i b̃_i` is valid
+/// for both `<=` and `=` rows over non-negative integer `x̃`. Dividing by `k`
+/// and flooring produces a provably valid cut. After elimination, every
+/// nonzero scalar `α ∈ 1..k` is tested to maximize violation.
+#[allow(clippy::too_many_arguments)]
+fn mod_k_cuts_k(
+    ptr: Ix,
+    idx: Ix,
+    val: &[f64],
+    b: &[f64],
+    n_eq: usize,
+    pt: Point,
+    is_int: &[bool],
+    modulus: u8,
+    max_cuts: usize,
+    eps: f64,
+    max_rows: usize,
+    work_limit: usize,
+    cut_tiny: f64,
+) -> Vec<Cut> {
+    let m = b.len();
+    let n = pt.x.len();
+    let p_u16 = modulus as u16;
+    let p_f64 = modulus as f64;
+    if m == 0 || val.is_empty() || max_cuts == 0 || max_rows == 0 || modulus < 3 {
+        return Vec::new();
+    }
+
+    // Shift each variable to its nearer bound: x̃ = sign · (x − shift) >= 0.
+    let mut shift = vec![0.0f64; n];
+    let mut sign = vec![1.0f64; n];
+    let mut shift_ok = vec![false; n];
+    let mut x_tilde = vec![0.0f64; n];
+    for j in 0..n {
+        let (xj, lo, up) = (pt.x[j], pt.lower[j], pt.upper[j]);
+        let flip = up.is_finite() && (up - xj < xj - lo);
+        let sh = if flip { up } else { lo };
+        let sg = if flip { -1.0 } else { 1.0 };
+        sign[j] = sg;
+        let ok = sh.is_finite() && (sh - sh.round()).abs() <= 1e-9;
+        shift_ok[j] = ok;
+        let sh_r = if ok { sh.round() } else { 0.0 };
+        shift[j] = sh_r;
+        x_tilde[j] = pymax(sg * (xj - sh_r), 0.0);
+    }
+
+    // Eligible rows: integer coefs on integer variables with integral nearer bounds.
+    let mut eligible_rows: Vec<usize> = Vec::new();
+    let mut eligible_slack: Vec<f64> = Vec::new();
+    let mut b_round = vec![0.0f64; m];
+    for i in 0..m {
+        let br = b[i].round();
+        b_round[i] = br;
+        let (start, end) = (ptr.at(i), ptr.at(i + 1));
+        if start == end || (b[i] - br).abs() > 1e-6 {
+            continue;
+        }
+        let mut ok = true;
+        let mut ax = 0.0;
+        for q in start..end {
+            let j = idx.at(q);
+            let a = val[q];
+            if (a - a.round()).abs() > 1e-9 || !is_int[j] || !shift_ok[j] {
+                ok = false;
+                break;
+            }
+            ax += a * pt.x[j];
+        }
+        if !ok {
+            continue;
+        }
+        let mut s = br - ax;
+        if i < n_eq {
+            s = s.abs();
+        }
+        s = pymax(s, 0.0);
+        if s < (p_f64 - 1.0) - eps {
+            eligible_rows.push(i);
+            eligible_slack.push(s);
+        }
+    }
+    if eligible_rows.is_empty() {
+        return Vec::new();
+    }
+
+    let order = argsort(&eligible_slack);
+    let k = order.len().min(max_rows);
+    let mut chosen = Vec::with_capacity(k);
+    let mut slack = Vec::with_capacity(k);
+    for &o in order.iter().take(k) {
+        chosen.push(eligible_rows[o]);
+        slack.push(eligible_slack[o]);
+    }
+
+    let mut rhs_tilde = vec![0.0f64; k];
+    let mut parity = vec![0u8; k];
+    let mut is_active_col = vec![false; n];
+    let mut active: Vec<usize> = Vec::new();
+    for r in 0..k {
+        let row = chosen[r];
+        let mut rt = b_round[row];
+        for q in ptr.at(row)..ptr.at(row + 1) {
+            let j = idx.at(q);
+            let a = val[q].round();
+            let a_tilde = a * sign[j];
+            rt -= a * shift[j];
+            let rem = (a_tilde.round() as i64).rem_euclid(modulus as i64);
+            if rem != 0 && x_tilde[j] > eps && !is_active_col[j] {
+                is_active_col[j] = true;
+                active.push(j);
+            }
+        }
+        rhs_tilde[r] = rt;
+        parity[r] = (rt.round() as i64).rem_euclid(modulus as i64) as u8;
+    }
+
+    active.sort_unstable();
+    let active_neg_x: Vec<f64> = active.iter().map(|&j| -x_tilde[j]).collect();
+    let active_ord = argsort(&active_neg_x);
+    let active: Vec<usize> = active_ord.into_iter().map(|o| active[o]).collect();
+    let n_act = active.len();
+    let mut position = vec![usize::MAX; n];
+    for (pos, &j) in active.iter().enumerate() {
+        position[j] = pos;
+    }
+
+    let mut c_mod = vec![0u8; k * n_act];
+    let mut mem_mod = vec![0u8; k * k];
+    for r in 0..k {
+        mem_mod[r * k + r] = 1;
+        let row = chosen[r];
+        for q in ptr.at(row)..ptr.at(row + 1) {
+            let j = idx.at(q);
+            let pos = position[j];
+            if pos != usize::MAX {
+                let a_tilde = (val[q].round() * sign[j]).round() as i64;
+                c_mod[r * n_act + pos] = a_tilde.rem_euclid(modulus as i64) as u8;
+            }
+        }
+    }
+
+    // GF(k) Gaussian elimination, pivoting on the unpivoted row with smallest slack.
+    let mut pivoted = vec![false; k];
+    let mut has: Vec<usize> = Vec::new();
+    let mut work = 0usize;
+    let mut inv_table = vec![0u8; modulus as usize];
+    for v in 1..modulus {
+        inv_table[v as usize] = mod_inv(v, modulus);
+    }
+    for col in 0..n_act {
+        has.clear();
+        let mut pivot: Option<usize> = None;
+        let mut best_slack = INF;
+        for r in 0..k {
+            if c_mod[r * n_act + col] != 0 {
+                has.push(r);
+                if !pivoted[r] && slack[r] < best_slack {
+                    best_slack = slack[r];
+                    pivot = Some(r);
+                }
+            }
+        }
+        let Some(piv) = pivot else {
+            continue;
+        };
+        pivoted[piv] = true;
+        // Scale pivot row so c_mod[piv, col] == 1.
+        let inv = inv_table[c_mod[piv * n_act + col] as usize] as u16;
+        if inv != 1 {
+            for v in &mut c_mod[piv * n_act..(piv + 1) * n_act] {
+                *v = ((*v as u16 * inv) % p_u16) as u8;
+            }
+            for v in &mut mem_mod[piv * k..(piv + 1) * k] {
+                *v = ((*v as u16 * inv) % p_u16) as u8;
+            }
+            parity[piv] = ((parity[piv] as u16 * inv) % p_u16) as u8;
+        }
+        if has.len() <= 1 {
+            continue;
+        }
+        let piv_c = c_mod[piv * n_act..(piv + 1) * n_act].to_vec();
+        let piv_m = mem_mod[piv * k..(piv + 1) * k].to_vec();
+        let piv_r = parity[piv] as u16;
+        for &other in &has {
+            if other == piv {
+                continue;
+            }
+            let f = c_mod[other * n_act + col] as u16;
+            let oc = &mut c_mod[other * n_act..(other + 1) * n_act];
+            for (dst, &src) in oc.iter_mut().zip(piv_c.iter()) {
+                if src != 0 {
+                    let sub = (f * src as u16) % p_u16;
+                    *dst = ((*dst as u16 + p_u16 - sub) % p_u16) as u8;
+                }
+            }
+            let om = &mut mem_mod[other * k..(other + 1) * k];
+            for (dst, &src) in om.iter_mut().zip(piv_m.iter()) {
+                if src != 0 {
+                    let sub = (f * src as u16) % p_u16;
+                    *dst = ((*dst as u16 + p_u16 - sub) % p_u16) as u8;
+                }
+            }
+            let sub_r = (f * piv_r) % p_u16;
+            parity[other] = ((parity[other] as u16 + p_u16 - sub_r) % p_u16) as u8;
+        }
+        work += (has.len() - 1) * (n_act + k);
+        if work > work_limit {
+            break;
+        }
+    }
+
+    // Evaluate all nonzero scalar multiples α ∈ 1..modulus per row with r_b != 0.
+    let mut good: Vec<(f64, usize, u8)> = Vec::new();
+    for r in 0..k {
+        let rb0 = parity[r] as u16;
+        if rb0 == 0 {
+            continue;
+        }
+        let m_row = &mem_mod[r * k..(r + 1) * k];
+        let c_row = &c_mod[r * n_act..(r + 1) * n_act];
+        let mut best_score = 1e-3f64;
+        let mut best_alpha = 0u8;
+        for alpha in 1..modulus {
+            let a16 = alpha as u16;
+            let rb = ((rb0 * a16) % p_u16) as f64;
+            let mut cost = 0.0f64;
+            for (sr, &w) in m_row.iter().enumerate() {
+                if w != 0 {
+                    cost += ((w as u16 * a16) % p_u16) as f64 * slack[sr];
+                }
+            }
+            if cost >= rb {
+                continue;
+            }
+            for (pos, &rem) in c_row.iter().enumerate() {
+                if rem != 0 {
+                    cost += ((rem as u16 * a16) % p_u16) as f64 * x_tilde[active[pos]];
+                }
+            }
+            let score = rb - cost;
+            if score > best_score {
+                best_score = score;
+                best_alpha = alpha;
+            }
+        }
+        if best_alpha != 0 {
+            good.push((best_score, r, best_alpha));
+        }
+    }
+    if good.is_empty() {
+        return Vec::new();
+    }
+    good.sort_by(|a, b| fcmp(b.0, a.0));
+
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut acc = vec![0.0f64; n];
+    let mut in_touched = vec![false; n];
+    let mut touched: Vec<usize> = Vec::new();
+    let mut cuts: Vec<Cut> = Vec::new();
+    for (_, r, alpha) in good {
+        let a16 = alpha as u16;
+        let m_row = &mem_mod[r * k..(r + 1) * k];
+        let key: Vec<u8> = m_row
+            .iter()
+            .map(|&w| ((w as u16 * a16) % p_u16) as u8)
+            .collect();
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let mut b_tilde_f = 0.0;
+        touched.clear();
+        for (sr, &lam) in key.iter().enumerate() {
+            if lam == 0 {
+                continue;
+            }
+            let lf = lam as f64;
+            b_tilde_f += lf * rhs_tilde[sr];
+            let row = chosen[sr];
+            for q in ptr.at(row)..ptr.at(row + 1) {
+                let j = idx.at(q);
+                if !in_touched[j] {
+                    in_touched[j] = true;
+                    touched.push(j);
+                }
+                acc[j] += lf * val[q].round();
+            }
+        }
+        touched.sort_unstable();
+        let b_tilde = b_tilde_f.round() as i64;
+        if b_tilde.rem_euclid(modulus as i64) == 0 {
+            for &j in &touched {
+                acc[j] = 0.0;
+                in_touched[j] = false;
+            }
+            continue;
+        }
+        let mut c_idx: Vec<i64> = Vec::new();
+        let mut c_coef: Vec<f64> = Vec::new();
+        let mut rhs = (b_tilde as f64 / p_f64).floor();
+        for &j in &touched {
+            let v = acc[j];
+            acc[j] = 0.0;
+            in_touched[j] = false;
+            if v == 0.0 {
+                continue;
+            }
+            let c_val = (v * sign[j] / p_f64).floor();
+            if c_val == 0.0 {
+                continue;
+            }
+            let coef = c_val * sign[j];
+            c_idx.push(j as i64);
+            c_coef.push(coef);
+            rhs += coef * shift[j];
+        }
+        if c_idx.is_empty() {
+            continue;
+        }
+        if let Some(cut) = clean_cut(&c_idx, &c_coef, rhs, pt, cut_tiny) {
+            cuts.push(cut);
+            if cuts.len() >= max_cuts {
+                break;
+            }
+        }
+    }
+    cuts
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn mod_k_cuts<'py>(
+    py: Python<'py>,
+    ptr: &Bound<'py, PyAny>,
+    idx: &Bound<'py, PyAny>,
+    val: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    n_eq: usize,
+    x: &Bound<'py, PyAny>,
+    lower: &Bound<'py, PyAny>,
+    upper: &Bound<'py, PyAny>,
+    is_int: &Bound<'py, PyAny>,
+    modulus: u8,
+    max_cuts: usize,
+    eps: f64,
+    max_rows: usize,
+    work_limit: usize,
+    cut_tiny: f64,
+) -> PyResult<CutLists<'py>> {
+    let (ptr, idx, val, b) = (ixs(ptr)?, ixs(idx)?, f64s(val)?, f64s(b)?);
+    let (x, lower, upper, is_int) = (f64s(x)?, f64s(lower)?, f64s(upper)?, bools(is_int)?);
+    let (pv, iv) = (ptr.view(), idx.view());
+    let (val, b, x, lower, upper, is_int) =
+        (slice(&val), slice(&b), slice(&x), slice(&lower), slice(&upper), slice(&is_int));
+    let cuts = py.detach(|| {
+        let pt = Point { x, lower, upper };
+        mod_k_cuts_k(
+            pv, iv, val, b, n_eq, pt, is_int, modulus, max_cuts, eps, max_rows, work_limit, cut_tiny,
+        )
+    });
+    cut_lists(py, cuts)
+}
+
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn zero_half_cuts<'py>(
@@ -2620,6 +3000,7 @@ fn approx_gomory_post_lu<'py>(
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(spread_out, m)?)?;
     m.add_function(wrap_pyfunction!(zero_half_cuts, m)?)?;
+    m.add_function(wrap_pyfunction!(mod_k_cuts, m)?)?;
     m.add_function(wrap_pyfunction!(gomory_post_lu, m)?)?;
     m.add_function(wrap_pyfunction!(approx_gomory_post_lu, m)?)?;
     m.add_function(wrap_pyfunction!(clean_cut_py, m)?)?;
