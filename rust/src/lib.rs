@@ -13,6 +13,7 @@ mod local_search;
 mod probe;
 mod propagate;
 mod separate;
+mod simplex;
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -24,6 +25,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("probe", probe::init),
         ("propagate", propagate::init),
         ("separate", separate::init),
+        ("simplex", simplex::init),
     ] {
         let sub = PyModule::new(py, name)?;
         init(&sub)?;

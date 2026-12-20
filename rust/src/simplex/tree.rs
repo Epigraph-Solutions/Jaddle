@@ -1,0 +1,721 @@
+//! High-level MIP tree drivers built on `SimplexSolver`:
+//! - Milestone 1: multi-threaded `cutoff_probe` (shared `Arc<TreeLp>`, O(1) snapshot/rollback, in-loop `exact_side_bound`)
+//! - Milestone 2: `strong_branch` (O(1) snapshot/rollback, lookahead, optional child basis + rigorous side bounds)
+//! - Milestone 3: `solve_node` (warm-started node LP with optional reuse of current thread LU/DSE)
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::simplex::dual::{
+    CompactBasis, SimplexSolver, SolveOptions, SolveStatus, VarStatus,
+};
+use crate::simplex::matrix::TreeLp;
+
+const INF: f64 = f64::INFINITY;
+
+/// Result of a single strong-branching side.
+pub struct StrongSideResult {
+    pub var: usize,
+    pub is_down: bool,
+    pub status: &'static str, // "optimal", "partial", "infeasible", "failed"
+    pub x: Option<Vec<f64>>,
+    pub y_eq: Option<Vec<f64>>,
+    pub y_ineq: Option<Vec<f64>>,
+    pub basis: Option<CompactBasis>,
+    pub bound: Option<(f64, bool)>,
+    pub farkas: Option<(f64, Vec<f64>)>,
+}
+
+/// Result of a single-node solve.
+pub struct NodeSolveResult {
+    pub status: &'static str, // "optimal", "infeasible", "time_limit", "failed"
+    pub x: Option<Vec<f64>>,
+    pub y_eq: Option<Vec<f64>>,
+    pub y_ineq: Option<Vec<f64>>,
+    pub basis: Option<CompactBasis>,
+    pub pivots: usize,
+    pub obj: f64,
+}
+
+/// Result of a cutoff probing round.
+pub struct ProbeRoundResult {
+    pub status: &'static str, // "done", "empty", "time", "failed"
+    pub upper_cols: Vec<i64>,
+    pub upper_vals: Vec<f64>,
+    pub lower_cols: Vec<i64>,
+    pub lower_vals: Vec<f64>,
+    pub probed: usize,
+    pub lps: usize,
+    pub pivots: usize,
+}
+
+/// Solve one tree node LP warm-started from `basis` (or from the solver's
+/// currently held basis if `basis` is `None`).
+pub fn solve_node(
+    solver: &mut SimplexSolver,
+    basis: Option<&CompactBasis>,
+    lower: &[f64],
+    upper: &[f64],
+    is_int: &[bool],
+    max_iters: usize,
+    seconds: f64,
+) -> NodeSolveResult {
+    solver.last_farkas = None;
+    let loaded = match basis {
+        Some(b) => solver.load_basis(b, lower, upper, false),
+        None => solver.update_bounds_in_place(lower, upper),
+    };
+    match loaded {
+        Ok(false) => {
+            // Empty box (lo > up): trivially infeasible!
+            return NodeSolveResult {
+                status: "infeasible",
+                x: None,
+                y_eq: None,
+                y_ineq: None,
+                basis: None,
+                pivots: 0,
+                obj: INF,
+            };
+        }
+        Err(_) => {
+            return NodeSolveResult {
+                status: "failed",
+                x: None,
+                y_eq: None,
+                y_ineq: None,
+                basis: None,
+                pivots: 0,
+                obj: 0.0,
+            };
+        }
+        Ok(true) => {}
+    }
+
+    let deadline = if seconds.is_finite() && seconds >= 0.0 {
+        Some(Instant::now() + Duration::from_secs_f64(seconds))
+    } else {
+        None
+    };
+
+    let opts = SolveOptions {
+        max_iters,
+        deadline,
+        obj_cutoff: None,
+        exact_cutoff: None,
+        allow_refactor: true,
+        strict_optimal: true,
+    };
+
+    let out = solver.solve(&opts, is_int);
+    match out.status {
+        SolveStatus::Optimal => {
+            let x = solver.get_primal();
+            let (y_eq, y_ineq) = solver.get_jaddle_duals();
+            let b = solver.get_basis();
+            NodeSolveResult {
+                status: "optimal",
+                x: Some(x),
+                y_eq: Some(y_eq),
+                y_ineq: Some(y_ineq),
+                basis: Some(b),
+                pivots: out.pivots,
+                obj: out.obj,
+            }
+        }
+        SolveStatus::Infeasible => NodeSolveResult {
+            status: "infeasible",
+            x: None,
+            y_eq: None,
+            y_ineq: None,
+            basis: None,
+            pivots: out.pivots,
+            obj: INF,
+        },
+        SolveStatus::TimeLimit => NodeSolveResult {
+            status: "time_limit",
+            x: None,
+            y_eq: None,
+            y_ineq: None,
+            basis: Some(solver.get_basis()),
+            pivots: out.pivots,
+            obj: out.obj,
+        },
+        _ => NodeSolveResult {
+            status: "failed",
+            x: None,
+            y_eq: None,
+            y_ineq: None,
+            basis: None,
+            pivots: out.pivots,
+            obj: out.obj,
+        },
+    }
+}
+
+/// Strong branching from the solver's CURRENT optimal node state (or loaded
+/// from `basis` if provided). Uses O(1) snapshot/rollback so `B` is factored
+/// at most once across all candidates!
+#[allow(clippy::too_many_arguments)]
+pub fn strong_branch(
+    solver: &mut SimplexSolver,
+    basis: Option<&CompactBasis>,
+    lower: &[f64],
+    upper: &[f64],
+    x: &[f64],
+    chosen: &[usize],
+    is_int: &[bool],
+    max_iters: usize,
+    seconds: Option<f64>,
+    lookahead: Option<usize>,
+    objective_bound: Option<f64>,
+    keep_bases: bool,
+    compute_bounds: bool,
+    roundoff: f64,
+    rc_tol: f64,
+) -> Result<(Vec<StrongSideResult>, usize), &'static str> {
+    if chosen.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
+    if let Some(b) = basis {
+        let ok = solver.load_basis(b, lower, upper, chosen.len() >= 4)?;
+        if !ok {
+            return Ok((Vec::new(), 0));
+        }
+    }
+
+    let snap = solver.snapshot(chosen.len() >= 4)?;
+    let node_value = snap.obj_value();
+    let deadline = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
+    let looking = lookahead.is_some();
+    let look_limit = lookahead.unwrap_or(usize::MAX);
+    let exact_cut = objective_bound.map(|b| (b, roundoff, rc_tol));
+
+    let mut out = Vec::with_capacity(chosen.len() * 2);
+    let mut total_pivots = 0usize;
+    let mut best_score = -INF;
+    let mut behind = 0usize;
+    let mut side_lo = lower.to_vec();
+    let mut side_up = upper.to_vec();
+    let mut y_full = vec![0.0_f64; solver.lp.m];
+
+    for &var in chosen {
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                break;
+            }
+        }
+        if looking && behind >= look_limit {
+            break;
+        }
+        let lo = lower[var];
+        let up = upper[var];
+        let mut gains = [0.0_f64; 2];
+        let mut got_gains = 0usize;
+
+        for (side_idx, &is_down) in [true, false].iter().enumerate() {
+            let (s_lo, s_up) = if is_down {
+                (lo, x[var].floor())
+            } else {
+                (x[var].ceil(), up)
+            };
+
+            if !solver.tighten_col_bound(var, s_lo, s_up) {
+                out.push(StrongSideResult {
+                    var,
+                    is_down,
+                    status: "infeasible",
+                    x: None,
+                    y_eq: None,
+                    y_ineq: None,
+                    basis: None,
+                    bound: Some((INF, true)),
+                    farkas: None,
+                });
+                gains[side_idx] = INF;
+                got_gains += 1;
+                solver.restore(&snap)?;
+                continue;
+            }
+
+            let opts = SolveOptions {
+                max_iters,
+                deadline,
+                obj_cutoff: objective_bound,
+                exact_cutoff: exact_cut,
+                allow_refactor: true,
+                strict_optimal: true,
+            };
+            let res = solver.solve(&opts, is_int);
+            total_pivots += res.pivots;
+
+            match res.status {
+                SolveStatus::Infeasible => {
+                    out.push(StrongSideResult {
+                        var,
+                        is_down,
+                        status: "infeasible",
+                        x: None,
+                        y_eq: None,
+                        y_ineq: None,
+                        basis: None,
+                        bound: Some((INF, true)),
+                        farkas: solver.last_farkas.take(),
+                    });
+                    gains[side_idx] = INF;
+                    got_gains += 1;
+                }
+                SolveStatus::Optimal
+                | SolveStatus::Cutoff
+                | SolveStatus::IterationLimit
+                | SolveStatus::TimeLimit => {
+                    let side_status = if res.status == SolveStatus::Optimal {
+                        "optimal"
+                    } else {
+                        "partial"
+                    };
+                    let sx = solver.get_primal();
+                    let (y_eq, y_ineq) = solver.get_jaddle_duals();
+                    let side_basis = if keep_bases {
+                        Some(solver.get_basis())
+                    } else {
+                        None
+                    };
+                    let bound = if let Some(rb) = res.rigorous_bound {
+                        Some(rb)
+                    } else if compute_bounds {
+                        side_lo[var] = s_lo;
+                        side_up[var] = s_up;
+                        y_full[..solver.lp.n_eq].copy_from_slice(&y_eq);
+                        y_full[solver.lp.n_eq..].copy_from_slice(&y_ineq);
+                        let b = solver.lp.exact_side_bound(
+                            &y_full, &side_lo, &side_up, is_int, roundoff, rc_tol,
+                        );
+                        side_lo[var] = lo;
+                        side_up[var] = up;
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    if looking {
+                        let g = (res.obj - node_value).max(0.0);
+                        gains[side_idx] = g;
+                        got_gains += 1;
+                    }
+                    out.push(StrongSideResult {
+                        var,
+                        is_down,
+                        status: side_status,
+                        x: Some(sx),
+                        y_eq: Some(y_eq),
+                        y_ineq: Some(y_ineq),
+                        basis: side_basis,
+                        bound,
+                        farkas: None,
+                    });
+                }
+                SolveStatus::Failed => {
+                    out.push(StrongSideResult {
+                        var,
+                        is_down,
+                        status: "failed",
+                        x: None,
+                        y_eq: None,
+                        y_ineq: None,
+                        basis: None,
+                        bound: None,
+                        farkas: None,
+                    });
+                    gains[side_idx] = 0.0;
+                    got_gains += 1;
+                }
+            }
+
+            // O(1) rollback to parent node's factored basis & DSE weights!
+            solver.restore(&snap)?;
+        }
+
+        if looking && got_gains == 2 {
+            let score = gains[0].max(1e-6) * gains[1].max(1e-6);
+            if score > best_score {
+                best_score = score;
+                behind = 0;
+            } else {
+                behind += 1;
+            }
+        }
+    }
+
+    Ok((out, total_pivots))
+}
+
+/// Multi-threaded cutoff probing (Milestone 1 — `_ProbeLane` / `_cutoff_probe`).
+/// Shares a single immutable `Arc<TreeLp>` across all worker threads, snapshots
+/// the root LU + exact DSE weights once per thread, and tests every candidate
+/// column with zero-pivot reduced-cost screening + O(1) snapshot rollback +
+/// in-loop rigorous `exact_side_bound` cutoff!
+#[allow(clippy::too_many_arguments)]
+pub fn cutoff_probe_parallel(
+    lp: Arc<TreeLp>,
+    basis: &CompactBasis,
+    lower: &[f64],
+    upper: &[f64],
+    cols: &[usize],
+    cutoff: f64,
+    is_int: &[bool],
+    roundoff: f64,
+    rc_tol: f64,
+    max_iters: usize,
+    seconds: f64,
+    refresh_fixes: usize,
+    threads: usize,
+) -> ProbeRoundResult {
+    let n_threads = threads.max(1).min(cols.len().max(1));
+    let deadline = Instant::now() + Duration::from_secs_f64(seconds.max(0.0));
+    let limit = cutoff + 1e-6 * (1.0 + cutoff.abs());
+    let empty_found = AtomicBool::new(false);
+
+    let results: Vec<ProbeRoundResult> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for tid in 0..n_threads {
+            let lp_ref = Arc::clone(&lp);
+            let empty_ref = &empty_found;
+            handles.push(s.spawn(move || {
+                cutoff_probe_worker(
+                    lp_ref,
+                    basis,
+                    lower,
+                    upper,
+                    cols,
+                    tid,
+                    n_threads,
+                    limit,
+                    is_int,
+                    roundoff,
+                    rc_tol,
+                    max_iters,
+                    deadline,
+                    refresh_fixes,
+                    empty_ref,
+                )
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut merged = ProbeRoundResult {
+        status: "done",
+        upper_cols: Vec::new(),
+        upper_vals: Vec::new(),
+        lower_cols: Vec::new(),
+        lower_vals: Vec::new(),
+        probed: 0,
+        lps: 0,
+        pivots: 0,
+    };
+    let mut saw_time = false;
+    let mut saw_failed = false;
+    for r in results {
+        if r.status == "empty" {
+            merged.status = "empty";
+        } else if r.status == "failed" {
+            saw_failed = true;
+        } else if r.status == "time" {
+            saw_time = true;
+        }
+        merged.upper_cols.extend(r.upper_cols);
+        merged.upper_vals.extend(r.upper_vals);
+        merged.lower_cols.extend(r.lower_cols);
+        merged.lower_vals.extend(r.lower_vals);
+        merged.probed += r.probed;
+        merged.lps += r.lps;
+        merged.pivots += r.pivots;
+    }
+    if merged.status != "empty" {
+        if saw_failed {
+            merged.status = "failed";
+        } else if saw_time {
+            merged.status = "time";
+        }
+    }
+    merged
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cutoff_probe_worker(
+    lp: Arc<TreeLp>,
+    basis: &CompactBasis,
+    init_lower: &[f64],
+    init_upper: &[f64],
+    cols: &[usize],
+    tid: usize,
+    stride: usize,
+    limit: f64,
+    is_int: &[bool],
+    roundoff: f64,
+    rc_tol: f64,
+    max_iters: usize,
+    deadline: Instant,
+    refresh_fixes: usize,
+    empty_found: &AtomicBool,
+) -> ProbeRoundResult {
+    let mut out = ProbeRoundResult {
+        status: "done",
+        upper_cols: Vec::new(),
+        upper_vals: Vec::new(),
+        lower_cols: Vec::new(),
+        lower_vals: Vec::new(),
+        probed: 0,
+        lps: 0,
+        pivots: 0,
+    };
+
+    let mut lower = init_lower.to_vec();
+    let mut upper = init_upper.to_vec();
+    let mut solver = SimplexSolver::new(Arc::clone(&lp));
+
+    // Load initial root basis, solve to optimal vertex (usually 0 pivots),
+    // and compute exact DSE weights once for the snapshot!
+    match solver.load_basis(basis, &lower, &upper, true) {
+        Ok(false) => {
+            empty_found.store(true, Ordering::Relaxed);
+            out.status = "empty";
+            return out;
+        }
+        Err(_) => {
+            out.status = "failed";
+            return out;
+        }
+        Ok(true) => {}
+    }
+
+    let root_opts = SolveOptions {
+        max_iters: 100_000,
+        deadline: Some(deadline),
+        obj_cutoff: Some(limit),
+        exact_cutoff: Some((limit, roundoff, rc_tol)),
+        allow_refactor: true,
+        strict_optimal: true,
+    };
+    let root_res = solver.solve(&root_opts, is_int);
+    out.pivots += root_res.pivots;
+    match root_res.status {
+        SolveStatus::Infeasible | SolveStatus::Cutoff => {
+            empty_found.store(true, Ordering::Relaxed);
+            out.status = "empty";
+            return out;
+        }
+        SolveStatus::TimeLimit => {
+            out.status = "time";
+            return out;
+        }
+        SolveStatus::Optimal => {}
+        _ => {
+            out.status = "failed";
+            return out;
+        }
+    }
+
+    let mut snap = match solver.snapshot(true) {
+        Ok(s) => s,
+        Err(_) => {
+            out.status = "failed";
+            return out;
+        }
+    };
+    let mut x = solver.get_primal();
+    let mut root_y = vec![0.0_f64; lp.m];
+    {
+        let (ye, yi) = solver.get_jaddle_duals();
+        root_y[..lp.n_eq].copy_from_slice(&ye);
+        root_y[lp.n_eq..].copy_from_slice(&yi);
+    }
+    let mut side_y = vec![0.0_f64; lp.m];
+    let mut fresh = 0usize;
+
+    let mut idx = tid;
+    while idx < cols.len() {
+        let j = cols[idx];
+        idx += stride;
+
+        if empty_found.load(Ordering::Relaxed) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            out.status = "time";
+            break;
+        }
+        let lo = lower[j];
+        let up = upper[j];
+        if lo >= up {
+            out.probed += 1;
+            continue;
+        }
+
+        let mut closed_up = false;
+        let mut closed_down = false;
+
+        for &is_up in &[true, false] {
+            let (s_lo, s_up) = if is_up {
+                if !(lo.is_finite() && x[j] < lo + 1.0 - 1e-9) {
+                    continue;
+                }
+                (lo + 1.0, up)
+            } else {
+                if !(up.is_finite() && x[j] > up - 1.0 + 1e-9) {
+                    continue;
+                }
+                (lo, up - 1.0)
+            };
+
+            out.lps += 1;
+
+            // Fast-path: 0-pivot reduced-cost check using root duals!
+            if solver.status[j] != VarStatus::Basic {
+                let rc_j = solver.rc[j];
+                let est = if is_up && solver.status[j] == VarStatus::AtLower && rc_j > 0.0 {
+                    let dx = (s_lo - lo) * lp.inv_col_scale[j];
+                    snap.obj_value() + rc_j * dx
+                } else if !is_up && solver.status[j] == VarStatus::AtUpper && rc_j < 0.0 {
+                    let dx = (s_up - up) * lp.inv_col_scale[j];
+                    snap.obj_value() + rc_j * dx
+                } else {
+                    -INF
+                };
+                if est > limit {
+                    lower[j] = s_lo;
+                    upper[j] = s_up;
+                    let (b, rig) = lp.exact_side_bound(&root_y, &lower, &upper, is_int, roundoff, rc_tol);
+                    lower[j] = lo;
+                    upper[j] = up;
+                    if rig && b > limit {
+                        if is_up {
+                            closed_up = true;
+                        } else {
+                            closed_down = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let mut shut = !solver.tighten_col_bound(j, s_lo, s_up);
+            if !shut {
+                let side_opts = SolveOptions {
+                    max_iters,
+                    deadline: Some(deadline),
+                    obj_cutoff: Some(limit),
+                    exact_cutoff: Some((limit, roundoff, rc_tol)),
+                    allow_refactor: true,
+                    strict_optimal: false,
+                };
+                let res = solver.solve(&side_opts, is_int);
+                out.pivots += res.pivots;
+                match res.status {
+                    SolveStatus::Infeasible | SolveStatus::Cutoff => {
+                        shut = true;
+                    }
+                    SolveStatus::Optimal
+                    | SolveStatus::IterationLimit
+                    | SolveStatus::TimeLimit => {
+                        let (ye, yi) = solver.get_jaddle_duals();
+                        side_y[..lp.n_eq].copy_from_slice(&ye);
+                        side_y[lp.n_eq..].copy_from_slice(&yi);
+                        lower[j] = s_lo;
+                        upper[j] = s_up;
+                        let (b, rig) =
+                            lp.exact_side_bound(&side_y, &lower, &upper, is_int, roundoff, rc_tol);
+                        lower[j] = lo;
+                        upper[j] = up;
+                        shut = rig && b > limit;
+                    }
+                    SolveStatus::Failed => {
+                        shut = false;
+                    }
+                }
+            }
+
+            if solver.restore(&snap).is_err() {
+                out.status = "failed";
+                return out;
+            }
+
+            if shut {
+                if is_up {
+                    closed_up = true;
+                } else {
+                    closed_down = true;
+                }
+            }
+        }
+
+        if Instant::now() >= deadline && !closed_up && !closed_down {
+            out.status = "time";
+            break;
+        }
+        out.probed += 1;
+
+        if closed_up && closed_down {
+            empty_found.store(true, Ordering::Relaxed);
+            out.status = "empty";
+            break;
+        }
+        if closed_up {
+            upper[j] = lo;
+            out.upper_cols.push(j as i64);
+            out.upper_vals.push(lo);
+            fresh += 1;
+        } else if closed_down {
+            lower[j] = up;
+            out.lower_cols.push(j as i64);
+            out.lower_vals.push(up);
+            fresh += 1;
+        }
+
+        if fresh >= refresh_fixes {
+            fresh = 0;
+            match solver.update_bounds_in_place(&lower, &upper) {
+                Ok(false) => {
+                    empty_found.store(true, Ordering::Relaxed);
+                    out.status = "empty";
+                    break;
+                }
+                Err(_) => break,
+                Ok(true) => {}
+            }
+            let r = solver.solve(&root_opts, is_int);
+            out.pivots += r.pivots;
+            match r.status {
+                SolveStatus::Infeasible | SolveStatus::Cutoff => {
+                    empty_found.store(true, Ordering::Relaxed);
+                    out.status = "empty";
+                    break;
+                }
+                SolveStatus::Optimal => {
+                    if let Ok(new_snap) = solver.snapshot(false) {
+                        snap = new_snap;
+                        x = solver.get_primal();
+                        let (ye, yi) = solver.get_jaddle_duals();
+                        root_y[..lp.n_eq].copy_from_slice(&ye);
+                        root_y[lp.n_eq..].copy_from_slice(&yi);
+                    }
+                }
+                SolveStatus::TimeLimit => {
+                    out.status = "time";
+                    break;
+                }
+                _ => {
+                    // Keep probing from previous snapshot on refresh failure.
+                    if solver.restore(&snap).is_err() {
+                        out.status = "failed";
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}

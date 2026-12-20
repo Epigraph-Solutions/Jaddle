@@ -1811,9 +1811,44 @@ class ConflictPool:
             self.version += 1
         self._cutoff = float(cutoff)
         if self._propagator is not None:
-            self._propagator.row_upper[:] = self._offsets + np.where(
+            # Atomic array replacement so concurrent worker threads reading
+            # the previous row_upper array never observe partial writes.
+            self._propagator.row_upper = self._offsets + np.where(
                 self._objective, self._cutoff, 0.0
             )
+
+    def propagator_snapshot(self):
+        """Ensure the conflict ``BoundPropagator`` is built and return
+        ``(propagator, version)`` for lock-free concurrent reads on worker
+        threads (``(None, 0)`` when empty). Call under the search lock."""
+        rows = list(self.rows) + (
+            [self.global_row] if self.global_row is not None else []
+        )
+        if not rows:
+            return None, 0
+        if self._propagator is None:
+            idx, coef, offsets, objective = zip(*rows)
+            lengths = [i.size for i in idx]
+            A = sp.csr_matrix(
+                (
+                    np.concatenate(coef),
+                    np.concatenate(idx),
+                    np.concatenate([[0], np.cumsum(lengths)]),
+                ),
+                shape=(len(rows), self.n),
+            )
+            self._offsets = np.array(offsets)
+            self._objective = np.array(objective)
+            cutoff = self.cutoff_value()
+            row_upper = self._offsets + np.where(self._objective, cutoff, 0.0)
+            self._propagator = BoundPropagator(
+                A, np.full(len(rows), -np.inf), row_upper, self.is_int, tol=self.tol
+            )
+            positive, negative = A.maximum(0.0).tocsr(), A.minimum(0.0).tocsr()
+            positive.eliminate_zeros()
+            negative.eliminate_zeros()
+            self._sides = (A, positive, negative)
+        return self._propagator, self.version
 
     def propagate(self, lower, upper, max_passes=3):
         """``BoundPropagator`` over the pool's rows: ``(lower, upper,
@@ -4053,6 +4088,7 @@ def gomory_cuts(
     elif max_nnz is None:
         max_nnz = n
     x = np.asarray(x, np.float64)
+    basis = _to_highs_basis(basis)
     col_status = list(basis.col_status)
     row_status = list(basis.row_status)
     if len(col_status) != n or len(row_status) != m:
@@ -7308,6 +7344,78 @@ def _native_separate():
     return _native("separate")
 
 
+# Set to ``False`` to force HiGHS in the MIP tree (for A/B testing against
+# ``jaddle._native.simplex``).
+_USE_NATIVE_SIMPLEX = True
+
+
+def _native_simplex():
+    """``jaddle._native.simplex``, or ``None`` when unavailable or disabled."""
+    return _native("simplex") if _USE_NATIVE_SIMPLEX else None
+
+
+def _tree_lp(mip):
+    """Shared immutable ``jaddle._native.simplex.TreeLp`` for ``mip``'s rows,
+    cached on ``mip`` so all worker threads share one ``Arc<TreeLp>``."""
+    cached = getattr(mip, "_native_tree_lp", None)
+    if cached is not None:
+        return cached
+    spx = _native_simplex()
+    if spx is None:
+        return None
+    A = sp.csc_matrix(mip.A, dtype=np.float64, copy=True)
+    A.eliminate_zeros()
+    A.sort_indices()
+    lp = spx.TreeLp(
+        A.shape[0],
+        A.shape[1],
+        mip.n_eq,
+        _f64(mip.c),
+        _f64(mip.b),
+        A.indptr,
+        A.indices,
+        A.data,
+    )
+    mip._native_tree_lp = lp
+    return lp
+
+
+def _to_native_basis(basis):
+    """Convert a ``highspy.HighsBasis`` (or ``simplex.Basis``) to a compact
+    ``jaddle._native.simplex.Basis``."""
+    if basis is None:
+        return None
+    spx = _native_simplex()
+    if spx is None:
+        return None
+    if isinstance(basis, spx.Basis):
+        return basis
+    if not getattr(basis, "valid", True):
+        return None
+    cs = np.fromiter((int(s) for s in basis.col_status), dtype=np.uint8, count=len(basis.col_status))
+    rs = np.fromiter((int(s) for s in basis.row_status), dtype=np.uint8, count=len(basis.row_status))
+    return spx.Basis(cs, rs)
+
+
+def _to_highs_basis(basis):
+    """Convert a ``jaddle._native.simplex.Basis`` (or ``highspy.HighsBasis``)
+    to a ``highspy.HighsBasis``."""
+    if basis is None:
+        return None
+    spx = _native("simplex")
+    if spx is not None and isinstance(basis, spx.Basis):
+        import highspy
+
+        BS = highspy.HighsBasisStatus
+        table = (BS.kLower, BS.kBasic, BS.kUpper, BS.kZero, BS.kNonbasic)
+        out = highspy.HighsBasis()
+        out.col_status = [table[c] for c in basis.col_status_array().tolist()]
+        out.row_status = [table[r] for r in basis.row_status_array().tolist()]
+        out.valid = True
+        return out
+    return basis
+
+
 def _f64(values):
     """``values`` as a float64 numpy array (no copy when it already is)."""
     return np.asarray(values, np.float64)
@@ -10340,6 +10448,7 @@ class _Node:
         "conflict_stamp",
         "lean_basis",
         "lean_rows",
+        "lean_epoch",
         "lean_timeouts",
         "uid",
         "pushes",
@@ -10411,8 +10520,10 @@ class _Node:
         # The HiGHS basis its LP starts from in the lean tree
         # (``tree="lean"``): its parent's, or its strong side's.
         self.lean_basis = None
-        # The rows ``lean_basis`` was made for (``lean_cuts`` adds rows).
+        # The rows ``lean_basis`` was made for (``lean_cuts`` adds rows), and
+        # the compaction epoch (incremented only when stale cuts are purged).
         self.lean_rows = None
+        self.lean_epoch = 0
         # Times its lean LP hit its time limit (each retry's limit is 4x).
         self.lean_timeouts = 0
         # A process-wide id (``SearchStatus``'s bound holder, ``NodeQueue``)
@@ -10499,7 +10610,7 @@ def _exact_node_lp(highs, mip, lower, upper, seconds, basis=None):
         np.asarray(upper, np.float64),
     )
     if basis is not None:
-        highs.setBasis(basis)
+        highs.setBasis(_to_highs_basis(basis))
     # ``time_limit`` counts the instance's whole run time.
     highs.setOptionValue("time_limit", highs.getRunTime() + float(seconds))
     _run_highs(highs)
@@ -10670,6 +10781,90 @@ def _exact_strong(
         highs.setOptionValue("objective_bound", bound_option)
         highs.setBasis(basis)
     return out
+
+
+def _select_strong_candidates(lower, upper, x, request, candidates=None):
+    """Select strong-branching candidates identically to ``_exact_strong``."""
+    is_int, tol, pc_sum, pc_count, k, iterations, reliable = request
+    frac = x - np.floor(x)
+    branchable = is_int & (frac > tol) & (frac < 1.0 - tol) & (lower < upper)
+    if candidates is not None:
+        chosen = np.asarray(candidates, np.int64)
+        chosen = chosen[branchable[chosen]][: max(int(k), 0)]
+        return chosen, is_int, iterations
+    found = np.flatnonzero(branchable)
+    if k <= 0 or found.size == 0:
+        return np.empty(0, dtype=np.int64), is_int, iterations
+    unreliable = found[pc_count[:, found].min(axis=0) < reliable]
+    if unreliable.size == 0:
+        return np.empty(0, dtype=np.int64), is_int, iterations
+    down, up = _pseudocost_estimates(pc_sum, pc_count, x, unreliable)
+    score = np.maximum(down, 1e-6) * np.maximum(up, 1e-6)
+    chosen = unreliable[np.argsort(-score, kind="stable")[:k]]
+    return chosen, is_int, iterations
+
+
+def _native_strong(
+    session,
+    lower,
+    upper,
+    x,
+    request,
+    bases=None,
+    candidates=None,
+    deadline=None,
+    lookahead=None,
+    objective_bound=None,
+    basis=None,
+    compute_bounds=False,
+    rc_tol=1e-9,
+):
+    """Strong branching on ``session`` (``jaddle._native.simplex.SimplexSession``)
+    using O(1) snapshot/rollback. Returns ``(children, side_bounds)`` matching
+    ``_exact_strong``'s list format, or ``None`` if the native solver could not
+    snapshot the node and the caller should fall back to HiGHS."""
+    chosen, is_int, iterations = _select_strong_candidates(
+        lower, upper, x, request, candidates=candidates
+    )
+    if chosen.size == 0:
+        return [], {}
+    seconds = None if deadline is None else max(deadline - time.time(), 0.0)
+    max_iters = 100_000 if iterations is None else int(iterations)
+    look = None if (not lookahead or candidates is not None) else int(lookahead)
+    obj_cut = (
+        float(objective_bound)
+        if objective_bound is not None and np.isfinite(objective_bound)
+        else None
+    )
+    nb = _to_native_basis(basis) if basis is not None else None
+    try:
+        raw_sides, _ = session.strong_branch(
+            lower,
+            upper,
+            x,
+            chosen,
+            np.asarray(is_int, dtype=bool),
+            max_iters=max_iters,
+            seconds=seconds,
+            lookahead=look,
+            objective_bound=obj_cut,
+            basis=nb,
+            keep_bases=bases is not None,
+            compute_bounds=compute_bounds,
+            roundoff=_EXACT_DUAL_ROUNDOFF,
+            rc_tol=float(rc_tol),
+        )
+    except Exception:
+        return None
+    out = []
+    side_bounds = {}
+    for var, is_down, side_status, sx, y_eq, y_ineq, side_basis, bnd in raw_sides:
+        if bases is not None and side_basis is not None:
+            bases[(var, is_down)] = side_basis
+        if bnd is not None:
+            side_bounds[(var, is_down)] = bnd
+        out.append((var, is_down, side_status, sx, y_eq, y_ineq))
+    return out, side_bounds
 
 
 def _highs_rows(mip):
@@ -11686,15 +11881,41 @@ class _ExactLane:
             if self.stop.is_set():
                 return stopped()
             started = time.time()
-            highs = self._held(mip)
             crossed = None
             out, pivots = None, 0
-            if basis is not None:
-                # The kept basis first (the parent's optimal one: a bound
-                # change away, so dual simplex needs few pivots).
-                out = _exact_node_lp(highs, mip, lower, upper, self.seconds, basis)
-                pivots = int(highs.getInfo().simplex_iteration_count)
-                if out[0] == "failed" and start is not None:
+            solved_basis = None
+            used_native = False
+            farkas_terms = None
+            spx = _native_simplex()
+            session = self._session(mip) if spx is not None else None
+            is_int_arr = np.asarray(mip.integrality, dtype=bool)
+
+            if basis is not None and session is not None:
+                nb = _to_native_basis(basis)
+                if nb is not None:
+                    nst, nx, nye, nyi, nb_out, npivs, _ = session.solve_node(
+                        lower, upper, is_int_arr, nb, 100_000, self.seconds
+                    )
+                    pivots += int(npivs)
+                    if nst == "optimal":
+                        out = ("optimal", nx, nye, nyi)
+                        solved_basis = nb_out
+                        used_native = True
+                    elif nst == "infeasible":
+                        out = ("infeasible", None, None, None)
+                        used_native = True
+                        farkas_terms = session.take_farkas_terms()
+
+            highs = None
+            if out is None and basis is not None and not self.stop.is_set():
+                # Fallback to HiGHS from the kept basis.
+                highs = self._held(mip)
+                left = max(self.seconds - (time.time() - started), 0.1)
+                out = _exact_node_lp(highs, mip, lower, upper, left, basis)
+                pivots += int(highs.getInfo().simplex_iteration_count)
+                if out[0] == "optimal":
+                    solved_basis = highs.getBasis()
+                elif out[0] == "failed" and start is not None:
                     out = None  # not solved in time: the crossover instead
             if self.stop.is_set():
                 return stopped()
@@ -11707,18 +11928,37 @@ class _ExactLane:
             elif crossed is not None and crossed["basis"] is None:
                 out = ("failed", None, None, None)
             else:
-                left = self.seconds - (time.time() - started)
-                out = _exact_node_lp(
-                    highs, mip, lower, upper, max(left, 0.1),
-                    None if crossed is None else crossed["basis"],
-                )
-                pivots += int(highs.getInfo().simplex_iteration_count)
+                left = max(self.seconds - (time.time() - started), 0.1)
+                cbasis = None if crossed is None else crossed["basis"]
+                if cbasis is not None and session is not None:
+                    nb = _to_native_basis(cbasis)
+                    if nb is not None:
+                        nst, nx, nye, nyi, nb_out, npivs, _ = session.solve_node(
+                            lower, upper, is_int_arr, nb, 100_000, left
+                        )
+                        pivots += int(npivs)
+                        if nst == "optimal":
+                            out = ("optimal", nx, nye, nyi)
+                            solved_basis = nb_out
+                            used_native = True
+                        elif nst == "infeasible":
+                            out = ("infeasible", None, None, None)
+                            used_native = True
+                            farkas_terms = session.take_farkas_terms()
+                if out is None:
+                    if highs is None:
+                        highs = self._held(mip)
+                    out = _exact_node_lp(highs, mip, lower, upper, left, cbasis)
+                    pivots += int(highs.getInfo().simplex_iteration_count)
+                    if out[0] == "optimal":
+                        solved_basis = highs.getBasis()
             extra = dict(
                 pivots=pivots,
                 warm=basis is not None and crossed is None,
                 mip=mip,
                 basis=None,
                 sides={},
+                farkas=farkas_terms,
                 crossover=None if crossed is None else dict(
                     seconds=crossed["seconds"],
                     pivots=crossed["pivots"],
@@ -11726,20 +11966,46 @@ class _ExactLane:
                 ),
             )
             if keep and out[0] == "optimal":
-                extra["basis"] = highs.getBasis()
+                extra["basis"] = (
+                    solved_basis
+                    if solved_basis is not None
+                    else (highs.getBasis() if highs is not None else None)
+                )
             children, strong_seconds = [], 0.0
             if strong is not None and out[0] == "optimal":
                 strong_started = time.time()
-                children = _exact_strong(
-                    highs,
-                    mip,
-                    lower,
-                    upper,
-                    out[1],
-                    strong,
-                    extra["sides"] if keep else None,
-                    **(strong_options or {}),
-                )
+                native_res = None
+                if session is not None:
+                    native_res = _native_strong(
+                        session,
+                        lower,
+                        upper,
+                        out[1],
+                        strong,
+                        bases=extra["sides"] if keep else None,
+                        basis=None if used_native else solved_basis,
+                        **(strong_options or {}),
+                    )
+                if native_res is not None:
+                    children = native_res[0]
+                else:
+                    if highs is None:
+                        highs = self._held(mip)
+                        highs.changeColsBounds(
+                            lower.size, np.arange(lower.size, dtype=np.int32), lower, upper
+                        )
+                        if solved_basis is not None:
+                            highs.setBasis(_to_highs_basis(solved_basis))
+                    children = _exact_strong(
+                        highs,
+                        mip,
+                        lower,
+                        upper,
+                        out[1],
+                        strong,
+                        extra["sides"] if keep else None,
+                        **(strong_options or {}),
+                    )
                 strong_seconds = time.time() - strong_started
             if bound_terms is not None and out[0] == "optimal":
                 extra["bounds"] = exact_lane_bounds(
@@ -11748,6 +12014,20 @@ class _ExactLane:
             return out, children, strong_seconds, time.time() - started, extra
 
         self.jobs.append((self.pool.submit(job), node, box, version))
+
+    def _session(self, mip):
+        """This thread's Rust ``SimplexSession`` for ``mip``'s rows (sharing
+        one immutable ``TreeLp`` across threads)."""
+        held = getattr(self.local, "session", None)
+        if held is None or held[0] is not mip:
+            spx = _native_simplex()
+            if spx is None:
+                return None
+            tlp = _tree_lp(mip)
+            if tlp is None:
+                return None
+            held = self.local.session = (mip, spx.SimplexSession(tlp))
+        return held[1]
 
     def _held(self, mip):
         """This thread's HiGHS instance for ``mip``'s rows (built when the
@@ -11807,6 +12087,19 @@ class _ExactLane:
         lower, upper = (np.array(b, np.float64) for b in lp_box)
 
         def job():
+            if basis is not None:
+                session = self._session(mip)
+                if session is not None:
+                    nb = _to_native_basis(basis)
+                    if nb is not None:
+                        nst, nx, nye, nyi, nb_out, npivs, _ = session.solve_node(
+                            lower, upper, np.asarray(mip.integrality, dtype=bool),
+                            nb, 100_000, float(seconds),
+                        )
+                        if nst == "optimal":
+                            return ("optimal", nx, nye, nyi), nb_out, int(npivs)
+                        if nst == "infeasible":
+                            return ("infeasible", None, None, None), None, int(npivs)
             highs = self._held(mip)
             out = _exact_node_lp(highs, mip, lower, upper, seconds, basis=basis)
             pivots = int(highs.getInfo().simplex_iteration_count)
@@ -11820,19 +12113,35 @@ class _ExactLane:
     def split(self, mip, lp_box, x, basis, chunks, request, deadline):
         """Strong branching on the root (vertex ``x``, optimal ``basis``,
         box ``lp_box``) over all the threads at once: one job a chunk of
-        candidates (``_exact_strong(candidates=chunk)``), each from
-        ``basis`` on its thread's HiGHS, until ``deadline``, waited for.
-        Returns ``(children, bases, seconds)``: ``_exact_strong``'s lists
-        joined, the sides' bases by ``(var, down)`` and the threads' time."""
+        candidates (``_native_strong`` or ``_exact_strong(candidates=chunk)``),
+        each from ``basis`` on its thread, until ``deadline``, waited for.
+        Returns ``(children, bases, seconds)``: the lists joined, the sides'
+        bases by ``(var, down)`` and the threads' time."""
         lower, upper = (np.array(b, np.float64) for b in lp_box)
         n = lower.size
+        native_basis = _to_native_basis(basis) if _native_simplex() is not None else None
 
         def job(chunk):
             started = time.time()
+            bases = {}
+            session = self._session(mip) if native_basis is not None else None
+            if session is not None:
+                res = _native_strong(
+                    session,
+                    lower,
+                    upper,
+                    x,
+                    request,
+                    bases=bases,
+                    candidates=chunk,
+                    deadline=deadline,
+                    basis=native_basis,
+                )
+                if res is not None:
+                    return res[0], bases, time.time() - started
             highs = self._held(mip)
             highs.changeColsBounds(n, np.arange(n, dtype=np.int32), lower, upper)
-            highs.setBasis(basis)
-            bases = {}
+            highs.setBasis(_to_highs_basis(basis))
             children = _exact_strong(
                 highs, mip, lower, upper, x, request, bases,
                 candidates=chunk, deadline=deadline,
@@ -12116,12 +12425,102 @@ class _ProbeLane:
     def busy(self):
         return bool(self.jobs)
 
-    def submit(self, mip, lp_box, cols, cutoff, terms, iterations, deadline):
+    def submit(self, mip, lp_box, cols, cutoff, terms, iterations, deadline, basis=None):
         """Start a round: ``cols`` (in priority order) dealt out to the
         threads, each probing ``mip``'s LP over ``lp_box`` against
-        ``cutoff`` until ``deadline``."""
+        ``cutoff`` until ``deadline``. Uses ``jaddle._native.simplex.cutoff_probe``
+        (shared ``Arc<TreeLp>``, O(1) snapshot/rollback, native multi-threading)
+        when available, with automatic fallback to HiGHS."""
         lower, upper = (np.array(b, np.float64) for b in lp_box)
         cols = np.asarray(cols, np.int64)
+        spx = _native_simplex()
+
+        if spx is not None and cols.size > 0:
+            _, is_int, tol = terms
+            is_int_arr = np.asarray(is_int, dtype=bool)
+            side_iterations = 100_000 if iterations is None else int(iterations)
+            # Reuse the root basis when it fits ``mip``'s rows; otherwise solve
+            # the root LP once on HiGHS inside the background job.
+            native_basis = None
+            if (
+                basis is not None
+                and len(basis.col_status) == mip.num_variables
+                and len(basis.row_status) == mip.A.shape[0]
+            ):
+                native_basis = _to_native_basis(basis)
+
+            def native_job():
+                if self.stop.is_set():
+                    return dict(
+                        status="time", upper=([], []), lower=([], []),
+                        probed=0, lps=0, pivots=0,
+                    )
+                rb = native_basis
+                if rb is None:
+                    held = getattr(self.local, "held", None)
+                    if held is None or held[0] is not mip:
+                        held = self.local.held = (mip, _highs_rows(mip))
+                    highs = held[1]
+                    n = lower.size
+                    highs.changeColsBounds(n, np.arange(n, dtype=np.int32), lower, upper)
+                    left = max(deadline - time.time(), 0.0)
+                    highs.setOptionValue("time_limit", highs.getRunTime() + left)
+                    _run_highs(highs)
+                    import highspy
+                    MS = highspy.HighsModelStatus
+                    st = highs.getModelStatus()
+                    if st == MS.kInfeasible:
+                        return dict(
+                            status="empty", upper=([], []), lower=([], []),
+                            probed=0, lps=1,
+                            pivots=int(highs.getInfo().simplex_iteration_count),
+                        )
+                    if st != MS.kOptimal:
+                        return dict(
+                            status="time" if time.time() >= deadline else "failed",
+                            upper=([], []), lower=([], []), probed=0, lps=1,
+                            pivots=int(highs.getInfo().simplex_iteration_count),
+                        )
+                    rb = _to_native_basis(highs.getBasis())
+                left = max(deadline - time.time(), 0.0)
+                if rb is not None and left > 0.0:
+                    tlp = _tree_lp(mip)
+                    st, u_cols, u_vals, l_cols, l_vals, probed, lps, pivots = spx.cutoff_probe(
+                        tlp,
+                        rb,
+                        lower,
+                        upper,
+                        cols,
+                        float(cutoff),
+                        is_int_arr,
+                        _EXACT_DUAL_ROUNDOFF,
+                        float(tol),
+                        side_iterations,
+                        left,
+                        _PROBE_REFRESH_FIXES,
+                        self.threads,
+                    )
+                    if st != "failed":
+                        return dict(
+                            status=st,
+                            upper=(u_cols.tolist(), u_vals.tolist()),
+                            lower=(l_cols.tolist(), l_vals.tolist()),
+                            probed=int(probed),
+                            lps=int(lps),
+                            pivots=int(pivots),
+                        )
+                # Fallback to HiGHS on numerical failure.
+                held = getattr(self.local, "held", None)
+                if held is None or held[0] is not mip:
+                    held = self.local.held = (mip, _highs_rows(mip))
+                return _cutoff_probe(
+                    held[1], mip, lower, upper, cols, cutoff, terms, iterations, deadline,
+                    stop=self.stop,
+                )
+
+            self.started = time.time()
+            self.jobs = [self.pool.submit(native_job)]
+            return
 
         def job(chunk):
             held = getattr(self.local, "held", None)
@@ -22897,6 +23296,7 @@ class _BranchAndBound:
             (self.A_T, self.is_int, self.reduced_cost_tol),
             self.probe_iterations,
             time.time() + budget,
+            basis=self.current_root_basis(),
         )
 
     def collect_probing(self):
@@ -25123,6 +25523,11 @@ class _BranchAndBound:
         lp_seconds = seconds - strong_seconds
         if status == "infeasible":
             self.exact_infeasible += 1
+            farkas = extra.get("farkas")
+            if farkas is not None:
+                self.learn(farkas, box[0], box[1], kind="farkas")
+                self.bump_conflict(box[0], box[1])
+                self.record_cutoff(node.branch)
             self.record_band_edge(node, "exact", self.cutoff() - node.bound, lp_seconds)
             self.close(
                 max(node.bound, self.cutoff_bound()),
@@ -26733,12 +27138,20 @@ class _BranchAndBound:
         lock = threading.RLock()
         stop = threading.Event()
         self.lean_stats = stats = dict(
-            threads=threads, nodes=0, lps=0, lp_seconds=0.0, pivots=0,
-            strong_lps=0, strong_seconds=0.0, infeasible=0, failed=0,
+            threads=threads, nodes=0, leaves=0, plunges=0, lps=0, lp_seconds=0.0,
+            pivots=0, strong_lps=0, strong_seconds=0.0, infeasible=0,
+            prop_infeasible=0, conflict_pruned=0, rc_fixings=0, failed=0,
             fixings=0, seconds=0.0, cut_rounds=0, cuts=0,
+            gmi_cuts=0, compactions=0,
         )
         pc_sum, pc_count = self.exact_pc_sum, self.exact_pc_count
-        # Tree cuts (``lean_cuts``): the rows they may add, over the root's.
+        # Pre-build CSR view of the bound propagator so workers can call
+        # incremental Rust ``propagate_changed`` concurrently without locking.
+        if self.propagator is not None:
+            self.propagator.row_major()
+        # Tree cuts (``lean_cuts``): max active cut rows over the root's.
+        # Idle cuts age out and compact so cuts keep recycling instead of
+        # hitting a permanent ceiling.
         root_rows = len(self.cut_list)
         if self.tree_cut_rows is None:
             cut_rows = max(_TREE_CUT_MIN_ROWS, 2 * self.max_tree_cuts_per_round, root_rows)
@@ -26746,6 +27159,13 @@ class _BranchAndBound:
             cut_rows = self.tree_cut_rows
         cutting = self.lean_cuts and self.use_tree_cuts and bool(self.tree_cut_every)
         self.lean_cut_points = [] if cutting else None
+        self.lean_gmi_cuts = [] if cutting else None
+        self.lean_epoch = 0
+        self.lean_cut_round_id = 0
+        self.lean_cut_active_round = [0] * len(self.cut_list)
+        self.lean_base_m = self.base.A.shape[0]
+        self.lean_base_ineq = self.lean_base_m - self.base.n_eq
+        self.lean_cut_due = threading.Event()
         self.last_refresh_nodes = self.nodes
         state = {"busy": 0, "error": None, "node_limit": False}
 
@@ -26781,27 +27201,93 @@ class _BranchAndBound:
                         return None
                 stop.wait(_PARK_WAIT_SECONDS if self.parked else 0.001)
 
+        def start_plunge_depth():
+            if self.node_selection == "best_first" or self.plunge_depth == 0:
+                return 0
+            if self.diving() or self.memory_pressure:
+                return 10_000
+            return max(int(self.plunge_depth), 64)
+
         def worker():
+            plunge_node = None
+            plunge_left = 0
+            plunge_hot = False
             try:
-                # The rows its ``highs`` holds: the searched ones as it
-                # last saw them (``lean_cuts`` appends to them).
+                # The rows this worker holds: the searched ones as it last saw
+                # them (``lean_cuts`` appends to them). All workers share one
+                # immutable ``TreeLp``; a HiGHS fallback is created lazily only
+                # if a cold start or numerical recovery needs it.
                 with lock:
-                    rows = {"mip": self.mip, "A_T": self.A_T}
-                highs = _highs_rows(rows["mip"])
+                    tlp = _tree_lp(self.mip)
+                    rows = {
+                        "mip": self.mip,
+                        "A_T": self.A_T,
+                        "tree_lp": tlp,
+                        "epoch": self.lean_epoch,
+                    }
+                spx = _native_simplex()
+                session = (
+                    spx.SimplexSession(tlp)
+                    if (spx is not None and tlp is not None)
+                    else None
+                )
+                worker_state = {
+                    "has_basis": False,
+                    "highs": None if session is not None else _highs_rows(rows["mip"]),
+                    "highs_rows": 0 if session is not None else rows["mip"].A.shape[0],
+                }
                 cols = np.arange(n, dtype=np.int32)
                 while True:
-                    node = take()
-                    if node is None:
-                        return
+                    if plunge_node is not None:
+                        with lock:
+                            if stop.is_set():
+                                self.lean_active.pop(id(plunge_node), None)
+                                self.push(plunge_node)
+                                plunge_node = None
+                                return
+                            if self.max_nodes is not None and self.nodes >= self.max_nodes:
+                                state["node_limit"] = True
+                                self.lean_active.pop(id(plunge_node), None)
+                                self.push(plunge_node)
+                                plunge_node = None
+                                stop.set()
+                                return
+                            if self.parked:
+                                self.lean_active.pop(id(plunge_node), None)
+                                self.push(plunge_node)
+                                plunge_node, plunge_left, plunge_hot = None, 0, False
+                                continue
+                            state["busy"] += 1
+                        node = plunge_node
+                        hot_start = plunge_hot
+                        plunge_node, plunge_hot = None, False
+                    else:
+                        node = take()
+                        if node is None:
+                            return
+                        with lock:
+                            plunge_left = start_plunge_depth()
+                        hot_start = False
+                    next_plunge = None
                     try:
                         if self.mip is not rows["mip"]:
-                            self._lean_add_rows(highs, rows, lock)
-                        self._lean_node(highs, cols, rows, node, lock, pc_sum, pc_count)
+                            self._lean_add_rows(session, worker_state, rows, lock)
+                            hot_start = False
+                        next_plunge = self._lean_node(
+                            session, worker_state, cols, rows, node, lock,
+                            pc_sum, pc_count, plunge_left, hot_start,
+                        )
                     finally:
                         with lock:
                             self.lean_active.pop(id(node), None)
                             state["busy"] -= 1
+                    if next_plunge is not None:
+                        plunge_node, plunge_left, plunge_hot = next_plunge
             except BaseException as exc:  # surfaced on the main thread
+                if plunge_node is not None:
+                    with lock:
+                        self.lean_active.pop(id(plunge_node), None)
+                        self.push(plunge_node)
                 state["error"] = exc
                 stop.set()
 
@@ -26819,6 +27305,27 @@ class _BranchAndBound:
             stats["threads"] = len(pool)
 
         grow(threads)
+        cut_thread = None
+        if cutting and self.tree_cut_async:
+
+            def cut_worker():
+                try:
+                    while not stop.is_set():
+                        self.lean_cut_due.wait(0.05)
+                        self.lean_cut_due.clear()
+                        if stop.is_set():
+                            return
+                        if self.lean_cut_points is not None:
+                            self._lean_cut_round(lock, root_rows + cut_rows, root_rows, cut_rows)
+                except BaseException as exc:
+                    state["error"] = exc
+                    stop.set()
+
+            cut_thread = threading.Thread(
+                target=cut_worker, name="jaddle-lean-cuts", daemon=True
+            )
+            cut_thread.start()
+
         sized = not auto
         emptied = False
         checked, checked_at = None, 0.0
@@ -26826,6 +27333,8 @@ class _BranchAndBound:
             while not stop.is_set():
                 with lock:
                     self.collect_heuristics()
+                    if self.conflicts is not None:
+                        self.collect_nogoods()
                     self.collect_submip()
                     self.feed_submip()
                     self.tree_parked()  # the workers' ``take`` reads ``parked``
@@ -26865,16 +27374,21 @@ class _BranchAndBound:
                     # beside them, which only covers its region twice.
                     if not stop.is_set():
                         self.maybe_checkpoint()
-                if self.lean_cut_points is not None and not stop.is_set():
-                    self._lean_cut_round(lock, root_rows + cut_rows)
+                if cut_thread is None and self.lean_cut_points is not None and not stop.is_set():
+                    self._lean_cut_round(lock, root_rows + cut_rows, root_rows, cut_rows)
                 stop.wait(0.05)
         except KeyboardInterrupt:
             status = "interrupted"
         finally:
             stop.set()
+            self.lean_cut_due.set()
             for thread in pool:
                 thread.join()
+            if cut_thread is not None:
+                cut_thread.join()
+            self.collect_nogoods(wait=True)
             self.lean_cut_points = None
+            self.lean_gmi_cuts = None
             if emptied:
                 self.close_all()  # children the workers made after it
             stats["seconds"] = time.time() - started
@@ -26891,40 +27405,98 @@ class _BranchAndBound:
         self.maybe_checkpoint(force=True)
         return status
 
-    def _lean_add_rows(self, highs, rows, lock):
-        """Append the searched rows a worker's ``highs`` lacks (the tree
-        cuts added since its last node, ``_lean_cut_round``) and move
-        ``rows`` (its ``mip`` and ``A_T``) on to them. Cuts are only ever
-        appended, so the rows it holds keep their places."""
+    def _lean_add_rows(self, session, worker_state, rows, lock):
+        """Sync a worker's LP rows with ``self.mip``: fast incremental append
+        when ``lean_epoch`` is unchanged, or a full shared ``TreeLp`` swap
+        after a cut compaction (``_lean_compact_cuts_locked``)."""
         with lock:
-            mip, A_T = self.mip, self.A_T
-        old = rows["mip"].A.shape[0]
-        A = sp.csr_matrix(mip.A[old:], dtype=np.float64, copy=True)
-        A.eliminate_zeros()
-        A.sort_indices()
-        b = np.asarray(mip.b, np.float64)[old:]
-        highs.addRows(
-            A.shape[0], np.full(b.size, -np.inf), b, A.nnz,
-            A.indptr[:-1].astype(np.int32), A.indices.astype(np.int32), A.data,
-        )
-        rows["mip"], rows["A_T"] = mip, A_T
+            mip, A_T, epoch = self.mip, self.A_T, self.lean_epoch
+            same_epoch = epoch == rows["epoch"]
+            prev_tlp = rows.get("tree_lp")
+            tlp = getattr(mip, "_native_tree_lp", None)
+            if tlp is None and session is not None:
+                if same_epoch and prev_tlp is not None and prev_tlp.m < mip.A.shape[0]:
+                    old_t = prev_tlp.m
+                    A_add = sp.csr_matrix(mip.A[old_t:], dtype=np.float64, copy=True)
+                    A_add.eliminate_zeros()
+                    A_add.sort_indices()
+                    b_add = np.asarray(mip.b, np.float64)[old_t:]
+                    tlp = prev_tlp.with_appended_ineq_rows(
+                        b_add, A_add.indptr, A_add.indices, A_add.data
+                    )
+                    mip._native_tree_lp = tlp
+                else:
+                    tlp = _tree_lp(mip)
+        if session is not None and tlp is not None:
+            session.set_lp(tlp)
+            worker_state["has_basis"] = False
+        highs = worker_state["highs"]
+        if highs is not None:
+            if not same_epoch:
+                # Compaction changed row indices: drop HiGHS so it rebuilds
+                # lazily only if a fallback actually occurs.
+                worker_state["highs"] = None
+                worker_state["highs_rows"] = 0
+            else:
+                old = worker_state["highs_rows"]
+                if old < mip.A.shape[0]:
+                    A = sp.csr_matrix(mip.A[old:], dtype=np.float64, copy=True)
+                    A.eliminate_zeros()
+                    A.sort_indices()
+                    b = np.asarray(mip.b, np.float64)[old:]
+                    highs.addRows(
+                        A.shape[0], np.full(b.size, -np.inf), b, A.nnz,
+                        A.indptr[:-1].astype(np.int32), A.indices.astype(np.int32), A.data,
+                    )
+                    worker_state["highs_rows"] = mip.A.shape[0]
+        rows["mip"], rows["A_T"], rows["tree_lp"], rows["epoch"] = mip, A_T, tlp, epoch
 
-    def _lean_cut_round(self, lock, max_rows):
-        """A tree cut round of the lean tree (``lean_cuts``), on its main
-        thread: due every ``tree_cut_every`` nodes, within
-        ``tree_cut_share`` of the tree's time (after its first seconds).
-        Candidates are the pooled cuts that the vertices of the
-        ``tree_cut_points`` lowest-bound nodes solved since the last round
-        violate, and the cuts separated at them (``separate_at``: over the
-        root box, so each holds at every node); the most efficacious, none
-        a near-duplicate of a cut in the LP or of another, at most
-        ``max_tree_cuts_per_round``, are appended to ``cut_list`` and the
-        searched rows. Each worker adds them to its HiGHS model before its
-        next node (``_lean_add_rows``); a node on the way keeps the rows it
-        started with, a relaxation of the new ones. Cuts are never taken
-        out (a row's place is what the queued nodes' bases go by): at
-        ``max_rows`` cuts the rounds end. The separation runs outside
-        ``lock``."""
+    def _lean_compact_cuts_locked(self, keep_indices):
+        """Compact ``self.cut_list`` to ``keep_indices`` under ``lock``,
+        rebuilding ``self.mip`` and remapping open nodes' warm bases via
+        ``Basis.compacted`` (dropping a node's basis only if a purged cut was
+        nonbasic at that node)."""
+        old_epoch = self.lean_epoch
+        base_m = self.lean_base_m
+        self.cut_list = [self.cut_list[k] for k in keep_indices]
+        self.lean_cut_active_round = [self.lean_cut_active_round[k] for k in keep_indices]
+        self.lean_epoch += 1
+        self.cut_version += 1
+        self.lean_stats["compactions"] += 1
+        self.set_mip(self.lean_mip(), rows_only=True)
+        new_m = self.mip.A.shape[0]
+        keep_arr = np.asarray(keep_indices, dtype=np.int64)
+        new_epoch = self.lean_epoch
+        for _, _, nd in self.open:
+            if nd.lean_basis is None:
+                nd.lean_epoch = new_epoch
+                continue
+            if nd.lean_epoch == old_epoch:
+                nb = _to_native_basis(nd.lean_basis)
+                compacted = (
+                    nb.compacted(base_m, keep_arr, new_m) if nb is not None else None
+                )
+                nd.lean_basis = compacted
+                nd.lean_rows = new_m if compacted is not None else None
+            else:
+                nd.lean_basis = None
+                nd.lean_rows = None
+            nd.lean_epoch = new_epoch
+
+    def _lean_cut_round(self, lock, max_rows, root_rows=0, cut_rows=0):
+        """A tree cut round of the lean tree (``lean_cuts``), running
+        asynchronously when ``tree_cut_async=True``: due every
+        ``tree_cut_every`` nodes, within ``tree_cut_share`` of the tree's
+        time (after its first seconds).
+
+        Combines:
+        1. Cut aging & compaction (purges idle tree cuts when the active cut
+           table fills or cuts go stale, remapping open nodes' bases cleanly);
+        2. Pooled cuts violated at the lowest-bound node vertices;
+        3. Standard root-box separators (``separate_at``: MIR, flow covers,
+           cliques, GUB, zero-half, cut library);
+        4. Globally-valid Rust simplex-tableau GMI cuts extracted directly
+           from workers' hot LU factorizations in ``_lean_node``."""
         with lock:
             if (
                 not self.tree_cuts_live
@@ -26933,10 +27505,6 @@ class _BranchAndBound:
             ):
                 return
             self.last_refresh_nodes = self.nodes
-            room = max_rows - len(self.cut_list)
-            if room <= 0:
-                self.lean_cut_points = None
-                return
             tree = self.tree_elapsed()
             if (
                 tree > _TREE_CUT_GRACE_SECONDS
@@ -26944,24 +27512,71 @@ class _BranchAndBound:
             ):
                 self.tree_cut_skipped += 1
                 return
+
+            # 1. Age active cuts based on dual activity observed since last round.
+            round_id = self.lean_cut_round_id
+            for k, cut in enumerate(self.cut_list):
+                if k < len(self.lean_cut_active_round) and self.lean_cut_active_round[k] == round_id:
+                    cut["age"] = 0
+                else:
+                    cut["age"] = cut.get("age", 0) + 1
+            self.lean_cut_round_id = round_id + 1
+
+            # 2. Compact stale tree cuts in batches when approaching capacity
+            #    (or proactively when old dead cuts accumulate) so cuts keep
+            #    recycling without thrashing basis epochs one row at a time.
+            cur_cuts = len(self.cut_list)
+            proactive_age = max(4, min(int(self.cut_age), 8))
+            min_batch = max(1, min(cut_rows // 4, 32)) if cut_rows >= 4 else 1
+            if cur_cuts >= max_rows:
+                keep = [
+                    k
+                    for k, cut in enumerate(self.cut_list)
+                    if k < root_rows or cut["age"] < _TREE_CUT_IDLE_REFRESHES
+                ]
+                if cur_cuts - len(keep) >= min_batch:
+                    self._lean_compact_cuts_locked(keep)
+            elif cur_cuts > root_rows + max(32, cut_rows // 2):
+                keep = [
+                    k
+                    for k, cut in enumerate(self.cut_list)
+                    if k < root_rows or cut["age"] < proactive_age
+                ]
+                if cur_cuts - len(keep) >= max(16, (cur_cuts - root_rows) // 4):
+                    self._lean_compact_cuts_locked(keep)
+
+            room = max_rows - len(self.cut_list)
+            if room <= 0:
+                # Every cut is currently active: keep collecting and retry once
+                # some cuts age out instead of permanently disabling tree cuts.
+                return
+
             taken = sorted(self.lean_cut_points, key=lambda point: point[0])
             del self.lean_cut_points[:]
             points = [x for _, x in taken[: self.tree_cut_points]]
-            if not points:
+            gmi_batch = []
+            if self.lean_gmi_cuts:
+                gmi_sorted = sorted(self.lean_gmi_cuts, key=lambda item: item[0])
+                del self.lean_gmi_cuts[:]
+                for _, glist in gmi_sorted[: self.tree_cut_points]:
+                    gmi_batch.extend(glist)
+            if not points and not gmi_batch:
                 return
             mip, base = self.mip, self.base
             cut_list = list(self.cut_list)
             lower, upper = self.root_lower.copy(), self.root_upper.copy()
+            inc_x = None if self.incumbent is None else self.incumbent[1]
         started = time.time()
         n = base.num_variables
         held = {cut.get("key") or _cut_key(_as_cut(cut)) for cut in cut_list}
         best = {}  # key -> (efficacy, cut)
         pooled = set()
-        with self._shared_lock:
-            for key, efficacy, cut in self.cut_pool.best_violated(points, held):
-                if 0 < cut[1].size <= self.tree_cut_max_nnz:
-                    pooled.add(key)
-                    best[key] = (efficacy, cut)
+        if points:
+            with self._shared_lock:
+                for key, efficacy, cut in self.cut_pool.best_violated(points, held):
+                    if 0 < cut[1].size <= self.tree_cut_max_nnz:
+                        pooled.add(key)
+                        best[key] = (efficacy, cut)
         separated = []  # every violated candidate, for the pool
         for x in points:
             if self.out_of_time():
@@ -26978,6 +27593,20 @@ class _BranchAndBound:
                     continue
                 if key not in best or efficacy > best[key][0]:
                     best[key] = (efficacy, cut)
+        # Merge globally-valid Rust simplex-tableau GMI cuts from workers.
+        gmi_nnz_cap = max(self.tree_cut_max_nnz, min(n, max(128, n // 4)))
+        for family, idx, coef, rhs, efficacy in gmi_batch:
+            if idx.size == 0 or idx.size > gmi_nnz_cap:
+                continue
+            if inc_x is not None and float(coef @ inc_x[idx] - rhs) > 1e-6 * (1.0 + abs(rhs)):
+                continue
+            cut = (family, idx, coef, rhs)
+            separated.append(cut)
+            key = _cut_key(cut)
+            if efficacy < _CUT_POOL_MIN_EFFICACY or key in held:
+                continue
+            if key not in best or efficacy > best[key][0]:
+                best[key] = (efficacy, cut)
         self.pool_cuts(separated)
         ranked = sorted(best.items(), key=lambda item: -item[1][0])
         found = []
@@ -27005,111 +27634,214 @@ class _BranchAndBound:
             stats["cut_rounds"] += 1
             self.tree_cut_refreshes += 1
             if found and base is self.base:
+                room_now = max_rows - len(self.cut_list)
+                if room_now < len(found):
+                    found = found[: max(0, room_now)]
+            if found and base is self.base:
                 cuts = [cut for _, cut in found]
                 self.pool_cuts(cuts)
                 self.archive_cuts(cuts)
+                cur_round = self.lean_cut_round_id
+                gmi_added = 0
                 for key, (family, idx, coef, rhs) in found:
                     self.cut_list.append(
                         dict(family=family, idx=idx, coef=coef, rhs=rhs, age=0, key=key)
                     )
+                    self.lean_cut_active_round.append(cur_round)
+                    if family == "gomory":
+                        gmi_added += 1
                 self.cut_version += 1
                 self.tree_cuts_added += len(found)
                 self.tree_cut_pool_hits += sum(key in pooled for key, _ in found)
                 self.tree_cut_families.update(cut[0] for cut in cuts)
                 stats["cuts"] += len(found)
+                stats["gmi_cuts"] += gmi_added
                 # The LP's rows only: the propagators keep theirs.
                 self.set_mip(self.lean_mip(), rows_only=True)
             self.tree_cut_seconds += time.time() - started
 
-    def _lean_node(self, highs, cols, rows, node, lock, pc_sum, pc_count):
-        """One node of the lean tree (``_lean_tree``) on a worker's
-        ``highs``, which holds ``rows`` (the searched ``mip`` and its
-        ``A_T``, as the worker last saw them): its LP, bound, incumbent
-        check and branching. The search's state is touched under ``lock``
-        only."""
-        import highspy
-
-        MS = highspy.HighsModelStatus
+    def _lean_node(
+        self, session, worker_state, cols, rows, node, lock, pc_sum, pc_count,
+        plunge_left=0, hot_start=False,
+    ):
+        """One node of the lean tree (``_lean_tree``) on a worker's Rust
+        ``SimplexSession`` (with lazy HiGHS fallback for cold starts and
+        numerical recovery): its LP, bound, local reduced-cost fixing,
+        conflict learning, incumbent check, branching, incremental Rust
+        propagation, and per-worker plunging. Returns ``(child, plunge_left,
+        hot_start)`` when the worker should plunge directly into ``child``
+        (already registered in ``self.lean_active``), else ``None``."""
         mip, A_T, stats = rows["mip"], rows["A_T"], self.lean_stats
         m = mip.A.shape[0]
         with lock:
             cutoff = self.cutoff()
             if node.bound >= cutoff:
+                stats["leaves"] += 1
                 self.close(node.bound, proven=node.proven)
-                return
+                return None
             lower, upper = self.expand(node.changes)
             if np.any(lower > upper):  # emptied by root reduced-cost fixing
+                stats["leaves"] += 1
                 floor = self.cutoff_bound()
                 self.close(max(node.bound, floor), proven=max(node.proven, floor))
-                return
+                return None
         n = cols.size
-        highs.changeColsBounds(n, cols, lower, upper)
-        if node.lean_basis is not None:
-            basis = node.lean_basis
-            if node.lean_rows is not None and node.lean_rows < m:
-                # Made before the last tree cuts: their rows start basic.
-                wider = highspy.HighsBasis()
-                wider.col_status = list(basis.col_status)
-                wider.row_status = list(basis.row_status) + [
-                    highspy.HighsBasisStatus.kBasic
-                ] * (m - node.lean_rows)
-                wider.valid = True
-                basis = wider
-            highs.setBasis(basis)
-        status = None
-        for attempt in range(2):
-            left = self.seconds_left()
-            limit = self.lean_node_seconds * 4.0**node.lean_timeouts
-            if left is not None:
-                limit = min(left, limit)
-            highs.setOptionValue("time_limit", highs.getRunTime() + max(limit, 1e-3))
-            started = time.perf_counter()
-            _run_highs(highs)
-            seconds = time.perf_counter() - started
-            status = highs.getModelStatus()
-            with lock:
-                stats["lps"] += 1
-                stats["lp_seconds"] += seconds
-                stats["pivots"] += highs.getInfo().simplex_iteration_count
-            if status in (MS.kOptimal, MS.kInfeasible) or self.out_of_time():
-                break
-            if seconds >= 0.95 * limit:
-                break  # ran out of its time: below, not a restart from scratch
-            highs.clearSolver()  # once more, from scratch
-        if status == MS.kInfeasible:
+        left = self.seconds_left()
+        limit = self.lean_node_seconds * 4.0**node.lean_timeouts
+        if left is not None:
+            limit = min(left, limit)
+
+        # Try the native Rust dual simplex whenever we have a warm basis
+        # (either hot LU from a plunge parent, the node's own at matching epoch,
+        # or this thread's last basis).
+        solved_native = False
+        status_str = None
+        x = value = basis = y_eq = y_ineq = None
+        farkas_terms = None
+        seconds = 0.0
+        node_basis = (
+            node.lean_basis
+            if (node.lean_basis is not None and node.lean_epoch == rows["epoch"])
+            else None
+        )
+        use_hot = hot_start and worker_state["has_basis"]
+        if session is not None and (use_hot or node_basis is not None or worker_state["has_basis"]):
+            nb = None
+            if not use_hot and node_basis is not None:
+                nb = _to_native_basis(node_basis)
+                if nb is not None and node.lean_rows is not None and node.lean_rows < m:
+                    nb = nb.widened(m)
+            if use_hot or nb is not None or worker_state["has_basis"]:
+                started = time.perf_counter()
+                nst, nx, nye, nyi, nb_out, npivs, nobj = session.solve_node(
+                    lower, upper, self.is_int, nb, 100_000, max(limit, 1e-3)
+                )
+                seconds = time.perf_counter() - started
+                if nst in ("optimal", "infeasible", "time_limit"):
+                    with lock:
+                        stats["lps"] += 1
+                        stats["lp_seconds"] += seconds
+                        stats["pivots"] += int(npivs)
+                if nst == "optimal":
+                    worker_state["has_basis"] = True
+                    solved_native = True
+                    status_str = "optimal"
+                    x, value, basis, y_eq, y_ineq = nx, float(nobj), nb_out, nye, nyi
+                elif nst == "infeasible":
+                    solved_native = True
+                    status_str = "infeasible"
+                    farkas_terms = session.take_farkas_terms()
+                elif nst == "time_limit" and (self.out_of_time() or seconds >= 0.95 * limit):
+                    solved_native = True
+                    status_str = "time_limit"
+                    basis = nb_out
+
+        def get_highs():
+            h = worker_state["highs"]
+            if h is None:
+                h = worker_state["highs"] = _highs_rows(mip)
+                worker_state["highs_rows"] = m
+            elif worker_state["highs_rows"] < m:
+                old = worker_state["highs_rows"]
+                A_add = sp.csr_matrix(mip.A[old:], dtype=np.float64, copy=True)
+                A_add.eliminate_zeros()
+                A_add.sort_indices()
+                b_add = np.asarray(mip.b, np.float64)[old:]
+                h.addRows(
+                    A_add.shape[0], np.full(b_add.size, -np.inf), b_add, A_add.nnz,
+                    A_add.indptr[:-1].astype(np.int32), A_add.indices.astype(np.int32), A_add.data,
+                )
+                worker_state["highs_rows"] = m
+            return h
+
+        highs = None
+        if not solved_native:
+            import highspy
+
+            MS = highspy.HighsModelStatus
+            highs = get_highs()
+            highs.changeColsBounds(n, cols, lower, upper)
+            if node_basis is not None:
+                hb = _to_highs_basis(node_basis)
+                if node.lean_rows is not None and node.lean_rows < m:
+                    wider = highspy.HighsBasis()
+                    wider.col_status = list(hb.col_status)
+                    wider.row_status = list(hb.row_status) + [
+                        highspy.HighsBasisStatus.kBasic
+                    ] * (m - node.lean_rows)
+                    wider.valid = True
+                    hb = wider
+                highs.setBasis(hb)
+            hstatus = None
+            for attempt in range(2):
+                left = self.seconds_left()
+                limit = self.lean_node_seconds * 4.0**node.lean_timeouts
+                if left is not None:
+                    limit = min(left, limit)
+                highs.setOptionValue("time_limit", highs.getRunTime() + max(limit, 1e-3))
+                started = time.perf_counter()
+                _run_highs(highs)
+                seconds = time.perf_counter() - started
+                hstatus = highs.getModelStatus()
+                with lock:
+                    stats["lps"] += 1
+                    stats["lp_seconds"] += seconds
+                    stats["pivots"] += highs.getInfo().simplex_iteration_count
+                if hstatus in (MS.kOptimal, MS.kInfeasible) or self.out_of_time():
+                    break
+                if seconds >= 0.95 * limit:
+                    break  # ran out of its time: below, not a restart from scratch
+                highs.clearSolver()  # once more, from scratch
+            if hstatus == MS.kInfeasible:
+                status_str = "infeasible"
+            elif hstatus == MS.kOptimal:
+                status_str = "optimal"
+                x = np.asarray(highs.getSolution().col_value, np.float64)
+                value = float(highs.getInfo().objective_function_value)
+                hb_out = highs.getBasis()
+                basis = _to_native_basis(hb_out) if session is not None else hb_out
+                y_eq, y_ineq = _jaddle_duals(highs, mip)
+            else:
+                status_str = "time_limit" if seconds >= 0.95 * limit else "failed"
+                basis = highs.getBasis()
+
+        if status_str == "infeasible":
             with lock:
                 self.nodes += 1
                 stats["nodes"] += 1
+                stats["leaves"] += 1
                 stats["infeasible"] += 1
+                if farkas_terms is not None:
+                    self.learn(farkas_terms, lower, upper, kind="farkas")
+                self.bump_conflict(lower, upper)
+                self.record_cutoff(node.branch)
                 floor = self.cutoff_bound()
                 self.close(max(node.bound, floor), proven=max(node.proven, floor))
-            return
-        if status != MS.kOptimal:
+            return None
+        if status_str != "optimal":
             with lock:
                 if self.out_of_time():
                     self.push(node)  # unsolved: it keeps the bound
-                    return
+                    return None
                 if seconds >= 0.95 * limit and node.lean_timeouts < 3:
                     # The LP needed longer than the node limit (the root's,
                     # over 100k columns, can): closing it as failed ended the
                     # search at one node. Queue it again with 4x the time,
                     # from where the simplex stopped.
                     node.lean_timeouts += 1
-                    node.lean_basis = highs.getBasis()
-                    node.lean_rows = m
+                    node.lean_basis = basis if rows["epoch"] == self.lean_epoch else None
+                    node.lean_rows = m if node.lean_basis is not None else None
+                    node.lean_epoch = self.lean_epoch
                     stats["timeouts"] = stats.get("timeouts", 0) + 1
                     self.push(node)
-                    return
+                    return None
                 # Closed without a proof: the status says so.
                 stats["failed"] += 1
+                stats["leaves"] += 1
                 self.unresolved_nodes += 1
                 self.unresolved_floor = min(self.unresolved_floor, node.bound)
                 self.close(node.bound, proven=node.proven)
-            return
-        x = np.asarray(highs.getSolution().col_value, np.float64)
-        value = float(highs.getInfo().objective_function_value)
-        basis = highs.getBasis()
-        y_eq, y_ineq = _jaddle_duals(highs, mip)
+            return None
         out = _exact_side_bound(
             mip, A_T, y_eq, y_ineq, lower, upper, self.is_int, self.reduced_cost_tol
         )
@@ -27117,9 +27849,35 @@ class _BranchAndBound:
         xi = x[self.is_int]
         fractional = np.zeros(n, dtype=bool)
         fractional[self.is_int] = np.abs(xi - np.round(xi)) > self.int_tol
+        active_cuts = (
+            np.flatnonzero(y_ineq[self.lean_base_ineq :] > 1e-9)
+            if y_ineq.size > self.lean_base_ineq
+            else None
+        )
+        # Pre-compute Lagrangian terms outside ``lock`` when needed for cutoff
+        # conflict learning or local reduced-cost fixing.
+        node_terms = None
+        if rigorous and np.isfinite(cutoff) and (
+            raw >= cutoff - 1e-6 or (self.conflicts is not None or self.propagator is not None)
+        ):
+            y_full = np.concatenate([y_eq, y_ineq])
+            node_terms = lagrangian_terms(mip.c, mip.A, mip.b, mip.n_eq, y_full, A_T=A_T)
+        want_gmi = None
+        rc_pruned = False
         with lock:
             self.nodes += 1
             stats["nodes"] += 1
+            if (
+                active_cuts is not None
+                and active_cuts.size > 0
+                and rows["epoch"] == self.lean_epoch
+            ):
+                rid = self.lean_cut_round_id
+                act_buf = self.lean_cut_active_round
+                cap = len(act_buf)
+                for k in active_cuts.tolist():
+                    if k < cap:
+                        act_buf[k] = rid
             bound = max(self.round_bound(raw), node.bound)
             if rigorous and np.isfinite(raw):
                 node.proven = max(node.proven, self.round_bound(raw))
@@ -27132,15 +27890,21 @@ class _BranchAndBound:
             self.recent_points.append(x)  # RINS's next centre
             cutoff = self.cutoff()
             if bound >= cutoff:
+                stats["leaves"] += 1
+                if rigorous and node_terms is not None:
+                    self.learn(node_terms, lower, upper, kind="objective")
+                self.bump_conflict(lower, upper)
+                self.record_cutoff(node.branch)
                 self.close(bound, rigorous, node.proven)
-                return
+                return None
             if not fractional.any():
+                stats["leaves"] += 1
                 if not self.try_incumbent(x, "T", None):
                     # Integral, but off the rows' tolerance: unproven.
                     self.unresolved_nodes += 1
                     self.unresolved_floor = min(self.unresolved_floor, bound)
                 self.close(bound, rigorous, node.proven)
-                return
+                return None
             points = self.lean_cut_points
             if points is not None:
                 # A vertex for the next tree cut round (``lean_cuts``): it
@@ -27149,39 +27913,156 @@ class _BranchAndBound:
                 if len(points) > 8 * self.tree_cut_points:
                     points.sort(key=lambda point: point[0])
                     del points[self.tree_cut_points :]
+                # Extract fast globally-valid Rust GMI cuts from the hot LU on
+                # low-bound nodes (outside ``lock``, before strong branching).
+                if solved_native and session is not None and self.lean_gmi_cuts is not None:
+                    gmi_buf = self.lean_gmi_cuts
+                    if (
+                        len(gmi_buf) < 2 * self.tree_cut_points
+                        or bound <= max(item[0] for item in gmi_buf)
+                    ):
+                        want_gmi = (self.root_lower.copy(), self.root_upper.copy())
+                if self.nodes - self.last_refresh_nodes >= self.tree_cut_every:
+                    self.lean_cut_due.set()
             request = (
                 self.is_int, self.int_tol, pc_sum, pc_count,
                 self.exact_strong_candidates, self.lean_iteration_cap(),
                 self.reliability_threshold,
             )
             objective_bound = cutoff if self.exact_strong_cutoff else None
-        # Strong branching on this node's solved LP (``highs`` keeps it).
+
+        # Local reduced-cost fixing + incremental Rust propagation (outside lock).
+        if rigorous and node_terms is not None and np.isfinite(cutoff) and raw < cutoff:
+            rc_lo, rc_up, rc_changed = reduced_cost_tightening(
+                node_terms[1], raw, cutoff, lower, upper, self.is_int
+            )
+            if rc_changed:
+                moved = np.flatnonzero((rc_lo > lower) | (rc_up < upper))
+                lower, upper = rc_lo, rc_up
+                if self.propagator is not None:
+                    lower, upper, rc_pruned = self.propagator.propagate_changed(
+                        lower, upper, moved
+                    )
+                with lock:
+                    stats["rc_fixings"] += int(moved.size)
+                    if rc_pruned:
+                        stats["leaves"] += 1
+                        stats["prop_infeasible"] += 1
+                        if node_terms is not None:
+                            self.learn(node_terms, lower, upper, kind="objective")
+                        self.bump_conflict(lower, upper)
+                        self.record_cutoff(node.branch)
+                        floor = max(bound, self.cutoff_bound())
+                        self.close(floor, True, max(node.proven, floor))
+                        return None
+                if not np.any(fractional & (lower < upper)):
+                    # Local RC fixing settled every fractional integer: plunge
+                    # immediately into the tightened box!
+                    with lock:
+                        child = _Node(
+                            bound, node.depth, self.compress(lower, upper), None,
+                            node.branch, proven=node.proven,
+                        )
+                        hot_next = solved_native and rows["epoch"] == self.lean_epoch
+                        if rows["epoch"] == self.lean_epoch:
+                            child.lean_basis, child.lean_rows, child.lean_epoch = (
+                                basis, m, self.lean_epoch,
+                            )
+                        self.lean_active[id(child)] = child
+                        stats["plunges"] += 1
+                    return child, plunge_left, hot_next
+        # Globally-valid Rust simplex-tableau GMI cuts (read-only BTRAN on
+        # the already-factored LU, microseconds per node).
+        if want_gmi is not None:
+            rlo, rup = want_gmi
+            gmi_nnz_cap = max(self.tree_cut_max_nnz, min(n, max(128, n // 4)))
+            gmi_raw = session.gomory_cuts(
+                rlo,
+                rup,
+                self.is_int,
+                max_cuts=min(32, max(8, self.max_tree_cuts_per_round // 2)),
+                max_nnz=gmi_nnz_cap,
+                min_efficacy=_CUT_POOL_MIN_EFFICACY,
+            )
+            if gmi_raw:
+                gmi_entries = [
+                    ("gomory", idx, coef, float(rhs), float(eff))
+                    for idx, coef, rhs, eff in gmi_raw
+                ]
+                with lock:
+                    gmi_buf = self.lean_gmi_cuts
+                    if gmi_buf is not None:
+                        gmi_buf.append((bound, gmi_entries))
+                        if len(gmi_buf) > 4 * self.tree_cut_points:
+                            gmi_buf.sort(key=lambda item: item[0])
+                            del gmi_buf[2 * self.tree_cut_points :]
+                        if self.nodes - self.last_refresh_nodes >= self.tree_cut_every:
+                            self.lean_cut_due.set()
+        # Strong branching on this node's solved LP (reuses hot LU + DSE in Rust).
         bases = {}
+        side_bounds = {}
         started = time.perf_counter()
-        sides = _exact_strong(
-            highs, mip, lower, upper, x, request, bases=bases,
-            deadline=self.deadline, lookahead=self.exact_strong_lookahead or None,
-            objective_bound=objective_bound,
-        )
+        native_res = None
+        if session is not None:
+            native_res = _native_strong(
+                session,
+                lower,
+                upper,
+                x,
+                request,
+                bases=bases,
+                deadline=self.deadline,
+                lookahead=self.exact_strong_lookahead or None,
+                objective_bound=objective_bound,
+                basis=None if solved_native else basis,
+                compute_bounds=True,
+                rc_tol=self.reduced_cost_tol,
+            )
+            if native_res is not None and not solved_native:
+                worker_state["has_basis"] = True
+        strong_farkas = []
+        if native_res is not None:
+            sides, side_bounds = native_res
+            if self.conflicts is not None:
+                strong_farkas = session.take_strong_farkas()
+        else:
+            if highs is None:
+                highs = get_highs()
+                highs.changeColsBounds(n, cols, lower, upper)
+                if basis is not None:
+                    highs.setBasis(_to_highs_basis(basis))
+            sides = _exact_strong(
+                highs, mip, lower, upper, x, request, bases=bases,
+                deadline=self.deadline, lookahead=self.exact_strong_lookahead or None,
+                objective_bound=objective_bound,
+            )
         strong = {}
+        strong_obj_proofs = []
         observations = []
         for var, down, side_status, sx, sy_eq, sy_ineq in sides:
-            lo, up = lower.copy(), upper.copy()
-            if down:
-                up[var] = math.floor(x[var])
-            else:
-                lo[var] = math.ceil(x[var])
             if side_status == "infeasible":
                 strong.setdefault(var, {})[down] = (np.inf, True, None)
                 continue
             if side_status not in ("optimal", "partial"):
                 continue
-            out = _exact_side_bound(
-                mip, A_T, sy_eq, sy_ineq, lo, up, self.is_int, self.reduced_cost_tol
-            )
+            out = side_bounds.get((var, down))
+            if out is None:
+                lo, up = lower.copy(), upper.copy()
+                if down:
+                    up[var] = math.floor(x[var])
+                else:
+                    lo[var] = math.ceil(x[var])
+                out = _exact_side_bound(
+                    mip, A_T, sy_eq, sy_ineq, lo, up, self.is_int, self.reduced_cost_tol
+                )
             if out is None or not np.isfinite(out[0]):
                 continue
             strong.setdefault(var, {})[down] = (out[0], out[1], bases.get((var, down)))
+            if out[1] and out[0] >= cutoff and self.conflicts is not None:
+                y_s = np.concatenate([sy_eq, sy_ineq])
+                strong_obj_proofs.append(
+                    (var, down, lagrangian_terms(mip.c, mip.A, mip.b, mip.n_eq, y_s, A_T=A_T))
+                )
             if side_status == "optimal":
                 distance = x[var] - math.floor(x[var]) if down else math.ceil(x[var]) - x[var]
                 gain = max(float(mip.c @ sx) - value, 0.0) / distance
@@ -27193,6 +28074,24 @@ class _BranchAndBound:
             for side, var, gain in observations:
                 pc_sum[side, var] += gain
                 pc_count[side, var] += 1
+            # Learn Farkas & objective conflicts from closed strong-branching sides.
+            if self.conflicts is not None:
+                for svar, sdown, fc, fr in strong_farkas:
+                    slo, sup = lower.copy(), upper.copy()
+                    if sdown:
+                        sup[svar] = math.floor(x[svar])
+                    else:
+                        slo[svar] = math.ceil(x[svar])
+                    self.learn((fc, fr), slo, sup, kind="farkas")
+                    self.bump_conflict(slo, sup)
+                for svar, sdown, sterms in strong_obj_proofs:
+                    slo, sup = lower.copy(), upper.copy()
+                    if sdown:
+                        sup[svar] = math.floor(x[svar])
+                    else:
+                        slo[svar] = math.ceil(x[svar])
+                    self.learn(sterms, slo, sup, kind="objective")
+                    self.bump_conflict(slo, sup)
             cutoff = self.cutoff()
             # A strong side at the cutoff: its variable takes the other
             # side in both children (the side's region is closed here).
@@ -27208,15 +28107,21 @@ class _BranchAndBound:
                     else:
                         upper[var] = min(upper[var], math.floor(x[var]))
             if np.any(lower > upper):
-                return  # both sides closed
+                stats["leaves"] += 1
+                self.bump_conflict(lower, upper)
+                self.record_cutoff(node.branch)
+                return None  # both sides closed
             candidates = np.flatnonzero(fractional & (lower < upper))
             if candidates.size == 0:
-                # Strong branching fixed every fractional integer: the
-                # node again, over the fixed box.
+                # Strong branching fixed every fractional integer: plunge
+                # directly into the fixed box!
                 child = _Node(bound, node.depth, self.compress(lower, upper), None, node.branch, proven=node.proven)
-                child.lean_basis, child.lean_rows = basis, m
-                self.push(child)
-                return
+                hot_next = solved_native and rows["epoch"] == self.lean_epoch
+                if rows["epoch"] == self.lean_epoch:
+                    child.lean_basis, child.lean_rows, child.lean_epoch = basis, m, self.lean_epoch
+                self.lean_active[id(child)] = child
+                stats["plunges"] += 1
+                return child, plunge_left, hot_next
             est_down, est_up = _pseudocost_estimates(pc_sum, pc_count, x, candidates)
             gains_down = np.maximum(est_down, 0.0)
             gains_up = np.maximum(est_up, 0.0)
@@ -27225,9 +28130,27 @@ class _BranchAndBound:
                 if both is not None and len(both) == 2:
                     gains_down[i] = both[True][0] - bound
                     gains_up[i] = both[False][0] - bound
-            score = np.maximum(gains_down, 1e-6) * np.maximum(gains_up, 1e-6)
-            var = int(candidates[int(np.argmax(score))])
+            prod = np.maximum(gains_down, 1e-6) * np.maximum(gains_up, 1e-6)
+            score = self.branching_scores(candidates, prod)
+            best_i = int(np.argmax(score))
+            var = int(candidates[best_i])
+            est_rest = float(np.minimum(gains_down, gains_up).sum()) - float(
+                min(gains_down[best_i], gains_up[best_i])
+            )
+            est_rest = max(est_rest, 0.0)
+            if self.conflicts is not None:
+                self.conflicts.set_cutoff(self.proof_cutoff())
+                cprop, cver = self.conflicts.propagator_snapshot()
+            else:
+                cprop, cver = None, 0
+
+        # Child incremental Rust propagation + lock-free conflict propagation (outside lock).
+        prop = self.propagator
         children = []
+        prop_infs = []
+        conflict_inf_count = 0
+        conflict_used_boxes = []
+        inferences_by_side = [0, 0]
         for down in (True, False):
             lo, up = lower.copy(), upper.copy()
             if down:
@@ -27236,15 +28159,57 @@ class _BranchAndBound:
                 lo[var] = max(lo[var], math.ceil(x[var]))
             if lo[var] > up[var]:
                 continue
-            if _LEAN_PROPAGATE and self.propagator is not None:
-                lo, up, infeasible = self.propagator(lo, up)
+            lo0, up0 = lo, up
+            infeasible = False
+            if prop is not None:
+                lo, up, infeasible = prop.propagate_changed(lo, up, [var])
                 if infeasible:
-                    with lock:
-                        stats["infeasible"] += 1
+                    prop_infs.append((down, lo0, up0))
                     continue
+            if cprop is not None:
+                clo, cup, cinf = cprop(lo, up, max_passes=2)
+                if cinf:
+                    conflict_inf_count += 1
+                    conflict_used_boxes.append((lo, up))
+                    continue
+                moved = np.flatnonzero((clo > lo) | (cup < up))
+                if moved.size:
+                    conflict_used_boxes.append((lo, up))
+                    lo, up = clo, cup
+                    if prop is not None:
+                        lo, up, infeasible = prop.propagate_changed(lo, up, moved)
+                        if infeasible:
+                            conflict_inf_count += 1
+                            continue
+            inferences = int(np.count_nonzero((lo > lo0) | (up < up0)))
+            inferences_by_side[0 if down else 1] = inferences
             children.append((down, lo, up))
+
         with lock:
+            self.branch_children[0, var] += 1
+            self.branch_children[1, var] += 1
+            for side in (0, 1):
+                self.inference_sum[side, var] += inferences_by_side[side]
+                self.inference_count[side, var] += 1
+            if conflict_used_boxes and self.conflicts is not None and self.conflicts.version == cver:
+                for blo, bup in conflict_used_boxes:
+                    self.conflicts._credit(blo, bup)
+            if prop_infs:
+                stats["prop_infeasible"] += len(prop_infs)
+                stats["infeasible"] += len(prop_infs)
+                stats["leaves"] += len(prop_infs)
+                for pdown, plo, pup in prop_infs:
+                    self.record_cutoff((var, pdown, 1.0, value))
+                    self.bump_conflict(plo, pup)
+                    self.learn_nogood(plo, pup)
+            if conflict_inf_count:
+                stats["conflict_pruned"] += conflict_inf_count
+                stats["infeasible"] += conflict_inf_count
+                stats["leaves"] += conflict_inf_count
+                self.conflict_pruned += conflict_inf_count
+                self.bump_conflict(lower, upper)
             cutoff = self.cutoff()
+            live = []  # (down, child, side_basis)
             for down, lo, up in children:
                 side_bound, side_rigorous, side_basis = strong.get(var, {}).get(
                     down, (bound, rigorous, None)
@@ -27254,6 +28219,8 @@ class _BranchAndBound:
                 if side_rigorous and np.isfinite(side_bound):
                     child_proven = max(child_proven, self.round_bound(side_bound))
                 if child_bound >= cutoff:
+                    stats["leaves"] += 1
+                    self.record_cutoff((var, down, 1.0, value))
                     self.close(child_bound, side_rigorous, child_proven)
                     continue
                 distance = x[var] - math.floor(x[var]) if down else math.ceil(x[var]) - x[var]
@@ -27261,9 +28228,65 @@ class _BranchAndBound:
                     child_bound, node.depth + 1, self.compress(lo, up), None,
                     (var, down, distance, value), proven=child_proven,
                 )
-                child.lean_basis = basis if side_basis is None else side_basis
-                child.lean_rows = m
+                child.estimate = child_bound + est_rest
+                if rows["epoch"] == self.lean_epoch:
+                    child.lean_basis = basis if side_basis is None else side_basis
+                    child.lean_rows = m
+                    child.lean_epoch = self.lean_epoch
+                live.append((down, child, side_basis))
+
+            if not live:
+                return None
+
+            # Pick preferred child to plunge into (last element of ``live``).
+            if len(live) == 2:
+                frac_v = x[var] - math.floor(x[var])
+                pref_down = frac_v <= 0.5
+                if self.plunge_child == "rounding":
+                    want_second = live[1][0] == pref_down
+                elif self.plunge_child == "estimate":
+                    want_second = (live[1][1].estimate, live[1][1].bound) <= (
+                        live[0][1].estimate, live[0][1].bound
+                    )
+                else:
+                    # "score": lower bound first, ties broken by closer rounding.
+                    want_second = (
+                        live[1][1].bound, 0 if live[1][0] == pref_down else 1
+                    ) <= (
+                        live[0][1].bound, 0 if live[0][0] == pref_down else 1
+                    )
+                if not want_second:
+                    live[0], live[1] = live[1], live[0]
+
+            if len(live) == 1:
+                # Single surviving child: always plunge directly (zero heap push,
+                # preserves hot LU when no separate side basis was computed).
+                _, pref, pref_sb = live[0]
+                self.lean_active[id(pref)] = pref
+                stats["plunges"] += 1
+                pref_hot = (
+                    pref_sb is None
+                    and solved_native
+                    and rows["epoch"] == self.lean_epoch
+                )
+                return pref, plunge_left, pref_hot
+
+            if plunge_left > 0:
+                _, sib, _ = live[0]
+                _, pref, pref_sb = live[1]
+                self.push(sib)
+                self.lean_active[id(pref)] = pref
+                stats["plunges"] += 1
+                pref_hot = (
+                    pref_sb is None
+                    and solved_native
+                    and rows["epoch"] == self.lean_epoch
+                )
+                return pref, plunge_left - 1, pref_hot
+
+            for _, child, _ in live:
                 self.push(child)
+            return None
 
 
 def solve(
