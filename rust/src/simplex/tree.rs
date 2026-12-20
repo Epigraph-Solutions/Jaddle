@@ -180,13 +180,20 @@ pub fn strong_branch(
     }
 
     if let Some(b) = basis {
-        let ok = solver.load_basis(b, lower, upper, chosen.len() >= 4)?;
+        // Only pay m BTRANs for exact DSE when loading a fresh root/large
+        // strong-branching basis (16+ candidates); tree nodes already reuse
+        // warm DSE weights from solve_node!
+        let ok = solver.load_basis(b, lower, upper, chosen.len() >= 16)?;
         if !ok {
             return Ok((Vec::new(), 0));
         }
+    } else if !solver.update_bounds_in_place(lower, upper)? {
+        return Ok((Vec::new(), 0));
     }
 
-    let snap = solver.snapshot(chosen.len() >= 4)?;
+    // Never recompute m BTRANs on tree strong branching when solver already
+    // holds warm DSE weights from solving the parent node LP.
+    let snap = solver.snapshot(false)?;
     let node_value = snap.obj_value();
     let deadline = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
     let looking = lookahead.is_some();
@@ -246,7 +253,10 @@ pub fn strong_branch(
                 obj_cutoff: objective_bound,
                 exact_cutoff: exact_cut,
                 allow_refactor: true,
-                strict_optimal: true,
+                // Skip full O(nnz) primal residual re-check inside strong
+                // branching: exact_side_bound rigorously certifies any cutoff
+                // fixing or winning child bound.
+                strict_optimal: false,
             };
             let res = solver.solve(&opts, is_int);
             total_pivots += res.pivots;

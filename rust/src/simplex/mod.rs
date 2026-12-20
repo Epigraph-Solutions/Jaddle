@@ -4,6 +4,7 @@
 pub mod dual;
 pub mod lu;
 pub mod matrix;
+pub mod plunge;
 pub mod tree;
 
 use std::sync::Arc;
@@ -11,10 +12,12 @@ use std::sync::Arc;
 use numpy::PyArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 
 use crate::common::*;
 use dual::{CompactBasis, SimplexSolver};
 use matrix::TreeLp;
+use plunge::{PlungeChild, PlungeConfig, PropEngine};
 
 /// Immutable shared LP matrix (`Arc<TreeLp>`), safe to share across worker
 /// threads with zero matrix copies.
@@ -178,6 +181,7 @@ impl PyBasis {
 #[pyclass(name = "SimplexSession")]
 pub struct PySimplexSession {
     solver: SimplexSolver,
+    prop: PropEngine,
     last_strong_farkas: Vec<(usize, bool, f64, Vec<f64>)>,
 }
 
@@ -196,14 +200,18 @@ type StrongSideTuple<'py> = (
 impl PySimplexSession {
     #[new]
     fn new(lp: &PyTreeLp) -> Self {
+        let m = lp.inner.m;
         PySimplexSession {
             solver: SimplexSolver::new(Arc::clone(&lp.inner)),
+            prop: PropEngine::new(m),
             last_strong_farkas: Vec::new(),
         }
     }
 
     fn set_lp(&mut self, lp: &PyTreeLp) {
+        let m = lp.inner.m;
         self.solver.set_lp(Arc::clone(&lp.inner));
+        self.prop.resize(m);
         self.last_strong_farkas.clear();
     }
 
@@ -399,6 +407,324 @@ impl PySimplexSession {
             py_cuts.push((out(py, idx), out(py, coef), rhs, eff));
         }
         Ok(py_cuts)
+    }
+
+    /// Execute up to `max_steps` consecutive lean-tree plunge nodes completely
+    /// inside GIL-released Rust (solve_node -> fused exact_side_bound + RC fix
+    /// -> lazy incremental propagation -> warm-DSE strong branching -> hybrid
+    /// branching -> child propagation -> plunge). Returns a Python dict of
+    /// batched stats, closed leaves, siblings, continuation/fallback, proofs,
+    /// and cut candidates.
+    #[pyo3(signature = (
+        lower,
+        upper,
+        bound,
+        proven,
+        depth,
+        branch,
+        basis,
+        hot_start,
+        is_int,
+        root_lower,
+        root_upper,
+        pc_sum_down,
+        pc_sum_up,
+        pc_cnt_down,
+        pc_cnt_up,
+        conflict_score,
+        branch_cutoffs_down,
+        branch_cutoffs_up,
+        branch_children_down,
+        branch_children_up,
+        inference_sum_down,
+        inference_sum_up,
+        inference_cnt_down,
+        inference_cnt_up,
+        cutoff,
+        cutoff_bound,
+        objective_step,
+        int_tol,
+        roundoff,
+        rc_tol,
+        prop_tol,
+        base_ineq,
+        max_steps,
+        strong_candidates,
+        strong_iters,
+        reliable,
+        strong_lookahead,
+        strong_cutoff,
+        plunge_child_mode,
+        do_propagate,
+        do_conflicts,
+        want_cuts,
+        gmi_max_nnz,
+        gmi_max_cuts,
+        gmi_min_eff,
+        node_seconds,
+        total_seconds
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn run_plunge<'py>(
+        &mut self,
+        py: Python<'py>,
+        lower: &Bound<'py, PyAny>,
+        upper: &Bound<'py, PyAny>,
+        bound: f64,
+        proven: f64,
+        depth: usize,
+        branch: Option<(usize, bool, f64, f64)>,
+        basis: Option<&PyBasis>,
+        hot_start: bool,
+        is_int: &Bound<'py, PyAny>,
+        root_lower: &Bound<'py, PyAny>,
+        root_upper: &Bound<'py, PyAny>,
+        pc_sum_down: &Bound<'py, PyAny>,
+        pc_sum_up: &Bound<'py, PyAny>,
+        pc_cnt_down: &Bound<'py, PyAny>,
+        pc_cnt_up: &Bound<'py, PyAny>,
+        conflict_score: &Bound<'py, PyAny>,
+        branch_cutoffs_down: &Bound<'py, PyAny>,
+        branch_cutoffs_up: &Bound<'py, PyAny>,
+        branch_children_down: &Bound<'py, PyAny>,
+        branch_children_up: &Bound<'py, PyAny>,
+        inference_sum_down: &Bound<'py, PyAny>,
+        inference_sum_up: &Bound<'py, PyAny>,
+        inference_cnt_down: &Bound<'py, PyAny>,
+        inference_cnt_up: &Bound<'py, PyAny>,
+        cutoff: f64,
+        cutoff_bound: f64,
+        objective_step: f64,
+        int_tol: f64,
+        roundoff: f64,
+        rc_tol: f64,
+        prop_tol: f64,
+        base_ineq: usize,
+        max_steps: usize,
+        strong_candidates: usize,
+        strong_iters: usize,
+        reliable: usize,
+        strong_lookahead: usize,
+        strong_cutoff: bool,
+        plunge_child_mode: u8,
+        do_propagate: bool,
+        do_conflicts: bool,
+        want_cuts: bool,
+        gmi_max_nnz: usize,
+        gmi_max_cuts: usize,
+        gmi_min_eff: f64,
+        node_seconds: f64,
+        total_seconds: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let (lo, up, ii, rlo, rup) = (
+            f64s(lower)?,
+            f64s(upper)?,
+            bools(is_int)?,
+            f64s(root_lower)?,
+            f64s(root_upper)?,
+        );
+        let (psd, psu, pcd, pcu) = (
+            f64s(pc_sum_down)?,
+            f64s(pc_sum_up)?,
+            f64s(pc_cnt_down)?,
+            f64s(pc_cnt_up)?,
+        );
+        let (cs, bcd, bcu, bchd, bchu) = (
+            f64s(conflict_score)?,
+            f64s(branch_cutoffs_down)?,
+            f64s(branch_cutoffs_up)?,
+            f64s(branch_children_down)?,
+            f64s(branch_children_up)?,
+        );
+        let (isd, isu, icd, icu) = (
+            f64s(inference_sum_down)?,
+            f64s(inference_sum_up)?,
+            f64s(inference_cnt_down)?,
+            f64s(inference_cnt_up)?,
+        );
+        let (lo_s, up_s, ii_s, rlo_s, rup_s) =
+            (slice(&lo), slice(&up), slice(&ii), slice(&rlo), slice(&rup));
+        let (psd_s, psu_s, pcd_s, pcu_s) =
+            (slice(&psd), slice(&psu), slice(&pcd), slice(&pcu));
+        let (cs_s, bcd_s, bcu_s, bchd_s, bchu_s) =
+            (slice(&cs), slice(&bcd), slice(&bcu), slice(&bchd), slice(&bchu));
+        let (isd_s, isu_s, icd_s, icu_s) =
+            (slice(&isd), slice(&isu), slice(&icd), slice(&icu));
+        let b_clone = basis.map(|b| b.inner.clone());
+
+        let res = py.detach(|| {
+            let cfg = PlungeConfig {
+                is_int: ii_s,
+                root_lower: rlo_s,
+                root_upper: rup_s,
+                pc_sum_down: psd_s,
+                pc_sum_up: psu_s,
+                pc_cnt_down: pcd_s,
+                pc_cnt_up: pcu_s,
+                conflict_score: cs_s,
+                branch_cutoffs_down: bcd_s,
+                branch_cutoffs_up: bcu_s,
+                branch_children_down: bchd_s,
+                branch_children_up: bchu_s,
+                inference_sum_down: isd_s,
+                inference_sum_up: isu_s,
+                inference_cnt_down: icd_s,
+                inference_cnt_up: icu_s,
+                cutoff,
+                cutoff_bound,
+                objective_step,
+                int_tol,
+                roundoff,
+                rc_tol,
+                prop_tol,
+                base_ineq,
+                max_steps,
+                strong_candidates,
+                strong_iters,
+                reliable,
+                strong_lookahead,
+                strong_cutoff,
+                plunge_child_mode,
+                do_propagate,
+                do_conflicts,
+                want_cuts,
+                gmi_max_nnz,
+                gmi_max_cuts,
+                gmi_min_eff,
+                node_seconds,
+                total_seconds,
+            };
+            plunge::run_plunge(
+                &mut self.solver,
+                &mut self.prop,
+                lo_s,
+                up_s,
+                bound,
+                proven,
+                depth,
+                branch,
+                b_clone,
+                hot_start,
+                &cfg,
+            )
+        });
+
+        let pack_child = |c: PlungeChild| -> PyResult<Py<PyAny>> {
+            let pb = match c.basis {
+                Some(b) => Some(Py::new(py, PyBasis { inner: b })?),
+                None => None,
+            };
+            let tup = (
+                out(py, c.lower),
+                out(py, c.upper),
+                c.bound,
+                c.proven,
+                c.estimate,
+                c.depth,
+                c.branch,
+                pb,
+            );
+            Ok(tup.into_pyobject(py)?.into_any().unbind())
+        };
+
+        let d = PyDict::new(py);
+        d.set_item("nodes", res.nodes)?;
+        d.set_item("leaves", res.leaves)?;
+        d.set_item("plunges", res.plunges)?;
+        d.set_item("lps", res.lps)?;
+        d.set_item("lp_seconds", res.lp_seconds)?;
+        d.set_item("pivots", res.pivots)?;
+        d.set_item("strong_lps", res.strong_lps)?;
+        d.set_item("strong_seconds", res.strong_seconds)?;
+        d.set_item("infeasible", res.infeasible)?;
+        d.set_item("prop_infeasible", res.prop_infeasible)?;
+        d.set_item("rc_fixings", res.rc_fixings)?;
+        d.set_item("fixings", res.fixings)?;
+        d.set_item("closed_leaves", res.closed_leaves)?;
+        match res.incumbent {
+            Some((xv, b, rig, prov)) => d.set_item("incumbent", (out(py, xv), b, rig, prov))?,
+            None => d.set_item("incumbent", py.None())?,
+        }
+        let mut py_sibs = Vec::with_capacity(res.siblings.len());
+        for s in res.siblings {
+            py_sibs.push(pack_child(s)?);
+        }
+        d.set_item("siblings", py_sibs)?;
+        match res.continuation {
+            Some((c, hot)) => d.set_item("continuation", (pack_child(c)?, hot))?,
+            None => d.set_item("continuation", py.None())?,
+        }
+        match res.fallback {
+            Some(fb) => {
+                let pb = match fb.basis {
+                    Some(b) => Some(Py::new(py, PyBasis { inner: b })?),
+                    None => None,
+                };
+                d.set_item(
+                    "fallback",
+                    (
+                        out(py, fb.lower),
+                        out(py, fb.upper),
+                        fb.bound,
+                        fb.proven,
+                        fb.depth,
+                        fb.branch,
+                        pb,
+                        fb.is_timeout,
+                        fb.lp_seconds,
+                    ),
+                )?;
+            }
+            None => d.set_item("fallback", py.None())?,
+        }
+        match res.last_x {
+            Some(xv) => d.set_item("last_x", out(py, xv))?,
+            None => d.set_item("last_x", py.None())?,
+        }
+        d.set_item("pc_obs", res.pc_obs)?;
+        d.set_item("branch_stats", res.branch_stats)?;
+
+        let mut py_farkas = Vec::with_capacity(res.farkas_proofs.len());
+        for (flo, fup, fc, fr) in res.farkas_proofs {
+            py_farkas.push((out(py, flo), out(py, fup), fc, out(py, fr)));
+        }
+        d.set_item("farkas_proofs", py_farkas)?;
+
+        let mut py_objp = Vec::with_capacity(res.obj_proofs.len());
+        for (olo, oup, oc, or) in res.obj_proofs {
+            py_objp.push((out(py, olo), out(py, oup), oc, out(py, or)));
+        }
+        d.set_item("obj_proofs", py_objp)?;
+
+        let mut py_ng = Vec::with_capacity(res.prop_nogoods.len());
+        for (nlo, nup) in res.prop_nogoods {
+            py_ng.push((out(py, nlo), out(py, nup)));
+        }
+        d.set_item("prop_nogoods", py_ng)?;
+
+        let mut py_cb = Vec::with_capacity(res.conflict_boxes.len());
+        for (clo, cup) in res.conflict_boxes {
+            py_cb.push((out(py, clo), out(py, cup)));
+        }
+        d.set_item("conflict_boxes", py_cb)?;
+
+        d.set_item("active_cuts", res.active_cuts)?;
+        let mut py_cp = Vec::with_capacity(res.cut_points.len());
+        for (cb, cx) in res.cut_points {
+            py_cp.push((cb, out(py, cx)));
+        }
+        d.set_item("cut_points", py_cp)?;
+
+        let mut py_gmi = Vec::with_capacity(res.gmi_cuts.len());
+        for (gb, gcuts) in res.gmi_cuts {
+            let mut glist = Vec::with_capacity(gcuts.len());
+            for (gi, gc, gr, ge) in gcuts {
+                glist.push((out(py, gi), out(py, gc), gr, ge));
+            }
+            py_gmi.push((gb, glist));
+        }
+        d.set_item("gmi_cuts", py_gmi)?;
+        Ok(d)
     }
 }
 

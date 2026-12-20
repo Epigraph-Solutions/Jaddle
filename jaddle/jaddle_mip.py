@@ -27273,10 +27273,27 @@ class _BranchAndBound:
                         if self.mip is not rows["mip"]:
                             self._lean_add_rows(session, worker_state, rows, lock)
                             hot_start = False
-                        next_plunge = self._lean_node(
-                            session, worker_state, cols, rows, node, lock,
-                            pc_sum, pc_count, plunge_left, hot_start,
+                        can_rust_plunge = (
+                            session is not None
+                            and (
+                                (hot_start and worker_state["has_basis"])
+                                or (
+                                    node.lean_basis is not None
+                                    and node.lean_epoch == rows["epoch"]
+                                )
+                                or worker_state["has_basis"]
+                            )
                         )
+                        if can_rust_plunge:
+                            next_plunge = self._lean_plunge_batch(
+                                session, worker_state, cols, rows, node, lock,
+                                pc_sum, pc_count, plunge_left, hot_start,
+                            )
+                        else:
+                            next_plunge = self._lean_node(
+                                session, worker_state, cols, rows, node, lock,
+                                pc_sum, pc_count, plunge_left, hot_start,
+                            )
                     finally:
                         with lock:
                             self.lean_active.pop(id(node), None)
@@ -27659,6 +27676,341 @@ class _BranchAndBound:
                 # The LP's rows only: the propagators keep theirs.
                 self.set_mip(self.lean_mip(), rows_only=True)
             self.tree_cut_seconds += time.time() - started
+
+    def _lean_plunge_batch(
+        self, session, worker_state, cols, rows, node, lock, pc_sum, pc_count,
+        plunge_left=0, hot_start=False,
+    ):
+        """Execute up to ``min(plunge_left + 1, 24)`` consecutive lean-tree
+        plunge nodes inside a single GIL-released Rust ``session.run_plunge``
+        call, acquiring ``lock`` only once before and once after the batch.
+        Falls back cleanly to ``_lean_node`` on any numerical/timeout fallback."""
+        mip, stats = rows["mip"], self.lean_stats
+        m = mip.A.shape[0]
+        n = cols.size
+        with lock:
+            cutoff = self.cutoff()
+            if node.bound >= cutoff:
+                stats["leaves"] += 1
+                self.close(node.bound, proven=node.proven)
+                return None
+            lower, upper = self.expand(node.changes)
+            if np.any(lower > upper):
+                stats["leaves"] += 1
+                floor = self.cutoff_bound()
+                self.close(max(node.bound, floor), proven=max(node.proven, floor))
+                return None
+            batch_steps = min(plunge_left + 1, 24)
+            if self.max_nodes is not None:
+                rem = max(1, self.max_nodes - self.nodes)
+                t = max(1, stats["threads"])
+                batch_steps = min(batch_steps, rem if t <= 1 else max(1, (rem + t - 1) // t))
+            cutoff_bound = self.cutoff_bound()
+            obj_step = 0.0 if self.objective_step is None else float(self.objective_step)
+            root_lo = self.root_lower.copy()
+            root_up = self.root_upper.copy()
+            psd = np.ascontiguousarray(pc_sum[0], dtype=np.float64)
+            psu = np.ascontiguousarray(pc_sum[1], dtype=np.float64)
+            pcd = np.ascontiguousarray(pc_count[0], dtype=np.float64)
+            pcu = np.ascontiguousarray(pc_count[1], dtype=np.float64)
+            cscore = np.ascontiguousarray(self.conflict_score, dtype=np.float64)
+            bcd = np.ascontiguousarray(self.branch_cutoffs[0], dtype=np.float64)
+            bcu = np.ascontiguousarray(self.branch_cutoffs[1], dtype=np.float64)
+            bchd = np.ascontiguousarray(self.branch_children[0], dtype=np.float64)
+            bchu = np.ascontiguousarray(self.branch_children[1], dtype=np.float64)
+            isd = np.ascontiguousarray(self.inference_sum[0], dtype=np.float64)
+            isu = np.ascontiguousarray(self.inference_sum[1], dtype=np.float64)
+            icd = np.ascontiguousarray(self.inference_count[0], dtype=np.float64)
+            icu = np.ascontiguousarray(self.inference_count[1], dtype=np.float64)
+            strong_iters = min(int(self.lean_iteration_cap()), 100)
+            strong_look = int(self.exact_strong_lookahead or 0)
+            want_cuts = self.lean_cut_points is not None
+            if self.conflicts is not None:
+                self.conflicts.set_cutoff(self.proof_cutoff())
+                cprop, cver = self.conflicts.propagator_snapshot()
+            else:
+                cprop, cver = None, 0
+
+        # Lock-free conflict propagation on freshly popped nodes from the heap.
+        if cprop is not None and not hot_start:
+            clo, cup, cinf = cprop(lower, upper, max_passes=2)
+            if cinf:
+                with lock:
+                    stats["leaves"] += 1
+                    stats["conflict_pruned"] += 1
+                    stats["infeasible"] += 1
+                    self.conflict_pruned += 1
+                    if self.conflicts is not None and self.conflicts.version == cver:
+                        self.conflicts._credit(lower, upper)
+                    self.bump_conflict(lower, upper)
+                    floor = max(node.bound, self.cutoff_bound())
+                    self.close(floor, True, max(node.proven, floor))
+                return None
+            if np.any((clo > lower) | (cup < upper)):
+                lower, upper = clo, cup
+
+        left = self.seconds_left()
+        node_limit = self.lean_node_seconds * 4.0**node.lean_timeouts
+        total_limit = node_limit * max(batch_steps, 1)
+        if left is not None:
+            node_limit = min(left, node_limit)
+            total_limit = min(left, total_limit)
+
+        use_hot = hot_start and worker_state["has_basis"]
+        nb = None
+        if not use_hot and node.lean_basis is not None and node.lean_epoch == rows["epoch"]:
+            nb = _to_native_basis(node.lean_basis)
+            if nb is not None and node.lean_rows is not None and node.lean_rows < m:
+                nb = nb.widened(m)
+
+        mode_map = {"score": 0, "estimate": 1, "rounding": 2}
+        plunge_mode = mode_map.get(self.plunge_child, 0)
+        gmi_nnz_cap = max(self.tree_cut_max_nnz, min(n, max(128, n // 4)))
+        gmi_max_cuts = min(32, max(8, self.max_tree_cuts_per_round // 2))
+        branch_arg = None
+        if node.branch is not None:
+            bv, bd, bdist, bpval = node.branch
+            if bpval is not None:
+                branch_arg = (int(bv), bool(bd), float(bdist), float(bpval))
+
+        res = session.run_plunge(
+            lower,
+            upper,
+            float(node.bound),
+            float(node.proven),
+            int(node.depth),
+            branch_arg,
+            nb,
+            bool(use_hot),
+            self.is_int,
+            root_lo,
+            root_up,
+            psd,
+            psu,
+            pcd,
+            pcu,
+            cscore,
+            bcd,
+            bcu,
+            bchd,
+            bchu,
+            isd,
+            isu,
+            icd,
+            icu,
+            float(cutoff),
+            float(cutoff_bound),
+            obj_step,
+            float(self.int_tol),
+            float(_EXACT_DUAL_ROUNDOFF),
+            float(self.reduced_cost_tol),
+            float(self.feas_tol),
+            int(self.lean_base_ineq),
+            int(batch_steps),
+            int(self.exact_strong_candidates),
+            int(strong_iters),
+            int(self.reliability_threshold),
+            int(strong_look),
+            bool(self.exact_strong_cutoff),
+            int(plunge_mode),
+            self.propagator is not None,
+            self.conflicts is not None,
+            bool(want_cuts),
+            int(gmi_nnz_cap),
+            int(gmi_max_cuts),
+            float(_CUT_POOL_MIN_EFFICACY),
+            float(max(node_limit, 1e-3)),
+            float(max(total_limit, 1e-3)),
+        )
+
+        if res["lps"] > 0 and res["fallback"] is None:
+            worker_state["has_basis"] = True
+        elif res["nodes"] > 0:
+            worker_state["has_basis"] = True
+
+        # Filter siblings through lock-free conflict propagation before locking.
+        raw_sibs = res["siblings"]
+        kept_sibs = []
+        sib_conflict_pruned = 0
+        conflict_used_boxes = []
+        for sib in raw_sibs:
+            slo, sup = sib[0], sib[1]
+            if cprop is not None:
+                clo, cup, cinf = cprop(slo, sup, max_passes=2)
+                if cinf:
+                    sib_conflict_pruned += 1
+                    conflict_used_boxes.append((slo, sup))
+                    continue
+                if np.any((clo > slo) | (cup < sup)):
+                    conflict_used_boxes.append((slo, sup))
+                    sib = (clo, cup, *sib[2:])
+            kept_sibs.append(sib)
+
+        fb = res["fallback"]
+        cont = res["continuation"]
+
+        with lock:
+            self.nodes += res["nodes"]
+            stats["nodes"] += res["nodes"]
+            stats["leaves"] += res["leaves"] + sib_conflict_pruned
+            stats["plunges"] += res["plunges"]
+            stats["lps"] += res["lps"]
+            stats["lp_seconds"] += res["lp_seconds"]
+            stats["pivots"] += res["pivots"]
+            stats["strong_lps"] += res["strong_lps"]
+            stats["strong_seconds"] += res["strong_seconds"]
+            stats["infeasible"] += res["infeasible"] + sib_conflict_pruned
+            stats["prop_infeasible"] += res["prop_infeasible"]
+            stats["conflict_pruned"] += sib_conflict_pruned
+            stats["rc_fixings"] += res["rc_fixings"]
+            stats["fixings"] += res["fixings"]
+
+            if sib_conflict_pruned:
+                self.conflict_pruned += sib_conflict_pruned
+            if conflict_used_boxes and self.conflicts is not None and self.conflicts.version == cver:
+                for blo, bup in conflict_used_boxes:
+                    self.conflicts._credit(blo, bup)
+
+            for side, var, gain in res["pc_obs"]:
+                pc_sum[side, var] += gain
+                pc_count[side, var] += 1
+
+            for var, inf_d, inf_u, cut_d, cut_u in res["branch_stats"]:
+                self.branch_children[0, var] += 1
+                self.branch_children[1, var] += 1
+                if inf_d:
+                    self.inference_sum[0, var] += inf_d
+                    self.inference_count[0, var] += 1
+                if inf_u:
+                    self.inference_sum[1, var] += inf_u
+                    self.inference_count[1, var] += 1
+                if cut_d:
+                    self.branch_cutoffs[0, var] += cut_d
+                if cut_u:
+                    self.branch_cutoffs[1, var] += cut_u
+
+            if res["active_cuts"] and rows["epoch"] == self.lean_epoch:
+                rid = self.lean_cut_round_id
+                act_buf = self.lean_cut_active_round
+                cap = len(act_buf)
+                for k in res["active_cuts"]:
+                    if k < cap:
+                        act_buf[k] = rid
+
+            for lb, lrig, lprov in res["closed_leaves"]:
+                self.close(lb, lrig, lprov)
+
+            if res["last_x"] is not None:
+                self.recent_points.append(res["last_x"])
+
+            if self.conflicts is not None:
+                for flo, fup, fc, fr in res["farkas_proofs"]:
+                    self.learn((fc, fr), flo, fup, kind="farkas")
+                for olo, oup, oc, orr in res["obj_proofs"]:
+                    self.learn((oc, orr), olo, oup, kind="objective")
+                for nlo, nup in res["prop_nogoods"]:
+                    self.learn_nogood(nlo, nup)
+                for clo, cup in res["conflict_boxes"]:
+                    self.bump_conflict(clo, cup)
+
+            if self.lean_cut_points is not None:
+                pts = self.lean_cut_points
+                for cb, cx in res["cut_points"]:
+                    pts.append((cb, cx))
+                if len(pts) > 8 * self.tree_cut_points:
+                    pts.sort(key=lambda point: point[0])
+                    del pts[self.tree_cut_points :]
+                gmi_buf = self.lean_gmi_cuts
+                if gmi_buf is not None and res["gmi_cuts"]:
+                    for gb, gcuts in res["gmi_cuts"]:
+                        gmi_entries = [
+                            ("gomory", gi, gc, float(gr), float(ge))
+                            for gi, gc, gr, ge in gcuts
+                        ]
+                        gmi_buf.append((gb, gmi_entries))
+                    if len(gmi_buf) > 4 * self.tree_cut_points:
+                        gmi_buf.sort(key=lambda item: item[0])
+                        del gmi_buf[2 * self.tree_cut_points :]
+                if self.nodes - self.last_refresh_nodes >= self.tree_cut_every:
+                    self.lean_cut_due.set()
+
+            inc = res["incumbent"]
+            if inc is not None:
+                ix, ibound, irig, iprov = inc
+                if not self.try_incumbent(ix, "T", None):
+                    self.unresolved_nodes += 1
+                    self.unresolved_floor = min(self.unresolved_floor, ibound)
+                self.close(ibound, irig, iprov)
+
+            cur_cutoff = self.cutoff()
+            same_epoch = rows["epoch"] == self.lean_epoch
+            for slo, sup, sbnd, sprov, sest, sdepth, sbranch, sbasis in kept_sibs:
+                if sbnd >= cur_cutoff:
+                    self.close(sbnd, True, sprov)
+                    continue
+                child = _Node(
+                    sbnd, sdepth, self.compress(slo, sup), None, sbranch, proven=sprov
+                )
+                child.estimate = sest
+                if same_epoch and sbasis is not None:
+                    child.lean_basis = sbasis
+                    child.lean_rows = m
+                    child.lean_epoch = self.lean_epoch
+                self.push(child)
+
+            if cont is not None and fb is None:
+                (clo, cup, cbnd, cprov, cest, cdepth, cbranch, cbasis), chot = cont
+                if cbnd >= cur_cutoff:
+                    self.close(cbnd, True, cprov)
+                    return None
+                cnode = _Node(
+                    cbnd, cdepth, self.compress(clo, cup), None, cbranch, proven=cprov
+                )
+                cnode.estimate = cest
+                if same_epoch and cbasis is not None:
+                    cnode.lean_basis = cbasis
+                    cnode.lean_rows = m
+                    cnode.lean_epoch = self.lean_epoch
+                new_left = max(0, plunge_left - len(raw_sibs))
+                if new_left > 0 or not raw_sibs:
+                    self.lean_active[id(cnode)] = cnode
+                    return cnode, new_left, (chot and same_epoch)
+                self.push(cnode)
+                return None
+
+        if fb is not None:
+            flo, fup, fbnd, fprov, fdepth, fbranch, fbasis, is_timeout, fb_sec = fb
+            if is_timeout:
+                with lock:
+                    fnode = _Node(
+                        fbnd, fdepth, self.compress(flo, fup), None, fbranch, proven=fprov
+                    )
+                    if self.out_of_time():
+                        self.push(fnode)
+                        return None
+                    if fb_sec >= 0.95 * node_limit and node.lean_timeouts < 3:
+                        fnode.lean_timeouts = node.lean_timeouts + 1
+                        if rows["epoch"] == self.lean_epoch and fbasis is not None:
+                            fnode.lean_basis = fbasis
+                            fnode.lean_rows = m
+                            fnode.lean_epoch = self.lean_epoch
+                        stats["timeouts"] = stats.get("timeouts", 0) + 1
+                        self.push(fnode)
+                        return None
+            # Numerical fallback: run single node via _lean_node (HiGHS fallback).
+            with lock:
+                fnode = _Node(
+                    fbnd, fdepth, self.compress(flo, fup), None, fbranch, proven=fprov
+                )
+                if rows["epoch"] == self.lean_epoch and fbasis is not None:
+                    fnode.lean_basis = fbasis
+                    fnode.lean_rows = m
+                    fnode.lean_epoch = self.lean_epoch
+            return self._lean_node(
+                None, worker_state, cols, rows, fnode, lock,
+                pc_sum, pc_count, max(0, plunge_left - len(raw_sibs)), False,
+            )
+        return None
 
     def _lean_node(
         self, session, worker_state, cols, rows, node, lock, pc_sum, pc_count,

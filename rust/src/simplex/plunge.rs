@@ -1,0 +1,1249 @@
+//! GIL-free multi-step plunge engine (`run_plunge`) and lazy-activity
+//! incremental bound propagator (`PropEngine`) operating directly on `TreeLp`.
+//!
+//! Executes up to `max_steps` consecutive lean-tree plunge nodes purely in
+//! Rust (LP solve -> fused exact_side_bound + local RC fixing -> lazy
+//! incremental propagation -> warm-DSE strong branching -> hybrid variable
+//! selection -> child propagation -> plunge), touching Python and the global
+//! search lock only once per plunge batch instead of 4-5 times per node.
+
+use std::time::{Duration, Instant};
+
+use crate::simplex::dual::{CompactBasis, SimplexSolver};
+use crate::simplex::matrix::TreeLp;
+use crate::simplex::tree;
+
+const INF: f64 = f64::INFINITY;
+const ROUND_SLACK: f64 = 1e-6;
+const CONFL_W: f64 = 1e-2;
+const CUTOFF_W: f64 = 1e-4;
+const INFER_W: f64 = 1e-4;
+
+#[inline(always)]
+fn contributions(a: f64, lo: f64, up: f64) -> (f64, f64) {
+    if a > 0.0 {
+        (a * lo, a * up)
+    } else {
+        (a * up, a * lo)
+    }
+}
+
+#[inline(always)]
+fn round_bound(bound: f64, step: f64) -> f64 {
+    if step <= 0.0 || !bound.is_finite() {
+        return bound;
+    }
+    let q = bound / step;
+    step * (q - 1e-6 - 1e-9 * q.abs()).ceil()
+}
+
+/// Reusable lazy-activity incremental bound propagator over `TreeLp`.
+/// Only computes row activities for rows actually touched by changed variables
+/// (timestamp-guarded), avoiding full O(nnz) scans on sparse branchings.
+pub struct PropEngine {
+    min_act: Vec<f64>,
+    max_act: Vec<f64>,
+    n_min_inf: Vec<i32>,
+    n_max_inf: Vec<i32>,
+    act_stamp: Vec<u32>,
+    cur_stamp: u32,
+    queued: Vec<u32>,
+    q_stamp: u32,
+    ring: Vec<usize>,
+}
+
+impl PropEngine {
+    pub fn new(m: usize) -> Self {
+        PropEngine {
+            min_act: vec![0.0; m],
+            max_act: vec![0.0; m],
+            n_min_inf: vec![0; m],
+            n_max_inf: vec![0; m],
+            act_stamp: vec![0; m],
+            cur_stamp: 1,
+            queued: vec![0; m],
+            q_stamp: 1,
+            ring: vec![0; m.max(1)],
+        }
+    }
+
+    pub fn resize(&mut self, m: usize) {
+        if self.min_act.len() != m {
+            self.min_act.resize(m, 0.0);
+            self.max_act.resize(m, 0.0);
+            self.n_min_inf.resize(m, 0);
+            self.n_max_inf.resize(m, 0);
+            self.act_stamp.resize(m, 0);
+            self.act_stamp.fill(0);
+            self.cur_stamp = 1;
+            self.queued.resize(m, 0);
+            self.queued.fill(0);
+            self.q_stamp = 1;
+            self.ring.resize(m.max(1), 0);
+        }
+    }
+
+    #[inline]
+    fn compute_row_act(&mut self, lp: &TreeLp, i: usize, lower: &[f64], upper: &[f64]) {
+        let mut mn = 0.0_f64;
+        let mut mx = 0.0_f64;
+        let mut nmn = 0i32;
+        let mut nmx = 0i32;
+        for k in lp.csr_ptr[i]..lp.csr_ptr[i + 1] {
+            let a = lp.csr_val[k];
+            let j = lp.csr_idx[k];
+            let (cmin, cmax) = contributions(a, lower[j], upper[j]);
+            if cmin.is_finite() {
+                mn += cmin;
+            } else {
+                nmn += 1;
+            }
+            if cmax.is_finite() {
+                mx += cmax;
+            } else {
+                nmx += 1;
+            }
+        }
+        self.min_act[i] = mn;
+        self.max_act[i] = mx;
+        self.n_min_inf[i] = nmn;
+        self.n_max_inf[i] = nmx;
+        self.act_stamp[i] = self.cur_stamp;
+    }
+
+    /// Incrementally propagate `lp`'s rows starting from `changed` columns.
+    /// Mutates `lower`/`upper` in place. Returns `true` if infeasible.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propagate_changed(
+        &mut self,
+        lp: &TreeLp,
+        is_int: &[bool],
+        lower: &mut [f64],
+        upper: &mut [f64],
+        changed: &[usize],
+        tol: f64,
+    ) -> bool {
+        let m = lp.m;
+        if m == 0 || changed.is_empty() {
+            for &j in changed {
+                if lower[j] > upper[j] + tol * (1.0 + upper[j].abs()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        self.resize(m);
+
+        for &j in changed {
+            if lower[j] > upper[j] && is_int[j] {
+                return true;
+            }
+            if lower[j] > upper[j] + tol * (1.0 + upper[j].abs()) {
+                return true;
+            }
+        }
+
+        // Advance stamps (O(1) reset of lazy activity cache and queue flags).
+        self.cur_stamp = self.cur_stamp.wrapping_add(1);
+        if self.cur_stamp == 0 {
+            self.act_stamp.fill(0);
+            self.cur_stamp = 1;
+        }
+        self.q_stamp = self.q_stamp.wrapping_add(1);
+        if self.q_stamp == 0 {
+            self.queued.fill(0);
+            self.q_stamp = 1;
+        }
+
+        let mut head = 0usize;
+        let mut tail = 0usize;
+        let rlen = self.ring.len();
+        for &j in changed {
+            for k in lp.csc_ptr[j]..lp.csc_ptr[j + 1] {
+                let i = lp.csc_idx[k];
+                if self.queued[i] != self.q_stamp {
+                    self.queued[i] = self.q_stamp;
+                    self.ring[tail % rlen] = i;
+                    tail += 1;
+                }
+            }
+        }
+
+        let max_work = (20 * lp.csc_val.len()).max(1024);
+        let mut work = 0usize;
+
+        while head < tail && work < max_work {
+            let i = self.ring[head % rlen];
+            head += 1;
+            self.queued[i] = 0;
+
+            if self.act_stamp[i] != self.cur_stamp {
+                self.compute_row_act(lp, i, lower, upper);
+            }
+
+            let ru = lp.b[i];
+            let rl = if i < lp.n_eq { ru } else { -INF };
+            if self.n_min_inf[i] == 0 && self.min_act[i] > ru + tol * (1.0 + ru.abs()) {
+                return true;
+            }
+            if self.n_max_inf[i] == 0 && self.max_act[i] < rl - tol * (1.0 + rl.abs()) {
+                return true;
+            }
+
+            for q in lp.csr_ptr[i]..lp.csr_ptr[i + 1] {
+                work += 1;
+                let j = lp.csr_idx[q];
+                let a = lp.csr_val[q];
+                if a == 0.0 {
+                    continue;
+                }
+                let lo = lower[j];
+                let up = upper[j];
+                let (min_c, max_c) = contributions(a, lo, up);
+                let nmin = self.n_min_inf[i];
+                let nmax = self.n_max_inf[i];
+                let rest_min = if !min_c.is_finite() {
+                    if nmin == 1 { self.min_act[i] } else { -INF }
+                } else if nmin == 0 {
+                    self.min_act[i] - min_c
+                } else {
+                    -INF
+                };
+                let rest_max = if !max_c.is_finite() {
+                    if nmax == 1 { self.max_act[i] } else { INF }
+                } else if nmax == 0 {
+                    self.max_act[i] - max_c
+                } else {
+                    INF
+                };
+                let mut from_upper = (ru - rest_min) / a;
+                let mut from_lower = (rl - rest_max) / a;
+                let sign = if a > 0.0 { 1.0 } else { -1.0 };
+                if from_upper.is_nan() {
+                    from_upper = INF * sign;
+                }
+                if from_lower.is_nan() {
+                    from_lower = -INF * sign;
+                }
+                let (mut ub, mut lb) = if a > 0.0 {
+                    (from_upper, from_lower)
+                } else {
+                    (from_lower, from_upper)
+                };
+                if is_int[j] {
+                    ub = (ub + ROUND_SLACK).floor();
+                    lb = (lb - ROUND_SLACK).ceil();
+                }
+                let mut new_lo = lo;
+                let mut new_up = up;
+                if ub.abs() < 1e12 && (!up.is_finite() || ub < up - tol * (1.0 + up.abs())) {
+                    new_up = ub;
+                }
+                if lb.abs() < 1e12 && (!lo.is_finite() || lb > lo + tol * (1.0 + lo.abs())) {
+                    new_lo = lb;
+                }
+                if new_lo == lo && new_up == up {
+                    continue;
+                }
+                if new_lo > new_up {
+                    if is_int[j] || new_lo > new_up + tol * (1.0 + new_up.abs()) {
+                        lower[j] = new_lo;
+                        upper[j] = new_up;
+                        return true;
+                    }
+                    let mid = 0.5 * (new_lo + new_up);
+                    new_lo = mid;
+                    new_up = mid;
+                }
+
+                // Update lower/upper and incrementally update any already-computed row activities.
+                lower[j] = new_lo;
+                upper[j] = new_up;
+                for ck in lp.csc_ptr[j]..lp.csc_ptr[j + 1] {
+                    let ri = lp.csc_idx[ck];
+                    if self.act_stamp[ri] == self.cur_stamp {
+                        let ca = lp.csc_val[ck];
+                        let (o_min, o_max) = contributions(ca, lo, up);
+                        let (c_min, c_max) = contributions(ca, new_lo, new_up);
+                        if o_min.is_finite() {
+                            self.min_act[ri] -= o_min;
+                        } else {
+                            self.n_min_inf[ri] -= 1;
+                        }
+                        if c_min.is_finite() {
+                            self.min_act[ri] += c_min;
+                        } else {
+                            self.n_min_inf[ri] += 1;
+                        }
+                        if o_max.is_finite() {
+                            self.max_act[ri] -= o_max;
+                        } else {
+                            self.n_max_inf[ri] -= 1;
+                        }
+                        if c_max.is_finite() {
+                            self.max_act[ri] += c_max;
+                        } else {
+                            self.n_max_inf[ri] += 1;
+                        }
+                    }
+                    if self.queued[ri] != self.q_stamp {
+                        self.queued[ri] = self.q_stamp;
+                        self.ring[tail % rlen] = ri;
+                        tail += 1;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+pub type BranchInfo = (usize, bool, f64, f64); // (var, down, distance, parent_value)
+
+pub struct PlungeChild {
+    pub lower: Vec<f64>,
+    pub upper: Vec<f64>,
+    pub bound: f64,
+    pub proven: f64,
+    pub estimate: f64,
+    pub depth: usize,
+    pub branch: Option<BranchInfo>,
+    pub basis: Option<CompactBasis>,
+}
+
+pub struct PlungeFallback {
+    pub lower: Vec<f64>,
+    pub upper: Vec<f64>,
+    pub bound: f64,
+    pub proven: f64,
+    pub depth: usize,
+    pub branch: Option<BranchInfo>,
+    pub basis: Option<CompactBasis>,
+    pub is_timeout: bool,
+    pub lp_seconds: f64,
+}
+
+#[allow(clippy::type_complexity)]
+pub struct PlungeOutput {
+    pub nodes: usize,
+    pub leaves: usize,
+    pub plunges: usize,
+    pub lps: usize,
+    pub lp_seconds: f64,
+    pub pivots: usize,
+    pub strong_lps: usize,
+    pub strong_seconds: f64,
+    pub infeasible: usize,
+    pub prop_infeasible: usize,
+    pub rc_fixings: usize,
+    pub fixings: usize,
+
+    pub closed_leaves: Vec<(f64, bool, f64)>,
+    pub incumbent: Option<(Vec<f64>, f64, bool, f64)>,
+    pub siblings: Vec<PlungeChild>,
+    pub continuation: Option<(PlungeChild, bool)>,
+    pub fallback: Option<PlungeFallback>,
+    pub last_x: Option<Vec<f64>>,
+
+    pub pc_obs: Vec<(u8, usize, f64)>,
+    pub branch_stats: Vec<(usize, u32, u32, u32, u32)>,
+    pub farkas_proofs: Vec<(Vec<f64>, Vec<f64>, f64, Vec<f64>)>,
+    pub obj_proofs: Vec<(Vec<f64>, Vec<f64>, f64, Vec<f64>)>,
+    pub prop_nogoods: Vec<(Vec<f64>, Vec<f64>)>,
+    pub conflict_boxes: Vec<(Vec<f64>, Vec<f64>)>,
+    pub active_cuts: Vec<usize>,
+    pub cut_points: Vec<(f64, Vec<f64>)>,
+    pub gmi_cuts: Vec<(f64, Vec<(Vec<i64>, Vec<f64>, f64, f64)>)>,
+}
+
+pub struct PlungeConfig<'a> {
+    pub is_int: &'a [bool],
+    pub root_lower: &'a [f64],
+    pub root_upper: &'a [f64],
+    pub pc_sum_down: &'a [f64],
+    pub pc_sum_up: &'a [f64],
+    pub pc_cnt_down: &'a [f64],
+    pub pc_cnt_up: &'a [f64],
+    pub conflict_score: &'a [f64],
+    pub branch_cutoffs_down: &'a [f64],
+    pub branch_cutoffs_up: &'a [f64],
+    pub branch_children_down: &'a [f64],
+    pub branch_children_up: &'a [f64],
+    pub inference_sum_down: &'a [f64],
+    pub inference_sum_up: &'a [f64],
+    pub inference_cnt_down: &'a [f64],
+    pub inference_cnt_up: &'a [f64],
+
+    pub cutoff: f64,
+    pub cutoff_bound: f64,
+    pub objective_step: f64,
+    pub int_tol: f64,
+    pub roundoff: f64,
+    pub rc_tol: f64,
+    pub prop_tol: f64,
+    pub base_ineq: usize,
+
+    pub max_steps: usize,
+    pub strong_candidates: usize,
+    pub strong_iters: usize,
+    pub reliable: usize,
+    pub strong_lookahead: usize,
+    pub strong_cutoff: bool,
+    pub plunge_child_mode: u8, // 0=score, 1=estimate, 2=rounding
+    pub do_propagate: bool,
+    pub do_conflicts: bool,
+    pub want_cuts: bool,
+    pub gmi_max_nnz: usize,
+    pub gmi_max_cuts: usize,
+    pub gmi_min_eff: f64,
+    pub node_seconds: f64,
+    pub total_seconds: f64,
+}
+
+fn mapped_scores(vals: &[f64], out: &mut [f64]) {
+    let mut sum = 0.0_f64;
+    let mut cnt = 0usize;
+    for &v in vals {
+        if v.is_finite() && v > 0.0 {
+            sum += v;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let inv_mean = (cnt as f64) / sum;
+    for (o, &v) in out.iter_mut().zip(vals.iter()) {
+        let p = if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        *o = 1.0 - 1.0 / (1.0 + p * inv_mean);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_plunge(
+    solver: &mut SimplexSolver,
+    prop: &mut PropEngine,
+    init_lower: &[f64],
+    init_upper: &[f64],
+    init_bound: f64,
+    init_proven: f64,
+    init_depth: usize,
+    init_branch: Option<BranchInfo>,
+    init_basis: Option<CompactBasis>,
+    init_hot: bool,
+    cfg: &PlungeConfig<'_>,
+) -> PlungeOutput {
+    let n = solver.lp.n;
+    let m = solver.lp.m;
+    let n_eq = solver.lp.n_eq;
+    let deadline = if cfg.total_seconds.is_finite() && cfg.total_seconds >= 0.0 {
+        Some(Instant::now() + Duration::from_secs_f64(cfg.total_seconds))
+    } else {
+        None
+    };
+
+    let mut out = PlungeOutput {
+        nodes: 0,
+        leaves: 0,
+        plunges: 0,
+        lps: 0,
+        lp_seconds: 0.0,
+        pivots: 0,
+        strong_lps: 0,
+        strong_seconds: 0.0,
+        infeasible: 0,
+        prop_infeasible: 0,
+        rc_fixings: 0,
+        fixings: 0,
+        closed_leaves: Vec::new(),
+        incumbent: None,
+        siblings: Vec::new(),
+        continuation: None,
+        fallback: None,
+        last_x: None,
+        pc_obs: Vec::new(),
+        branch_stats: Vec::new(),
+        farkas_proofs: Vec::new(),
+        obj_proofs: Vec::new(),
+        prop_nogoods: Vec::new(),
+        conflict_boxes: Vec::new(),
+        active_cuts: Vec::new(),
+        cut_points: Vec::new(),
+        gmi_cuts: Vec::new(),
+    };
+
+    // Local mutable copies of pseudocosts so observations made during this
+    // plunge immediately improve variable selection on deeper steps.
+    let mut pc_sum_d = cfg.pc_sum_down.to_vec();
+    let mut pc_sum_u = cfg.pc_sum_up.to_vec();
+    let mut pc_cnt_d = cfg.pc_cnt_down.to_vec();
+    let mut pc_cnt_u = cfg.pc_cnt_up.to_vec();
+
+    let mut cur_lo = init_lower.to_vec();
+    let mut cur_up = init_upper.to_vec();
+    let mut cur_bound = init_bound;
+    let mut cur_proven = init_proven;
+    let mut cur_depth = init_depth;
+    let mut cur_branch = init_branch;
+    let mut cur_basis = init_basis;
+    let mut cur_hot = init_hot;
+
+    // Reusable scratch buffers for the plunge loop.
+    let mut y_full = vec![0.0_f64; m];
+    let mut r_buf = vec![0.0_f64; n];
+    let mut rc_moved: Vec<usize> = Vec::with_capacity(64);
+    let mut frac_vars: Vec<usize> = Vec::with_capacity(128);
+    let mut active_cut_seen = vec![false; m.saturating_sub(n_eq + cfg.base_ineq)];
+
+    let max_steps = cfg.max_steps.max(1);
+
+    for step in 0..max_steps {
+        if cur_bound >= cfg.cutoff {
+            out.leaves += 1;
+            out.closed_leaves.push((cur_bound, true, cur_proven));
+            break;
+        }
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                out.fallback = Some(PlungeFallback {
+                    lower: cur_lo,
+                    upper: cur_up,
+                    bound: cur_bound,
+                    proven: cur_proven,
+                    depth: cur_depth,
+                    branch: cur_branch,
+                    basis: cur_basis,
+                    is_timeout: true,
+                    lp_seconds: 0.0,
+                });
+                break;
+            }
+        }
+
+        // 1. Solve node LP (reusing hot LU when plunging from parent!).
+        let node_sec = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now()).as_secs_f64();
+                cfg.node_seconds.min(rem).max(1e-3)
+            }
+            None => cfg.node_seconds.max(1e-3),
+        };
+        let t0 = Instant::now();
+        let b_arg = if cur_hot { None } else { cur_basis.as_ref() };
+        let res = tree::solve_node(solver, b_arg, &cur_lo, &cur_up, cfg.is_int, 100_000, node_sec);
+        let lp_dt = t0.elapsed().as_secs_f64();
+
+        if res.status == "optimal" || res.status == "infeasible" || res.status == "time_limit" {
+            out.lps += 1;
+            out.lp_seconds += lp_dt;
+            out.pivots += res.pivots;
+        }
+
+        if res.status == "infeasible" {
+            out.nodes += 1;
+            out.leaves += 1;
+            out.infeasible += 1;
+            if cfg.do_conflicts {
+                if let Some((fc, fr)) = solver.last_farkas.take() {
+                    out.farkas_proofs.push((cur_lo.clone(), cur_up.clone(), fc, fr));
+                }
+                out.conflict_boxes.push((cur_lo, cur_up));
+            }
+            if let Some((bv, bd, _, _)) = cur_branch {
+                out.branch_stats.push((bv, 0, 0, if bd { 1 } else { 0 }, if bd { 0 } else { 1 }));
+            }
+            let floor = cur_bound.max(cfg.cutoff_bound);
+            out.closed_leaves.push((floor, true, cur_proven.max(floor)));
+            break;
+        }
+
+        if res.status != "optimal" {
+            out.fallback = Some(PlungeFallback {
+                lower: cur_lo,
+                upper: cur_up,
+                bound: cur_bound,
+                proven: cur_proven,
+                depth: cur_depth,
+                branch: cur_branch,
+                basis: if res.status == "time_limit" { res.basis } else { cur_basis },
+                is_timeout: res.status == "time_limit",
+                lp_seconds: lp_dt,
+            });
+            break;
+        }
+
+        // Optimal node LP!
+        let x = res.x.unwrap();
+        let y_eq = res.y_eq.unwrap();
+        let y_ineq = res.y_ineq.unwrap();
+        let node_basis = res.basis;
+        let value = res.obj;
+
+        y_full[..n_eq].copy_from_slice(&y_eq);
+        y_full[n_eq..].copy_from_slice(&y_ineq);
+
+        // Track active cut rows for cut aging.
+        if !active_cut_seen.is_empty() && y_ineq.len() > cfg.base_ineq {
+            for (k, &yv) in y_ineq[cfg.base_ineq..].iter().enumerate() {
+                if yv > 1e-9 && k < active_cut_seen.len() && !active_cut_seen[k] {
+                    active_cut_seen[k] = true;
+                    out.active_cuts.push(k);
+                }
+            }
+        }
+
+        // Fused exact_side_bound + reduced costs + local RC fixing in ONE pass!
+        let (constant, raw, rigorous) = solver.lp.exact_bound_and_rc_fix(
+            &y_full,
+            &mut cur_lo,
+            &mut cur_up,
+            cfg.is_int,
+            cfg.roundoff,
+            cfg.rc_tol,
+            cfg.cutoff,
+            &mut r_buf,
+            &mut rc_moved,
+        );
+
+        out.nodes += 1;
+        let bound = round_bound(raw, cfg.objective_step).max(cur_bound);
+        let proven = if rigorous && raw.is_finite() {
+            cur_proven.max(round_bound(raw, cfg.objective_step))
+        } else {
+            cur_proven
+        };
+
+        if let Some((bv, bd, dist, pval)) = cur_branch {
+            if dist > 0.0 && pval.is_finite() {
+                let gain = (value - pval).max(0.0) / dist;
+                if bd {
+                    pc_sum_d[bv] += gain;
+                    pc_cnt_d[bv] += 1.0;
+                    out.pc_obs.push((0, bv, gain));
+                } else {
+                    pc_sum_u[bv] += gain;
+                    pc_cnt_u[bv] += 1.0;
+                    out.pc_obs.push((1, bv, gain));
+                }
+            }
+        }
+
+        // Cutoff pruning -> leaf!
+        if bound >= cfg.cutoff {
+            out.leaves += 1;
+            if cfg.do_conflicts {
+                if rigorous {
+                    out.obj_proofs.push((cur_lo.clone(), cur_up.clone(), constant, r_buf.clone()));
+                }
+                out.conflict_boxes.push((cur_lo, cur_up));
+            }
+            if let Some((bv, bd, _, _)) = cur_branch {
+                out.branch_stats.push((bv, 0, 0, if bd { 1 } else { 0 }, if bd { 0 } else { 1 }));
+            }
+            out.closed_leaves.push((bound, rigorous, proven));
+            out.last_x = Some(x);
+            break;
+        }
+
+        // Check integrality.
+        frac_vars.clear();
+        for j in 0..n {
+            if cfg.is_int[j] {
+                let f = x[j] - x[j].round();
+                if f.abs() > cfg.int_tol {
+                    frac_vars.push(j);
+                }
+            }
+        }
+        if frac_vars.is_empty() {
+            out.leaves += 1;
+            out.incumbent = Some((x, bound, rigorous, proven));
+            break;
+        }
+
+        // Collect cut point & globally-valid Rust GMI cuts (at most 2 per plunge).
+        if cfg.want_cuts && out.cut_points.len() < 2 {
+            out.cut_points.push((bound, x.clone()));
+            let gmi = solver.gomory_cuts(
+                cfg.root_lower,
+                cfg.root_upper,
+                cfg.is_int,
+                cfg.gmi_max_cuts,
+                cfg.gmi_max_nnz,
+                cfg.gmi_min_eff,
+            );
+            if !gmi.is_empty() {
+                out.gmi_cuts.push((bound, gmi));
+            }
+        }
+
+        out.last_x = Some(x.clone());
+
+        // Local RC fixing propagation.
+        if !rc_moved.is_empty() {
+            out.rc_fixings += rc_moved.len();
+            if cfg.do_propagate
+                && prop.propagate_changed(
+                    &solver.lp,
+                    cfg.is_int,
+                    &mut cur_lo,
+                    &mut cur_up,
+                    &rc_moved,
+                    cfg.prop_tol,
+                )
+            {
+                out.leaves += 1;
+                out.prop_infeasible += 1;
+                out.infeasible += 1;
+                if cfg.do_conflicts {
+                    if rigorous {
+                        out.obj_proofs.push((cur_lo.clone(), cur_up.clone(), constant, r_buf.clone()));
+                    }
+                    out.conflict_boxes.push((cur_lo, cur_up));
+                }
+                if let Some((bv, bd, _, _)) = cur_branch {
+                    out.branch_stats.push((bv, 0, 0, if bd { 1 } else { 0 }, if bd { 0 } else { 1 }));
+                }
+                let floor = bound.max(cfg.cutoff_bound);
+                out.closed_leaves.push((floor, true, proven.max(floor)));
+                break;
+            }
+            // Filter frac_vars to those still free.
+            frac_vars.retain(|&j| cur_lo[j] < cur_up[j]);
+            if frac_vars.is_empty() {
+                cur_bound = bound;
+                cur_proven = proven;
+                cur_basis = node_basis;
+                cur_hot = true;
+                out.plunges += 1;
+                if step + 1 == max_steps {
+                    out.continuation = Some((
+                        PlungeChild {
+                            lower: cur_lo,
+                            upper: cur_up,
+                            bound: cur_bound,
+                            proven: cur_proven,
+                            estimate: cur_bound,
+                            depth: cur_depth,
+                            branch: cur_branch,
+                            basis: cur_basis,
+                        },
+                        true,
+                    ));
+                    break;
+                }
+                continue;
+            }
+        }
+
+        // Compute pseudocost estimates for all free fractional variables once!
+        let (mean_d, mean_u) = {
+            let (mut sd, mut cd, mut su, mut cu) = (0.0, 0usize, 0.0, 0usize);
+            for j in 0..n {
+                if pc_cnt_d[j] > 0.0 {
+                    sd += pc_sum_d[j] / pc_cnt_d[j];
+                    cd += 1;
+                }
+                if pc_cnt_u[j] > 0.0 {
+                    su += pc_sum_u[j] / pc_cnt_u[j];
+                    cu += 1;
+                }
+            }
+            (
+                if cd > 0 { sd / cd as f64 } else { 1.0 },
+                if cu > 0 { su / cu as f64 } else { 1.0 },
+            )
+        };
+
+        let nf = frac_vars.len();
+        let mut gains_down = Vec::with_capacity(nf);
+        let mut gains_up = Vec::with_capacity(nf);
+        let mut unreliable: Vec<(f64, usize)> = Vec::new();
+        for &j in &frac_vars {
+            let f = x[j] - x[j].floor();
+            let pd = if pc_cnt_d[j] > 0.0 { pc_sum_d[j] / pc_cnt_d[j] } else { mean_d };
+            let pu = if pc_cnt_u[j] > 0.0 { pc_sum_u[j] / pc_cnt_u[j] } else { mean_u };
+            let gd = (f * pd).max(0.0);
+            let gu = ((1.0 - f) * pu).max(0.0);
+            gains_down.push(gd);
+            gains_up.push(gu);
+            if pc_cnt_d[j].min(pc_cnt_u[j]) < cfg.reliable as f64 {
+                let prod = gd.max(1e-6) * gu.max(1e-6);
+                unreliable.push((prod, j));
+            }
+        }
+
+        // 2. Strong branching on unreliable candidates (warm DSE, lazy bounds!).
+        // Store per-var strong results indexed by frac_vars position.
+        // Each side: Option<(bound_est, exact_bound_opt, side_basis_opt, y_eq_opt, y_ineq_opt)>
+        let mut sb_down: Vec<Option<(f64, Option<(f64, bool)>, Option<CompactBasis>, Option<Vec<f64>>, Option<Vec<f64>>)>> =
+            vec![None; nf];
+        let mut sb_up: Vec<Option<(f64, Option<(f64, bool)>, Option<CompactBasis>, Option<Vec<f64>>, Option<Vec<f64>>)>> =
+            vec![None; nf];
+
+        if cfg.strong_candidates > 0 && !unreliable.is_empty() {
+            unreliable.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let chosen: Vec<usize> = unreliable
+                .iter()
+                .take(cfg.strong_candidates)
+                .map(|&(_, j)| j)
+                .collect();
+
+            let sb_t0 = Instant::now();
+            let sb_sec = deadline.map(|dl| dl.saturating_duration_since(Instant::now()).as_secs_f64());
+            let obj_cut = if cfg.strong_cutoff && cfg.cutoff.is_finite() {
+                Some(cfg.cutoff)
+            } else {
+                None
+            };
+            let look = if cfg.strong_lookahead > 0 {
+                Some(cfg.strong_lookahead)
+            } else {
+                None
+            };
+
+            if let Ok((sides, _sb_pivs)) = tree::strong_branch(
+                solver,
+                None,
+                &cur_lo,
+                &cur_up,
+                &x,
+                &chosen,
+                cfg.is_int,
+                cfg.strong_iters,
+                sb_sec,
+                look,
+                obj_cut,
+                true,
+                false, // lazy bounds: only evaluate exact_side_bound on cutoff or winning var!
+                cfg.roundoff,
+                cfg.rc_tol,
+            ) {
+                out.strong_lps += sides.len();
+                out.strong_seconds += sb_t0.elapsed().as_secs_f64();
+
+                for s in sides {
+                    let fi = match frac_vars.iter().position(|&v| v == s.var) {
+                        Some(idx) => idx,
+                        None => continue,
+                    };
+                    if s.status == "infeasible" {
+                        if cfg.do_conflicts {
+                            if let Some((fc, fr)) = s.farkas {
+                                let (mut slo, mut sup) = (cur_lo.clone(), cur_up.clone());
+                                if s.is_down {
+                                    sup[s.var] = x[s.var].floor();
+                                } else {
+                                    slo[s.var] = x[s.var].ceil();
+                                }
+                                out.farkas_proofs.push((slo.clone(), sup.clone(), fc, fr));
+                                out.conflict_boxes.push((slo, sup));
+                            }
+                        }
+                        if s.is_down {
+                            sb_down[fi] = Some((INF, Some((INF, true)), None, None, None));
+                        } else {
+                            sb_up[fi] = Some((INF, Some((INF, true)), None, None, None));
+                        }
+                        continue;
+                    }
+                    if s.status != "optimal" && s.status != "partial" {
+                        continue;
+                    }
+                    let sx = s.x.unwrap();
+                    let sy_eq = s.y_eq.unwrap();
+                    let sy_ineq = s.y_ineq.unwrap();
+                    let mut obj_est = 0.0_f64;
+                    for j in 0..n {
+                        obj_est += solver.lp.c[j] * sx[j];
+                    }
+                    if s.status == "optimal" {
+                        let dist = if s.is_down {
+                            x[s.var] - x[s.var].floor()
+                        } else {
+                            x[s.var].ceil() - x[s.var]
+                        };
+                        if dist > 0.0 {
+                            let gain = (obj_est - value).max(0.0) / dist;
+                            if s.is_down {
+                                pc_sum_d[s.var] += gain;
+                                pc_cnt_d[s.var] += 1.0;
+                                out.pc_obs.push((0, s.var, gain));
+                            } else {
+                                pc_sum_u[s.var] += gain;
+                                pc_cnt_u[s.var] += 1.0;
+                                out.pc_obs.push((1, s.var, gain));
+                            }
+                        }
+                    }
+
+                    // Only run exact_side_bound eagerly if the side appears to pass cutoff!
+                    let mut exact_bnd = s.bound;
+                    if exact_bnd.is_none() && cfg.cutoff.is_finite() && obj_est >= cfg.cutoff - 1e-4 {
+                        y_full[..n_eq].copy_from_slice(&sy_eq);
+                        y_full[n_eq..].copy_from_slice(&sy_ineq);
+                        let (old_lo, old_up) = (cur_lo[s.var], cur_up[s.var]);
+                        if s.is_down {
+                            cur_up[s.var] = x[s.var].floor();
+                        } else {
+                            cur_lo[s.var] = x[s.var].ceil();
+                        }
+                        let b = solver.lp.exact_side_bound(
+                            &y_full, &cur_lo, &cur_up, cfg.is_int, cfg.roundoff, cfg.rc_tol,
+                        );
+                        cur_lo[s.var] = old_lo;
+                        cur_up[s.var] = old_up;
+                        exact_bnd = Some(b);
+                    }
+                    if let Some((eb, erig)) = exact_bnd {
+                        if erig && eb >= cfg.cutoff && cfg.do_conflicts {
+                            y_full[..n_eq].copy_from_slice(&sy_eq);
+                            y_full[n_eq..].copy_from_slice(&sy_ineq);
+                            let (mut slo, mut sup) = (cur_lo.clone(), cur_up.clone());
+                            if s.is_down {
+                                sup[s.var] = x[s.var].floor();
+                            } else {
+                                slo[s.var] = x[s.var].ceil();
+                            }
+                            let (sc, _, _) = solver.lp.exact_bound_and_rc_fix(
+                                &y_full,
+                                &mut slo,
+                                &mut sup,
+                                cfg.is_int,
+                                cfg.roundoff,
+                                cfg.rc_tol,
+                                INF, // don't rc-fix, just get constant & r
+                                &mut r_buf,
+                                &mut rc_moved,
+                            );
+                            out.obj_proofs.push((slo.clone(), sup.clone(), sc, r_buf.clone()));
+                            out.conflict_boxes.push((slo, sup));
+                        }
+                    }
+
+                    let entry = Some((obj_est, exact_bnd, s.basis, Some(sy_eq), Some(sy_ineq)));
+                    if s.is_down {
+                        sb_down[fi] = entry;
+                    } else {
+                        sb_up[fi] = entry;
+                    }
+                }
+            }
+        }
+
+        // Apply strong-branching cutoff fixings.
+        let mut sb_moved: Vec<usize> = Vec::new();
+        let mut both_closed = false;
+        for fi in 0..nf {
+            let v = frac_vars[fi];
+            let (old_lo, old_up) = (cur_lo[v], cur_up[v]);
+            if let Some((_, Some((eb, erig)), _, _, _)) = &sb_down[fi] {
+                if *eb >= cfg.cutoff && (*erig || !eb.is_finite()) {
+                    out.fixings += 1;
+                    let floor = round_bound(*eb, cfg.objective_step).max(bound);
+                    out.closed_leaves.push((floor, *erig, if *erig { proven.max(floor) } else { proven }));
+                    cur_lo[v] = cur_lo[v].max(x[v].ceil());
+                }
+            }
+            if let Some((_, Some((eb, erig)), _, _, _)) = &sb_up[fi] {
+                if *eb >= cfg.cutoff && (*erig || !eb.is_finite()) {
+                    out.fixings += 1;
+                    let floor = round_bound(*eb, cfg.objective_step).max(bound);
+                    out.closed_leaves.push((floor, *erig, if *erig { proven.max(floor) } else { proven }));
+                    cur_up[v] = cur_up[v].min(x[v].floor());
+                }
+            }
+            if cur_lo[v] > cur_up[v] {
+                both_closed = true;
+                break;
+            }
+            if cur_lo[v] > old_lo || cur_up[v] < old_up {
+                sb_moved.push(v);
+            }
+        }
+        if both_closed {
+            out.leaves += 1;
+            if cfg.do_conflicts {
+                out.conflict_boxes.push((cur_lo, cur_up));
+            }
+            if let Some((bv, bd, _, _)) = cur_branch {
+                out.branch_stats.push((bv, 0, 0, if bd { 1 } else { 0 }, if bd { 0 } else { 1 }));
+            }
+            break;
+        }
+        if !sb_moved.is_empty() {
+            if cfg.do_propagate
+                && prop.propagate_changed(
+                    &solver.lp,
+                    cfg.is_int,
+                    &mut cur_lo,
+                    &mut cur_up,
+                    &sb_moved,
+                    cfg.prop_tol,
+                )
+            {
+                out.leaves += 1;
+                out.prop_infeasible += 1;
+                out.infeasible += 1;
+                if cfg.do_conflicts {
+                    out.conflict_boxes.push((cur_lo, cur_up));
+                }
+                if let Some((bv, bd, _, _)) = cur_branch {
+                    out.branch_stats.push((bv, 0, 0, if bd { 1 } else { 0 }, if bd { 0 } else { 1 }));
+                }
+                let floor = bound.max(cfg.cutoff_bound);
+                out.closed_leaves.push((floor, true, proven.max(floor)));
+                break;
+            }
+            let mut still_free = false;
+            for &v in &frac_vars {
+                if cur_lo[v] < cur_up[v] {
+                    still_free = true;
+                    break;
+                }
+            }
+            if !still_free {
+                cur_bound = bound;
+                cur_proven = proven;
+                cur_basis = node_basis;
+                cur_hot = true;
+                out.plunges += 1;
+                if step + 1 == max_steps {
+                    out.continuation = Some((
+                        PlungeChild {
+                            lower: cur_lo,
+                            upper: cur_up,
+                            bound: cur_bound,
+                            proven: cur_proven,
+                            estimate: cur_bound,
+                            depth: cur_depth,
+                            branch: cur_branch,
+                            basis: cur_basis,
+                        },
+                        true,
+                    ));
+                    break;
+                }
+                continue;
+            }
+        }
+
+        // 3. Hybrid branching variable selection (matching branching_scores).
+        let mut prod = vec![-INF; nf];
+        let mut cscore = vec![0.0; nf];
+        let mut cut_rate = vec![0.0; nf];
+        let mut inf_prod = vec![0.0; nf];
+        for fi in 0..nf {
+            let v = frac_vars[fi];
+            if cur_lo[v] >= cur_up[v] {
+                continue;
+            }
+            if let (Some((ed, ebd, _, _, _)), Some((eu, ebu, _, _, _))) = (&sb_down[fi], &sb_up[fi]) {
+                let gd = ebd.map(|b| b.0).unwrap_or(*ed) - bound;
+                let gu = ebu.map(|b| b.0).unwrap_or(*eu) - bound;
+                gains_down[fi] = gd.max(0.0);
+                gains_up[fi] = gu.max(0.0);
+            }
+            prod[fi] = gains_down[fi].max(1e-6) * gains_up[fi].max(1e-6);
+            cscore[fi] = cfg.conflict_score[v];
+            let md = cfg.branch_children_down[v].max(1.0);
+            let mu = cfg.branch_children_up[v].max(1.0);
+            cut_rate[fi] = cfg.branch_cutoffs_down[v] / md + cfg.branch_cutoffs_up[v] / mu;
+            let id = if cfg.inference_cnt_down[v] > 0.0 {
+                (cfg.inference_sum_down[v] / cfg.inference_cnt_down[v]).max(1e-6)
+            } else {
+                1e-6
+            };
+            let iu = if cfg.inference_cnt_up[v] > 0.0 {
+                (cfg.inference_sum_up[v] / cfg.inference_cnt_up[v]).max(1e-6)
+            } else {
+                1e-6
+            };
+            inf_prod[fi] = id * iu;
+        }
+        let mut m_prod = vec![0.0; nf];
+        let mut m_conf = vec![0.0; nf];
+        let mut m_cut = vec![0.0; nf];
+        let mut m_inf = vec![0.0; nf];
+        mapped_scores(&prod, &mut m_prod);
+        mapped_scores(&cscore, &mut m_conf);
+        mapped_scores(&cut_rate, &mut m_cut);
+        mapped_scores(&inf_prod, &mut m_inf);
+
+        let mut best_fi = 0usize;
+        let mut best_sc = -INF;
+        for fi in 0..nf {
+            if !prod[fi].is_finite() {
+                continue;
+            }
+            let sc = m_prod[fi] + CONFL_W * m_conf[fi] + CUTOFF_W * m_cut[fi] + INFER_W * m_inf[fi];
+            if sc > best_sc {
+                best_sc = sc;
+                best_fi = fi;
+            }
+        }
+        let var = frac_vars[best_fi];
+
+        let mut est_rest = 0.0_f64;
+        for fi in 0..nf {
+            if fi != best_fi && cur_lo[frac_vars[fi]] < cur_up[frac_vars[fi]] {
+                est_rest += gains_down[fi].min(gains_up[fi]);
+            }
+        }
+
+        // Compute rigorous exact_side_bound ONLY for the 2 children of the winning `var`!
+        let mut win_side: [(f64, bool, Option<CompactBasis>); 2] =
+            [(bound, rigorous, None), (bound, rigorous, None)]; // [0]=down, [1]=up
+        for (side_i, sb_slot) in [sb_down[best_fi].take(), sb_up[best_fi].take()].into_iter().enumerate() {
+            if let Some((_, exact_opt, sbasis, sy_eq_opt, sy_ineq_opt)) = sb_slot {
+                if let Some((eb, erig)) = exact_opt {
+                    win_side[side_i] = (eb, erig, sbasis);
+                } else if let (Some(sye), Some(syi)) = (sy_eq_opt, sy_ineq_opt) {
+                    y_full[..n_eq].copy_from_slice(&sye);
+                    y_full[n_eq..].copy_from_slice(&syi);
+                    let (old_lo, old_up) = (cur_lo[var], cur_up[var]);
+                    if side_i == 0 {
+                        cur_up[var] = x[var].floor();
+                    } else {
+                        cur_lo[var] = x[var].ceil();
+                    }
+                    let (eb, erig) = solver.lp.exact_side_bound(
+                        &y_full, &cur_lo, &cur_up, cfg.is_int, cfg.roundoff, cfg.rc_tol,
+                    );
+                    cur_lo[var] = old_lo;
+                    cur_up[var] = old_up;
+                    if eb.is_finite() {
+                        win_side[side_i] = (eb, erig, sbasis);
+                    } else {
+                        win_side[side_i] = (bound, rigorous, sbasis);
+                    }
+                }
+            }
+        }
+
+        // 4. Child incremental Rust propagation (both sides of `var`).
+        let mut live: Vec<(bool, PlungeChild, bool)> = Vec::with_capacity(2); // (down, child, had_side_basis)
+        let mut inf_counts = [0u32; 2];
+        let mut cut_counts = [0u32; 2];
+        for (side_i, &down) in [true, false].iter().enumerate() {
+            let mut lo = cur_lo.clone();
+            let mut up = cur_up.clone();
+            if down {
+                up[var] = up[var].min(x[var].floor());
+            } else {
+                lo[var] = lo[var].max(x[var].ceil());
+            }
+            if lo[var] > up[var] {
+                continue;
+            }
+            let (side_b, side_rig, side_basis) = win_side[side_i].clone();
+            let child_bound = round_bound(side_b, cfg.objective_step).max(bound);
+            let child_proven = if side_rig && side_b.is_finite() {
+                proven.max(round_bound(side_b, cfg.objective_step))
+            } else {
+                proven
+            };
+            if child_bound >= cfg.cutoff {
+                out.leaves += 1;
+                cut_counts[side_i] += 1;
+                out.closed_leaves.push((child_bound, side_rig, child_proven));
+                continue;
+            }
+
+            if cfg.do_propagate {
+                let (lo0, up0) = (lo.clone(), up.clone());
+                if prop.propagate_changed(&solver.lp, cfg.is_int, &mut lo, &mut up, &[var], cfg.prop_tol) {
+                    out.prop_infeasible += 1;
+                    out.infeasible += 1;
+                    out.leaves += 1;
+                    cut_counts[side_i] += 1;
+                    if cfg.do_conflicts {
+                        out.prop_nogoods.push((lo0.clone(), up0.clone()));
+                        out.conflict_boxes.push((lo0, up0));
+                    }
+                    continue;
+                }
+                let mut inf_n = 0u32;
+                for j in 0..n {
+                    if lo[j] > lo0[j] || up[j] < up0[j] {
+                        inf_n += 1;
+                    }
+                }
+                inf_counts[side_i] = inf_n;
+            }
+
+            let dist = if down {
+                x[var] - x[var].floor()
+            } else {
+                x[var].ceil() - x[var]
+            };
+            let had_sb = side_basis.is_some();
+            let child_basis = side_basis.or_else(|| node_basis.clone());
+            live.push((
+                down,
+                PlungeChild {
+                    lower: lo,
+                    upper: up,
+                    bound: child_bound,
+                    proven: child_proven,
+                    estimate: child_bound + est_rest,
+                    depth: cur_depth + 1,
+                    branch: Some((var, down, dist, value)),
+                    basis: child_basis,
+                },
+                had_sb,
+            ));
+        }
+
+        out.branch_stats
+            .push((var, inf_counts[0], inf_counts[1], cut_counts[0], cut_counts[1]));
+
+        if live.is_empty() {
+            break;
+        }
+
+        // Order preferred plunge child last.
+        if live.len() == 2 {
+            let pref_down = (x[var] - x[var].floor()) <= 0.5;
+            let want_second = match cfg.plunge_child_mode {
+                2 => live[1].0 == pref_down, // rounding
+                1 => {
+                    (live[1].1.estimate, live[1].1.bound) <= (live[0].1.estimate, live[0].1.bound)
+                }
+                _ => {
+                    // score: lower bound first, ties broken by closer rounding
+                    let r1 = if live[1].0 == pref_down { 0 } else { 1 };
+                    let r0 = if live[0].0 == pref_down { 0 } else { 1 };
+                    (live[1].1.bound, r1) <= (live[0].1.bound, r0)
+                }
+            };
+            if !want_second {
+                live.swap(0, 1);
+            }
+            let (_, sib, _) = live.remove(0);
+            out.siblings.push(sib);
+        }
+
+        let (_, pref, had_sb) = live.pop().unwrap();
+        let pref_hot = !had_sb;
+        out.plunges += 1;
+
+        if step + 1 == max_steps {
+            out.continuation = Some((pref, pref_hot));
+            break;
+        }
+
+        // Continue plunging directly into `pref` in Rust (ZERO Python/GIL/lock)!
+        cur_lo = pref.lower;
+        cur_up = pref.upper;
+        cur_bound = pref.bound;
+        cur_proven = pref.proven;
+        cur_depth = pref.depth;
+        cur_branch = pref.branch;
+        cur_basis = pref.basis;
+        cur_hot = pref_hot;
+    }
+
+    out
+}

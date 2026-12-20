@@ -485,6 +485,98 @@ impl TreeLp {
         (constant + total, rigorous)
     }
 
+    /// Fused `exact_side_bound` + `lagrangian_terms` + `reduced_cost_tightening`
+    /// in a single pass over CSC of `A` (zero extra matvecs, zero temporary
+    /// numpy allocations).
+    ///
+    /// Computes `(constant, r, bound, rigorous)` and, when `rigorous` and
+    /// `cutoff` is finite with `bound < cutoff`, tightens `lower`/`upper` in
+    /// place for integer variables and returns the tightened column indices in
+    /// `rc_moved`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exact_bound_and_rc_fix(
+        &self,
+        y: &[f64],
+        lower: &mut [f64],
+        upper: &mut [f64],
+        is_int: &[bool],
+        roundoff: f64,
+        tol: f64,
+        cutoff: f64,
+        r_out: &mut [f64],
+        rc_moved: &mut Vec<usize>,
+    ) -> (f64, f64, bool) {
+        rc_moved.clear();
+        let limit = roundoff * (1.0 + self.c_max_abs);
+        let mut constant = 0.0_f64;
+        for i in 0..self.m {
+            let yi = if i >= self.n_eq && y[i] < 0.0 { 0.0 } else { y[i] };
+            constant -= self.b[i] * yi;
+        }
+        let mut total = 0.0_f64;
+        let mut rigorous = true;
+        let mut hit_neg_inf = false;
+        for j in 0..self.n {
+            let mut s = 0.0_f64;
+            for k in self.csc_ptr[j]..self.csc_ptr[j + 1] {
+                let i = self.csc_idx[k];
+                let yi = if i >= self.n_eq && y[i] < 0.0 { 0.0 } else { y[i] };
+                s += self.csc_val[k] * yi;
+            }
+            let rj_raw = self.c[j] + s;
+            r_out[j] = rj_raw;
+            if hit_neg_inf {
+                continue;
+            }
+            let mut rj = rj_raw;
+            let (lo, up) = (lower[j], upper[j]);
+            if ((rj > 0.0 && !lo.is_finite()) || (rj < 0.0 && !up.is_finite()))
+                && rj.abs() <= limit
+            {
+                rj = 0.0;
+            }
+            let cont = !is_int[j];
+            let t = term(rj, widen(lo, true, cont), widen(up, false, cont));
+            if !t.is_finite() {
+                if rj.abs() > tol {
+                    hit_neg_inf = true;
+                    continue;
+                }
+                rigorous = false;
+                continue;
+            }
+            total += t;
+        }
+        let bound = if hit_neg_inf { -INF } else { constant + total };
+        if rigorous && cutoff.is_finite() && bound.is_finite() && bound < cutoff {
+            let room = cutoff - bound;
+            if room >= 0.0 {
+                for j in 0..self.n {
+                    if !is_int[j] {
+                        continue;
+                    }
+                    let rj = r_out[j];
+                    if rj > 0.0 {
+                        let reach = room / rj;
+                        let nu = (lower[j] + reach + 1e-6).floor();
+                        if nu.is_finite() && nu < upper[j] {
+                            upper[j] = nu;
+                            rc_moved.push(j);
+                        }
+                    } else if rj < 0.0 {
+                        let reach = room / (-rj);
+                        let nl = (upper[j] - reach - 1e-6).ceil();
+                        if nl.is_finite() && nl > lower[j] {
+                            lower[j] = nl;
+                            rc_moved.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        (constant, bound, rigorous)
+    }
+
     /// Rigorously verify that a Jaddle-convention Farkas ray `ray` (`ray[n_eq..] >= 0`)
     /// proves primal infeasibility of `A_eq x = b_eq, A_ineq x <= b_ineq, lower <= x <= upper`
     /// (with continuous bounds widened outward, matching `exact_side_bound`).
