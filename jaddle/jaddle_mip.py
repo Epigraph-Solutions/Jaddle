@@ -8908,6 +8908,10 @@ _LIVE_SETTINGS = {
     "cut_age": ("cut_age", int, 1, False),
     "dual_polish": ("dual_polish_live", bool, None, False),
     "tree_cuts": ("tree_cuts_live", bool, None, False),
+    "jaddle_lb": ("jaddle_lb_live", bool, None, False),
+    "feed_highs": ("feed_highs", bool, None, False),
+    "feed_scip": ("feed_scip", bool, None, False),
+    "feed_lean": ("feed_lean", bool, None, False),
     "park_tree": ("park_tree", bool, None, False),
     "gpu_jump": ("gpu_jump_live", bool, None, False),
     "heuristic_every": ("heuristic_every", int, 0, False),
@@ -9017,9 +9021,12 @@ class SettingsQueue:
       the LP; ``True`` resumes; only when they were on at the start);
     * bounds: ``dual_polish`` (``False`` stops the dual ascent on the nodes'
       and children's bounds, ``True`` resumes it; only when it was on at
-      the start);
-    * tree: ``park_tree`` (park the tree while HiGHS's bound leads; only
-      with ``feed_highs``);
+      the start), ``jaddle_lb`` (``False`` pauses Jaddle's own B&B
+      lower-bound tree; ``True`` resumes it unless ``disable_jaddle_lb``
+      was set at the start), ``feed_highs``, ``feed_scip``, ``feed_lean``
+      (``False`` cancels that lower-bound feed while keeping its already
+      proven bound; ``True`` starts it);
+    * tree: ``park_tree`` (park the tree while an outside feed's bound leads);
     * lanes: ``gpu_jump`` (``False`` shuts the GPU jump chains down after
       their launch in flight, freeing their device memory; ``True`` starts
       new chains, also when they were off at the start);
@@ -13909,6 +13916,8 @@ class _BranchAndBound:
         # and the proof (``disable_jaddle_lb``, ``_highs_only``), outermost
         # search only (sub-searches keep their own bounds).
         self.disable_jaddle_lb = bool(disable_jaddle_lb) and interrupt is None
+        self.jaddle_lb_live = not self.disable_jaddle_lb
+        self.retired_feed_floor = -np.inf
         if self.disable_jaddle_lb and not self.outside_feed:
             raise ValueError(
                 "disable_jaddle_lb needs feed_highs=True (or feed_scip=True):"
@@ -15690,6 +15699,68 @@ class _BranchAndBound:
         feed.start()
         return feed
 
+    def sync_feed(self, name, on):
+        """Stop or start one outside lower-bound feed (``feed_highs``,
+        ``feed_scip``, ``feed_lean``) from ``settings_queue``. Stopping
+        cancels the feed thread while preserving its already-proven bound;
+        restarting records the old bound in ``retired_feed_floor`` first."""
+        if name == "feed_highs":
+            attr, kind, opts, log_file = (
+                "highs_feed",
+                _HighsFeed,
+                self.highs_feed_options,
+                self.highs_feed_log,
+            )
+        elif name == "feed_scip":
+            attr, kind, opts, log_file = (
+                "scip_feed",
+                _ScipFeed,
+                self.scip_feed_options,
+                self.scip_feed_log,
+            )
+        elif name == "feed_lean":
+            if on and self.tree == "lean":
+                return False, "already running tree='lean'"
+            lean_opts = dict(self.feed_lean_options)
+            lean_opts["_base_settings"] = self.settings
+            attr, kind, opts, log_file = (
+                "lean_feed",
+                _LeanFeed,
+                lean_opts,
+                self.lean_feed_log,
+            )
+        else:
+            return False, f"unknown feed {name!r}"
+
+        feed = getattr(self, attr)
+        old = bool(feed is not None and not feed.done() and not feed.cancelled)
+        if not on:
+            setattr(self, name, False)
+            if feed is not None and not feed.done():
+                feed.cancel()
+            self.outside_feed = any(
+                not f.done() and not f.cancelled for f in self.feeds
+            )
+            return old, None
+
+        if old:
+            setattr(self, name, True)
+            self.outside_feed = True
+            return old, None
+
+        if feed is not None and feed.contradiction is None:
+            fb = self.round_bound(feed.bound())
+            if np.isfinite(fb):
+                self.retired_feed_floor = max(self.retired_feed_floor, fb)
+        started = self.start_feed(kind, opts, log_file)
+        if started is None:
+            setattr(self, name, False)
+            return old, f"{kind.name} feed could not be started"
+        setattr(self, attr, started)
+        setattr(self, name, True)
+        self.outside_feed = True
+        return old, None
+
     def start_gpu_jump(self):
         """Start the GPU jump chains (``gpu_jump``) when a CUDA device and
         ``numba-cuda`` are there; otherwise say why, and search on without."""
@@ -15849,12 +15920,25 @@ class _BranchAndBound:
                 reason = "tree cuts were off at the start"
             elif name == "dual_polish" and value and not self.dual_polish_sweeps:
                 reason = "dual polish was off at the start"
-            elif name == "park_tree" and value and not self.outside_feed:
-                reason = "feed_highs and feed_scip are off"
+            elif name == "jaddle_lb" and value and self.disable_jaddle_lb:
+                reason = "disable_jaddle_lb was set at the start"
+            elif name == "feed_lean" and value and self.tree == "lean":
+                reason = "already running tree='lean'"
+            elif name == "park_tree" and value and not any(
+                not f.done() and not f.cancelled for f in self.feeds
+            ):
+                reason = "no lower-bound feed is running"
             elif name == "gpu_jump" and value and self.gpu_jump_lane is None and (
                 self.gpu_jump_chains < 1 or self.gpu_jump_moves < 1
             ):
                 reason = "gpu_jump_chains and gpu_jump_moves must be at least 1"
+            if reason is None and name in ("feed_highs", "feed_scip", "feed_lean"):
+                old, reason = self.sync_feed(name, value)
+                if reason is None:
+                    queue.applied.append((time.time() - self.start, name, old, value))
+                    if self.verbose:
+                        print(f"settings_queue: {name} {old!r} -> {value!r}")
+                    continue
             if reason is None and (name in _LIVE_HEURISTICS or name == "heuristics"):
                 old, reason = self.switch_heuristics(name, value)
                 if reason is None:
@@ -15876,6 +15960,12 @@ class _BranchAndBound:
                 setattr(self, attribute, value)
                 if name == "gpu_jump":
                     self.sync_gpu_jump()
+                elif name == "jaddle_lb":
+                    if not value and not self.parked:
+                        self.set_parked(True, "jaddle_lb turned off")
+                    elif value and self.parked:
+                        self.park_behind_since = None
+                        self.set_parked(False, "jaddle_lb turned on")
             queue.applied.append((time.time() - self.start, name, old, value))
             if self.verbose:
                 print(f"settings_queue: {name} {old!r} -> {value!r}")
@@ -15901,6 +15991,15 @@ class _BranchAndBound:
                     locked[name] = f"{name} was off at the start"
             elif name == "max_seconds":
                 value = None if self.deadline is None else self.deadline - self.start
+            elif name == "feed_highs":
+                f = self.highs_feed
+                value = bool(f is not None and not f.done() and not f.cancelled)
+            elif name == "feed_scip":
+                f = self.scip_feed
+                value = bool(f is not None and not f.done() and not f.cancelled)
+            elif name == "feed_lean":
+                f = self.lean_feed
+                value = bool(f is not None and not f.done() and not f.cancelled)
             else:
                 value = getattr(self, attribute, None)
             if value is not None:
@@ -15912,8 +16011,12 @@ class _BranchAndBound:
             locked["tree_cuts"] = "tree cuts were off at the start"
         if not self.dual_polish_sweeps:
             locked["dual_polish"] = "dual polish was off at the start"
-        if not self.outside_feed:
-            locked["park_tree"] = "feed_highs and feed_scip are off"
+        if self.disable_jaddle_lb:
+            locked["jaddle_lb"] = "disable_jaddle_lb was set at the start"
+        if self.tree == "lean":
+            locked["feed_lean"] = "already running tree='lean'"
+        if not any(not f.done() and not f.cancelled for f in self.feeds):
+            locked["park_tree"] = "no lower-bound feed is running"
         if self.gpu_jump_lane is None and (self.gpu_jump_chains < 1 or self.gpu_jump_moves < 1):
             locked["gpu_jump"] = "gpu_jump_chains and gpu_jump_moves must be at least 1"
         return values, locked, {"strong_candidates": int(self.strong_screen)}
@@ -16072,10 +16175,10 @@ class _BranchAndBound:
         )
 
     def highs_floor(self):
-        """The best outside dual bound (``feed_highs``, ``feed_scip``),
-        rounded as the search's."""
+        """The best outside dual bound (``feed_highs``, ``feed_scip``,
+        ``feed_lean``), rounded as the search's."""
         return max(
-            (self.round_bound(feed.bound()) for feed in self.feeds), default=-np.inf
+            [self.retired_feed_floor, *(self.round_bound(feed.bound()) for feed in self.feeds)]
         )
 
     def floor_holder(self):
@@ -16116,10 +16219,14 @@ class _BranchAndBound:
         without closing it (a time limit or an error), or the tree's bound
         is within the margin again. Checked at most every
         ``_PARK_CHECK_SECONDS``: the frontier bound walks the open nodes."""
+        if not self.jaddle_lb_live:
+            if not self.parked:
+                self.set_parked(True, "jaddle_lb turned off")
+            return True
         feeds = self.feeds
         if self.parked and self.park_tree and feeds and self.highs_feed_closed():
             return True  # a feed closed the search: it stops at its next time check
-        if not self.park_tree or all(feed.done() for feed in feeds):
+        if not self.park_tree or not feeds or all(feed.done() for feed in feeds):
             if self.parked:
                 reason = (
                     "park_tree turned off"
@@ -16257,8 +16364,11 @@ class _BranchAndBound:
             "solver": "Jaddle",
             "bound": value(own),
             "gap": gap_of(own),
-            "live": not self.interrupt.is_set(),
-            "status": None,
+            "live": bool(self.jaddle_lb_live and not self.interrupt.is_set()),
+            "status": (
+                "off" if not self.jaddle_lb_live
+                else ("parked" if self.parked else None)
+            ),
             "distrusted": None,
             "holds": not held_outside,
         }]
@@ -16290,8 +16400,8 @@ class _BranchAndBound:
                 "solver": getattr(feed, "name", "HiGHS"),
                 "bound": value(fb),
                 "gap": gap_of(fb),
-                "live": not feed.done(),
-                "status": feed.status,
+                "live": bool(not feed.done() and not feed.cancelled),
+                "status": feed.status or ("stopping" if feed.cancelled else None),
                 "distrusted": feed.contradiction,
                 "holds": held_outside and feed is holder,
             })
@@ -21286,6 +21396,8 @@ class _BranchAndBound:
             self.collect_heuristics()
             if self.root_closed():
                 return result  # the caller closes the root
+            if not self.jaddle_lb_live:
+                break
             round_started = time.time()
             solution = result["solution"]
             x = np.asarray(solution.primal, np.float64)
@@ -28062,6 +28174,12 @@ class _BranchAndBound:
             # (``changes`` ``None``), with the cuts as rows.
             self.push(root)
             # The root is in the queue now, and holds the bound from there.
+            self.active_bound = self.active_proven = np.inf
+            self.tree_started = True
+            self.log(" ", None, force=True)
+            return None
+        if not self.jaddle_lb_live:
+            self.push(root)
             self.active_bound = self.active_proven = np.inf
             self.tree_started = True
             self.log(" ", None, force=True)

@@ -373,6 +373,7 @@ def test_lean_cuts_adds_rust_gmi_cuts():
         gub_cover_cuts=False,
         zero_half_cuts=False,
         tree_cut_every=2,
+        max_tree_cuts_per_round=32,
         tree_cut_rows=100,
         tree_cut_async=True,
         lean_threads=2,
@@ -1218,6 +1219,194 @@ def test_cold_root_simplex_all_lp_classes_and_zero_highs_lean_tree(monkeypatch):
     )
     assert_solved(res, mip_gap, ref)
     assert highs_calls == [], f"Expected zero HiGHS calls, got {len(highs_calls)}"
+
+
+def test_switchboard_toggles_lower_bound_feeds_and_jaddle_lb():
+    """COGNITO's switchboard and SettingsQueue must expose ``jaddle_lb``,
+    ``feed_highs``, ``feed_scip``, and ``feed_lean`` and allow turning feeds
+    and Jaddle's own lower-bound tree off/on live during a solve."""
+    import importlib.util
+    import threading
+    import time
+    from pathlib import Path
+
+    # 1. Verify server.py discovers all 4 live boolean switches via AST.
+    srv_path = Path(__file__).resolve().parents[1] / "jaddle-cognito" / "app" / "server.py"
+    spec = importlib.util.spec_from_file_location("_cognito_server_sb_test", srv_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for name in ("jaddle_lb", "feed_highs", "feed_scip", "feed_lean"):
+        assert name in mod.LIVE, f"{name} missing from server.LIVE"
+        assert mod.LIVE[name]["type"] == "bool"
+        assert mod.coerce_setting(name, False) is False
+        assert mod.coerce_setting(name, True) is True
+
+    # 2. Deterministic state-machine check on _BranchAndBound for all 4 switches,
+    #    solver_bounds reporting, retired_feed_floor preservation, and locks.
+    class _MockFeed:
+        def __init__(self, name, mark, bnd):
+            self.name, self.mark, self._bnd = name, mark, bnd
+            self.cancelled = False
+            self.contradiction = None
+            self.status = None
+            self._done = False
+
+        def bound(self):
+            return self._bnd
+
+        def done(self):
+            return self._done
+
+        def cancel(self):
+            self.cancelled = True
+            self.status = "Interrupted"
+            self._done = True
+
+    from test_mip import jm_settings
+
+    mip_small = generalised_assignment(seed=3, agents=4, jobs=8)
+    sq = jm.SettingsQueue()
+    search = jm._BranchAndBound(
+        mip_small,
+        **{**jm_settings(), "feed_highs": True, "feed_scip": True, "feed_lean": True, "settings_queue": sq},
+    )
+    search.start = time.time()
+    search.highs_feed = _MockFeed("HiGHS", "h", 10.0)
+    search.scip_feed = _MockFeed("SCIP", "s", 12.0)
+    search.lean_feed = _MockFeed("Lean", "n", 11.0)
+    vals, locked, _ = search.live_settings()
+    assert vals["jaddle_lb"] is True
+    assert vals["feed_highs"] is True
+    assert vals["feed_scip"] is True
+    assert vals["feed_lean"] is True
+    assert "jaddle_lb" not in locked
+
+    # Turn off all 3 feeds and Jaddle's own lower-bound tree together.
+    sq.put(jaddle_lb=False, feed_highs=False, feed_scip=False, feed_lean=False)
+    search.apply_settings_queue()
+    assert search.highs_feed.cancelled is True
+    assert search.scip_feed.cancelled is True
+    assert search.lean_feed.cancelled is True
+    assert search.jaddle_lb_live is False
+    assert search.tree_parked() is True
+    vals2, locked2, _ = search.live_settings()
+    assert vals2["jaddle_lb"] is False
+    assert vals2["feed_highs"] is False
+    assert vals2["feed_scip"] is False
+    assert vals2["feed_lean"] is False
+    assert "park_tree" in locked2  # no live feed left
+    sb = {r["solver"]: r for r in search.solver_bounds()}
+    assert sb["Jaddle"]["live"] is False and sb["Jaddle"]["status"] == "off"
+    assert sb["HiGHS"]["live"] is False
+    assert sb["SCIP"]["live"] is False
+    assert sb["Lean"]["live"] is False
+    # Already-proven feed bound (12.0) stays valid in highs_floor.
+    assert search.highs_floor() >= 12.0
+
+    # Turn jaddle_lb back ON -> immediately unparks.
+    sq.put(jaddle_lb=True)
+    search.apply_settings_queue()
+    assert search.jaddle_lb_live is True
+    assert search.parked is False
+    assert search.tree_parked() is False
+
+    # Verify lock when disable_jaddle_lb=True at start.
+    sq_dis = jm.SettingsQueue()
+    search_dis = jm._BranchAndBound(
+        mip_small,
+        **{**jm_settings(), "feed_highs": True, "disable_jaddle_lb": True, "settings_queue": sq_dis},
+    )
+    search_dis.start = time.time()
+    vals_d, locked_d, _ = search_dis.live_settings()
+    assert vals_d["jaddle_lb"] is False
+    assert "jaddle_lb" in locked_d
+    sq_dis.put(jaddle_lb=True)
+    search_dis.apply_settings_queue()
+    assert search_dis.jaddle_lb_live is False
+    assert any(name == "jaddle_lb" for name, _, _ in sq_dis.skipped)
+
+    # 3. Real end-to-end solve with pre-queued jaddle_lb=False -> parks -> thread re-enables -> Optimal.
+    ref = reference(mip_small)
+    sq_live = jm.SettingsQueue()
+    status = jm.SearchStatus(every=0.02)
+    sq_live.put(jaddle_lb=False)
+
+    def resume():
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            snap = status.snapshot()
+            if snap is not None and snap["settings"].get("jaddle_lb") is False:
+                time.sleep(0.05)
+                sq_live.put(jaddle_lb=True)
+                return
+            time.sleep(0.01)
+
+    t = threading.Thread(target=resume, daemon=True)
+    t.start()
+    res = solve(
+        mip_small,
+        **LEAN_ONLY,
+        cuts=False,
+        tree_cuts=False,
+        lean_threads=1,
+        settings_queue=sq_live,
+        status=status,
+        max_seconds=10.0,
+    )
+    t.join(timeout=5.0)
+    assert_solved(res, mip_small, ref)
+    changes = [(name, old, new) for _, name, old, new in res["settings_changes"]]
+    assert ("jaddle_lb", True, False) in changes
+    assert ("jaddle_lb", False, True) in changes
+
+
+def test_cognito_solve_settings_save_load_delete_and_validate(tmp_path, monkeypatch):
+    """COGNITO's settings file backend must save, list, load, validate, and
+    delete JSON preset files cleanly while rejecting invalid names/values."""
+    import importlib.util
+    from pathlib import Path
+
+    srv_path = Path(__file__).resolve().parents[1] / "jaddle-cognito" / "app" / "server.py"
+    spec = importlib.util.spec_from_file_location("_cognito_server_presets_test", srv_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "SETTINGS_DIR", tmp_path / "settings")
+
+    assert mod.list_settings_presets()["presets"] == []
+
+    # Save a valid preset (with optional .json extension stripped).
+    payload = {"batch_size": 32, "feed_lean": True, "cuts": False, "mip_rel_gap": 1e-3}
+    saved = mod.save_settings_preset({"name": "fast_lean.json", "settings": payload})
+    assert saved["ok"] is True
+    assert saved["name"] == "fast_lean"
+    assert saved["file"] == "fast_lean.json"
+    assert saved["count"] == 4
+
+    # List and load it back.
+    listed = mod.list_settings_presets()["presets"]
+    assert len(listed) == 1 and listed[0]["name"] == "fast_lean" and listed[0]["count"] == 4
+    loaded = mod.load_settings_preset("fast_lean")
+    assert loaded["settings"] == payload
+
+    # Validate arbitrary imported payload and reject invalid keys / types / path traversal.
+    assert mod.validate_settings_payload({"settings": payload})["settings"] == payload
+    with pytest.raises(ValueError):
+        mod.save_settings_preset({"name": "../escape", "settings": payload})
+    with pytest.raises(ValueError):
+        mod.validate_settings_payload({"settings": {"not_a_real_setting": 1}})
+    with pytest.raises(ValueError):
+        mod.validate_settings_payload({"settings": {"batch_size": "thirty-two"}})
+    with pytest.raises(ValueError):
+        mod.validate_settings_payload({"settings": {"status": None}})
+
+    # Delete preset and verify it is gone.
+    deleted = mod.delete_settings_preset({"name": "fast_lean"})
+    assert deleted == {"ok": True, "name": "fast_lean"}
+    assert mod.list_settings_presets()["presets"] == []
+    with pytest.raises(ValueError):
+        mod.load_settings_preset("fast_lean")
+
+
 
 
 

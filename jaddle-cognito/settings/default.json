@@ -1,0 +1,14 @@
+{
+  "approx_gomory_cuts": true,
+  "checkpoint_every": 600,
+  "device": "gpu",
+  "exact_nodes": 4,
+  "exact_plunges": true,
+  "feed_lean": true,
+  "mod_k_cuts": true,
+  "node_policy": true,
+  "node_precision": "float32",
+  "plunge_depth": 40,
+  "plunge_gap": 0.5,
+  "verbose": true
+}

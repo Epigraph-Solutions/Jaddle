@@ -315,6 +315,21 @@
     <input id="ss-search" type="search" placeholder="Filter by name or description…" spellcheck="false" autocomplete="off">
     <label class="check small"><input type="checkbox" id="ss-only"> Only those not at jm.solve's default</label>
   </div>
+  <div class="ss-presets">
+    <span class="small muted">Settings file</span>
+    <select id="ss-preset" aria-label="Saved settings file">
+      <option value="">— Saved settings —</option>
+    </select>
+    <button type="button" class="btn" id="ss-load" title="Load the selected saved settings file">Load</button>
+    <button type="button" class="btn" id="ss-delete" title="Delete the selected saved settings file">Delete</button>
+    <span class="ss-sep"></span>
+    <input id="ss-name" type="text" placeholder="Preset name…" spellcheck="false" autocomplete="off" aria-label="Settings file name">
+    <button type="button" class="btn" id="ss-save" title="Save current settings to this named JSON file">Save</button>
+    <div class="spacer"></div>
+    <button type="button" class="btn" id="ss-import" title="Load a .json settings file from disk">Import file…</button>
+    <button type="button" class="btn" id="ss-export" title="Download current settings as a .json file">Export .json</button>
+    <input type="file" id="ss-file" accept=".json,application/json" hidden>
+  </div>
   <div class="sb-body" id="ss-body"></div>
   <div class="sb-foot">
     <span id="ss-total" class="sb-count"></span>

@@ -707,11 +707,12 @@ function showClaimForm() {
 // ---------- switchboard: every live setting at its current value ----------
 // Groups by what the settings do (SettingsQueue's docstring); a name missing here lands in "Other".
 const SB_GROUPS = [
+  ["Lower-bound solvers", ["jaddle_lb", "feed_highs", "feed_scip", "feed_lean", "park_tree"]],
   ["Limits", ["mip_rel_gap", "mip_abs_gap", "max_nodes", "max_seconds", "verbose"]],
   ["Heuristic pacing", ["heuristic_effort", "heuristic_every", "rins_every", "rins_seconds", "dive_every", "round_repair_every"]],
   ["Branching", ["reliability_threshold", "strong_candidates", "strong_epochs"]],
   ["Cuts and bounds", ["tree_cuts", "tree_cut_every", "cut_age", "dual_polish"]],
-  ["Tree and lanes", ["park_tree", "gpu_jump"]],
+  ["Lanes", ["gpu_jump"]],
 ];
 const SB = { base: {}, edits: {}, bad: new Set(), locked: {}, limits: {}, known: false };
 const sbFmt = (v) => v === null ? "none" : v === undefined ? "?" : typeof v === "boolean" ? (v ? "on" : "off") : String(+(+v).toPrecision(10));
@@ -746,10 +747,22 @@ function renderSwitchboard() {
   sbFooter();
 }
 
+const SB_HINTS = {
+  jaddle_lb: "Jaddle's own B&B tree",
+  feed_highs: "HiGHS lower-bound feed",
+  feed_scip: "SCIP lower-bound feed",
+  feed_lean: "Rust lean-tree feed",
+  heuristics: "all of them, and gpu_jump",
+};
+
 function sbSwitch(spec) {
   const name = spec.name, base = SB.base[name], value = name in SB.edits ? SB.edits[name] : base;
   const changed = name in SB.edits, lock = SB.locked[name] && SB.locked[name].replace(name + " was", "was");
-  const sub = lock && base !== true ? lock : changed ? `was ${sbFmt(base)}` : base === undefined ? "current value unknown" : name === "heuristics" ? "all of them, and gpu_jump" : `${sbFmt(base)} now`;
+  const hint = SB_HINTS[name];
+  const sub = lock && base !== true ? lock
+    : changed ? `was ${sbFmt(base)}`
+    : base === undefined ? (hint || "current value unknown")
+    : hint ? `${sbFmt(base)} now · ${hint}` : `${sbFmt(base)} now`;
   const b = el("button", { type: "button", class: "sw" + (value === true ? " on" : value === undefined ? " unknown" : "") + (changed ? " changed" : "") + (name === "heuristics" ? " master" : ""),
     role: "switch", "aria-checked": String(value === true), title: lock || "" },
     el("span", { class: "sw-text" }, el("span", { class: "sw-name", text: name }), el("span", { class: "sw-sub", text: sub })),
@@ -1150,7 +1163,7 @@ function setAgentHidden(hidden) {
 // ---------- solve settings: jm.solve's own, for the next Run or Orchestrate ----------
 // The page keeps the choices (SS.edits) for the open run folder only; Run passes them as the
 // seed's extra settings, Orchestrate writes them into the prompt's seed script.
-const SS = { view: null, edits: {}, bad: new Set() };
+const SS = { view: null, edits: {}, bad: new Set(), presets: [], presetDir: "" };
 const ssSame = (x, y) => JSON.stringify(x) === JSON.stringify(y);
 const ssShow = (v) => v === null || v === undefined ? "none" : typeof v === "boolean" ? (v ? "on" : "off")
   : typeof v === "string" ? JSON.stringify(v) : typeof v === "number" ? String(v) : JSON.stringify(v);
@@ -1166,9 +1179,141 @@ function ssReset() { SS.edits = {}; SS.bad = new Set(); ssBadge(); }
 async function openSolveSettings() {
   try { SS.view = await get("/api/solve_settings", S.dir ? { dir: S.dir } : {}); } catch (x) { toast(x.message, true); return; }
   $("ss-source").textContent = `jm.solve's ${SS.view.params.length} settings, at the values of ${SS.view.source}`;
+  await refreshSolvePresets();
   renderSolveSettings();
   $("solve-dialog").showModal();
   $("ss-search").focus();
+}
+
+function ssCollectEffective() {
+  const out = {};
+  if (!SS.view) return out;
+  for (const p of SS.view.params) {
+    if (SS.view.owned[p.name]) continue;
+    const base = ssBase(p);
+    const val = p.name in SS.edits ? SS.edits[p.name] : base;
+    if (p.name in SS.edits || !ssSame(val, p.default)) out[p.name] = val;
+  }
+  return out;
+}
+
+function ssApplyLoaded(settings) {
+  SS.edits = {};
+  SS.bad = new Set();
+  const byName = new Map(SS.view.params.map((p) => [p.name, p]));
+  for (const [name, value] of Object.entries(settings)) {
+    const p = byName.get(name);
+    if (!p || SS.view.owned[name]) continue;
+    if (!ssSame(value, ssBase(p))) SS.edits[name] = value;
+  }
+  ssBadge();
+  renderSolveSettings();
+}
+
+async function refreshSolvePresets(selectName = null) {
+  const sel = $("ss-preset");
+  const prev = selectName !== null ? selectName : sel.value;
+  try {
+    const res = await get("/api/solve_settings/presets");
+    SS.presets = res.presets || [];
+    SS.presetDir = res.dir || "";
+  } catch {
+    SS.presets = [];
+  }
+  sel.replaceChildren(
+    el("option", { value: "", text: SS.presets.length ? "— Saved settings —" : "— No saved settings —" }),
+    ...SS.presets.map((p) => el("option", { value: p.name, text: `${p.name} (${p.count})` }))
+  );
+  if (prev && SS.presets.some((p) => p.name === prev)) sel.value = prev;
+  if (sel.value && !$("ss-name").value.trim()) $("ss-name").value = sel.value;
+  ssPresetButtons();
+}
+
+function ssPresetButtons() {
+  const hasSel = !!$("ss-preset").value;
+  const hasName = !!$("ss-name").value.trim();
+  $("ss-load").disabled = !hasSel;
+  $("ss-delete").disabled = !hasSel;
+  $("ss-save").disabled = !hasName || SS.bad.size > 0;
+  $("ss-export").disabled = SS.bad.size > 0;
+}
+
+async function ssLoadSelected() {
+  const name = $("ss-preset").value;
+  if (!name) return;
+  try {
+    const res = await get("/api/solve_settings/preset", { name });
+    ssApplyLoaded(res.settings || {});
+    $("ss-name").value = res.name;
+    ssPresetButtons();
+    toast(`Loaded settings "${res.file}" (${Object.keys(res.settings || {}).length} settings)`);
+  } catch (x) {
+    toast(x.message, true);
+  }
+}
+
+async function ssSavePreset() {
+  if (SS.bad.size) { toast(`Fix ${[...SS.bad].join(", ")} before saving`, true); return; }
+  const name = $("ss-name").value.trim();
+  if (!name) { $("ss-name").focus(); return; }
+  try {
+    const settings = ssCollectEffective();
+    const res = await post("/api/solve_settings/preset", { name, settings });
+    $("ss-name").value = res.name;
+    await refreshSolvePresets(res.name);
+    toast(`Saved "${res.file}" (${res.count} setting${res.count === 1 ? "" : "s"})`);
+  } catch (x) {
+    toast(x.message, true);
+  }
+}
+
+async function ssDeleteSelected() {
+  const name = $("ss-preset").value;
+  if (!name) return;
+  if (!confirm(`Delete saved settings file "${name}.json"?`)) return;
+  try {
+    await post("/api/solve_settings/preset/delete", { name });
+    if ($("ss-name").value.trim() === name) $("ss-name").value = "";
+    await refreshSolvePresets("");
+    toast(`Deleted "${name}.json"`);
+  } catch (x) {
+    toast(x.message, true);
+  }
+}
+
+async function ssImportFile(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { throw new Error(`${file.name} is not valid JSON`); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`${file.name} must contain a JSON object of setting names to values`);
+    }
+    const res = await post("/api/solve_settings/validate", { settings: parsed });
+    ssApplyLoaded(res.settings || {});
+    toast(`Imported "${file.name}" (${Object.keys(res.settings || {}).length} settings)`);
+  } catch (x) {
+    toast(x.message, true);
+  } finally {
+    $("ss-file").value = "";
+  }
+}
+
+function ssExportFile() {
+  if (SS.bad.size) { toast(`Fix ${[...SS.bad].join(", ")} before exporting`, true); return; }
+  const settings = ssCollectEffective();
+  const baseName = $("ss-name").value.trim() || $("ss-preset").value || "jaddle_settings";
+  const blob = new Blob([JSON.stringify(settings, null, 2) + "\n"], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = baseName.endsWith(".json") ? baseName : `${baseName}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast(`Exported ${a.download} (${Object.keys(settings).length} settings)`);
 }
 
 // A typed value: empty or none -> null, true/false, a number, JSON for [ { ", else the text itself.
@@ -1260,6 +1405,7 @@ function ssFooter() {
   $("ss-note").textContent = SS.bad.size ? `Fix ${[...SS.bad].join(", ")}: those values are not kept.`
     : n ? "Used by the next Run (as the seed's extra settings) and Orchestrate (written into the prompt's seed script)." : "";
   $("ss-reset").disabled = !n && !SS.bad.size;
+  ssPresetButtons();
 }
 
 function setupSolveSettings() {
@@ -1267,6 +1413,18 @@ function setupSolveSettings() {
   $("ss-close").addEventListener("click", () => $("solve-dialog").close());
   $("ss-done").addEventListener("click", () => $("solve-dialog").close());
   $("ss-reset").addEventListener("click", () => { ssReset(); renderSolveSettings(); });
+  $("ss-preset").addEventListener("change", () => {
+    if ($("ss-preset").value) $("ss-name").value = $("ss-preset").value;
+    ssPresetButtons();
+  });
+  $("ss-name").addEventListener("input", ssPresetButtons);
+  $("ss-name").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); ssSavePreset(); } });
+  $("ss-load").addEventListener("click", ssLoadSelected);
+  $("ss-save").addEventListener("click", ssSavePreset);
+  $("ss-delete").addEventListener("click", ssDeleteSelected);
+  $("ss-import").addEventListener("click", () => $("ss-file").click());
+  $("ss-file").addEventListener("change", (e) => ssImportFile(e.target.files && e.target.files[0]));
+  $("ss-export").addEventListener("click", ssExportFile);
   let timer = 0;
   $("ss-search").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(renderSolveSettings, 120); });
   $("ss-only").addEventListener("change", renderSolveSettings);

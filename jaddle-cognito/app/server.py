@@ -45,6 +45,8 @@ STATIC = HERE / "static"
 COGNITO = HERE.parent
 REPO = COGNITO.parent
 MIP_SOURCE = REPO / "jaddle" / "jaddle_mip.py"
+SETTINGS_DIR = COGNITO / "settings"
+PRESET_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 sys.path.insert(0, str(COGNITO))
 from create_prompt import FIELD, TEMPLATE  # noqa: E402  (the template and its placeholder pattern)
@@ -390,6 +392,72 @@ def check_solve_settings(settings):
                 raise ValueError(f"'{name}' takes a number")
         out[name] = value
     return out
+
+
+def preset_path(name):
+    """Validated path inside SETTINGS_DIR for a named settings JSON file."""
+    raw = str(name or "").strip()
+    if raw.lower().endswith(".json"):
+        raw = raw[:-5]
+    if not PRESET_NAME.match(raw) or ".." in raw:
+        raise ValueError("preset name must start with a letter or digit and use only letters, digits, ., _ or -")
+    return raw, SETTINGS_DIR / f"{raw}.json"
+
+
+def list_settings_presets():
+    """Saved jm.solve settings JSON files in SETTINGS_DIR."""
+    presets = []
+    if SETTINGS_DIR.is_dir():
+        for path in sorted(SETTINGS_DIR.glob("*.json"), key=lambda p: p.name.lower()):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                st = path.stat()
+                presets.append({
+                    "name": path.stem,
+                    "file": path.name,
+                    "count": len(data),
+                    "mtime": st.st_mtime,
+                })
+            except (OSError, ValueError):
+                continue
+    return {"dir": str(SETTINGS_DIR), "presets": presets}
+
+
+def load_settings_preset(name):
+    stem, path = preset_path(name)
+    if not path.is_file():
+        raise ValueError(f"settings file '{stem}.json' not found")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"'{stem}.json' is not valid JSON: {exc}") from None
+    checked = check_solve_settings(raw)
+    return {"name": stem, "file": path.name, "path": str(path), "settings": checked}
+
+
+def save_settings_preset(body):
+    stem, path = preset_path(body.get("name"))
+    checked = check_solve_settings(body.get("settings") or {})
+    SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(checked, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+    return {"ok": True, "name": stem, "file": path.name, "path": str(path), "count": len(checked)}
+
+
+def delete_settings_preset(body):
+    stem, path = preset_path(body.get("name"))
+    if not path.is_file():
+        raise ValueError(f"settings file '{stem}.json' not found")
+    path.unlink()
+    return {"ok": True, "name": stem}
+
+
+def validate_settings_payload(body):
+    checked = check_solve_settings(body.get("settings"))
+    return {"ok": True, "settings": checked}
 
 
 def bake_seed(seed_text, settings):
@@ -1499,6 +1567,9 @@ def signal_process(body, roles=None):
 POSTS = {
     "/api/settings": post_setting,
     "/api/settings/batch": post_settings,
+    "/api/solve_settings/preset": save_settings_preset,
+    "/api/solve_settings/preset/delete": delete_settings_preset,
+    "/api/solve_settings/validate": validate_settings_payload,
     "/api/claim": post_claim,
     "/api/cuts": post_cuts,
     "/api/resend": post_resend,
@@ -1587,6 +1658,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"log": path.name, "lines": feed_log_tail(path)})
             if url.path == "/api/solve_settings":
                 return self.send_json(clean(solve_settings_view(run_dir_from(q["dir"]) if q.get("dir") else None)))
+            if url.path == "/api/solve_settings/presets":
+                return self.send_json(clean(list_settings_presets()))
+            if url.path == "/api/solve_settings/preset":
+                return self.send_json(clean(load_settings_preset(q.get("name"))))
             if url.path == "/api/complete":
                 return self.send_json(complete_path(q.get("path", ""), dirs_only=q.get("dirs") == "1"))
             if url.path == "/api/agent":
