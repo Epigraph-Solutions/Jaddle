@@ -10604,14 +10604,6 @@ def _log_legend(sources, width=80):
             line = "    "
         line += " " + entry
     lines.append(line)
-    marks = [
-        ("M", "h => HiGHS's (feed_highs)"),
-        ("m", "s => SCIP's (feed_scip)"),
-        ("r", "n => Lean's (feed_lean)"),
-    ]
-    held = [text for mark, text in marks if mark in sources]
-    if held:
-        lines.append("BestBound: j => Jaddle's; " + "; ".join(held))
     return "\n".join(lines)
 
 
@@ -16250,6 +16242,12 @@ class _BranchAndBound:
         def value(bound):
             return self.model_value(bound) if np.isfinite(bound) else None
 
+        def gap_of(bound):
+            if self.incumbent is None or not np.isfinite(bound):
+                return None
+            g = self.gap(bound)
+            return float(g) if np.isfinite(g) else None
+
         reported = self.proven_bound()
         holder = self.floor_holder()
         outside = self.highs_floor()
@@ -16258,6 +16256,7 @@ class _BranchAndBound:
         out = [{
             "solver": "Jaddle",
             "bound": value(own),
+            "gap": gap_of(own),
             "live": not self.interrupt.is_set(),
             "status": None,
             "distrusted": None,
@@ -16275,6 +16274,7 @@ class _BranchAndBound:
             out.append({
                 "solver": "Lagrange",
                 "bound": value(self.lagrange_floor),
+                "gap": gap_of(self.lagrange_floor),
                 "live": lane is not None and lane.running(),
                 # Why it is not running: no structure, or stopped.
                 "status": (
@@ -16285,9 +16285,11 @@ class _BranchAndBound:
                 "holds": holds,
             })
         for feed in self.feeds:
+            fb = self.round_bound(feed.bound())
             out.append({
                 "solver": getattr(feed, "name", "HiGHS"),
-                "bound": value(self.round_bound(feed.bound())),
+                "bound": value(fb),
+                "gap": gap_of(fb),
                 "live": not feed.done(),
                 "status": feed.status,
                 "distrusted": feed.contradiction,
@@ -18016,7 +18018,7 @@ class _BranchAndBound:
                 source=source,
             )
         )
-        self.log(source, bound, force=True)
+        self.log(source, None, force=True)
         if self.incumbent_callback is not None:
             entry = dict(self.history[-1], x=candidate.copy())
             try:
@@ -20050,7 +20052,12 @@ class _BranchAndBound:
             print(_LOG_HEADER, file=stream, flush=flush)
             print(file=stream, flush=flush)
         if bound is None:
-            bound = self.proven_bound()
+            if self.disable_jaddle_lb:
+                bound = -np.inf
+            elif self.outside_feed:
+                bound = self.proven_bound(feeds=False)
+            else:
+                bound = self.proven_bound()
             if threading.get_ident() == self.search_thread:
                 self.search_logged_bound = bound
             elif self.tree_started and self.search_logged_bound is not None:
@@ -20063,16 +20070,10 @@ class _BranchAndBound:
                 # falls, so the search's last one is a floor that holds.
                 bound = min(bound, self.search_logged_bound)
         best = np.inf if self.incumbent is None else self.incumbent[0]
-        # Who holds the bound, when an outside solver runs alongside:
-        # ``j`` the search, ``h`` HiGHS (``feed_highs``), ``s`` SCIP
-        # (``feed_scip``). Without one every bound is the search's: no mark.
+        # The Jaddle progress table tracks Jaddle's own proven bound only;
+        # overall multi-solver bounds are tracked in status.json's
+        # ``solver_bounds`` (COGNITO's Proven bound panel dropdown).
         bound_text = _log_value(self.model_value(bound))
-        if self.outside_feed and np.isfinite(bound):
-            outside = self.highs_floor()
-            if np.isfinite(outside) and outside >= bound:
-                bound_text += getattr(self.floor_holder(), "mark", "h")
-            else:
-                bound_text += "j"
         gap = self.gap(bound)
         if not np.isfinite(gap):
             gap_text = "inf"
@@ -20485,7 +20486,7 @@ class _BranchAndBound:
         line, then the status, bounds, gap, time and counts."""
         with self.log_lock:
             if self.log_header_printed:
-                self.log(" ", bound, force=True)
+                self.log(" ", None, force=True)
             self.log_closed = True  # no heartbeat line inside the report
         print()
         print("Solving report")

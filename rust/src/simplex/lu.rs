@@ -1,7 +1,8 @@
 //! Sparse Markowitz LU factorization with singleton peeling, threshold
-//! pivoting, hyper-sparse FTRAN/BTRAN (iterative Gilbert–Peierls DFS with
-//! dense fallback), and a zero-mutation PFI eta stack supporting O(1)
-//! snapshot/rollback for strong branching and cutoff probing.
+//! pivoting, dense Schur-complement tail, hyper-sparse FTRAN/BTRAN (iterative
+//! Gilbert–Peierls DFS with bounded dense fallback), and zero-mutation
+//! append-only Forrest–Tomlin (FT) updates supporting O(1) snapshot/rollback
+//! for strong branching and cutoff probing.
 
 use crate::simplex::matrix::TreeLp;
 
@@ -95,6 +96,7 @@ impl SparseVec {
     }
 
     /// Drop entries with `|v| <= tol` from `indices` and zero them in `values`.
+    #[allow(dead_code)]
     pub fn prune(&mut self, tol: f64) {
         let mut w = 0usize;
         for k in 0..self.indices.len() {
@@ -111,13 +113,24 @@ impl SparseVec {
     }
 }
 
-/// Reusable scratch memory for hyper-sparse FTRAN and BTRAN.
+/// Reusable scratch memory for hyper-sparse FTRAN/BTRAN and Forrest–Tomlin updates.
 pub struct LuWorkspace {
     dfs_vis: Vec<u32>,
     dfs_stamp: u32,
-    dfs_stack: Vec<(usize, usize)>,
-    post_order: Vec<usize>,
+    dfs_stack: Vec<(u32, usize)>,
+    post_order: Vec<u32>,
     perm_vec: SparseVec,
+    // Pre-captured FT row-eta (from BTRAN U^{-T} e_k) and spike (from FTRAN F L^{-1} P a_q).
+    ft_row_idx: Vec<u32>,
+    ft_row_val: Vec<f64>,
+    ft_row_max: f64,
+    ft_spike_idx: Vec<u32>,
+    ft_spike_val: Vec<f64>,
+    ft_spike_max: f64,
+    // Adaptive EWMA solve densities to skip wasted DFS on dense-fill LPs.
+    ftran_l_dens: f64,
+    btran_u_dens: f64,
+    dens_probe_ctr: u32,
 }
 
 impl LuWorkspace {
@@ -128,6 +141,15 @@ impl LuWorkspace {
             dfs_stack: Vec::with_capacity(m.min(256)),
             post_order: Vec::with_capacity(m.min(256)),
             perm_vec: SparseVec::new(m),
+            ft_row_idx: Vec::with_capacity(m.min(256)),
+            ft_row_val: Vec::with_capacity(m.min(256)),
+            ft_row_max: 0.0,
+            ft_spike_idx: Vec::with_capacity(m.min(256)),
+            ft_spike_val: Vec::with_capacity(m.min(256)),
+            ft_spike_max: 0.0,
+            ftran_l_dens: 0.0,
+            btran_u_dens: 0.0,
+            dens_probe_ctr: 0,
         }
     }
 
@@ -218,39 +240,49 @@ pub enum LuError {
     Singular,
 }
 
-/// Sparse LU factorization `P B Q = L U` plus an append-only PFI eta stack
-/// `B_t = B_0 E_1 ... E_t`.
+/// Sparse LU factorization `P B_0 Q = L U_0` plus zero-mutation append-only
+/// Forrest–Tomlin updates `P B_T Q = L F_1^{-1} ... F_T^{-1} U_T` with `u32`
+/// factor/update indices and O(1) snapshot/rollback.
 pub struct LuFactor {
     pub m: usize,
-    row_perm: Vec<usize>,
-    row_inv: Vec<usize>,
-    col_perm: Vec<usize>,
-    col_inv: Vec<usize>,
+    row_perm: Vec<u32>,
+    row_inv: Vec<u32>,
+    col_perm: Vec<u32>,
+    col_inv: Vec<u32>,
     u_diag: Vec<f64>,
     inv_u_diag: Vec<f64>,
 
     // Strictly lower L in CSC (for FTRAN) and CSR (for BTRAN).
     l_col_ptr: Vec<usize>,
-    l_col_idx: Vec<usize>,
+    l_col_idx: Vec<u32>,
     l_col_val: Vec<f64>,
     l_row_ptr: Vec<usize>,
-    l_row_idx: Vec<usize>,
+    l_row_idx: Vec<u32>,
     l_row_val: Vec<f64>,
 
-    // Strictly upper U in CSR (for BTRAN) and CSC (for FTRAN).
+    // Strictly upper U_0 in CSR (for BTRAN) and CSC (for FTRAN).
     u_row_ptr: Vec<usize>,
-    u_row_idx: Vec<usize>,
+    u_row_idx: Vec<u32>,
     u_row_val: Vec<f64>,
     u_col_ptr: Vec<usize>,
-    u_col_idx: Vec<usize>,
+    u_col_idx: Vec<u32>,
     u_col_val: Vec<f64>,
 
-    // PFI eta stack: B_t = B_0 E_1 ... E_t.
-    eta_piv: Vec<usize>,
-    eta_inv_piv: Vec<f64>,
-    eta_start: Vec<usize>,
-    eta_idx: Vec<usize>,
-    eta_val: Vec<f64>,
+    // Zero-mutation append-only Forrest–Tomlin state:
+    // `ver[k] == 0` for untouched U_0 slots, else 1-based step `t` of latest update.
+    ver: Vec<u32>,
+    ft_k: Vec<u32>,
+    ft_old_ver: Vec<u32>,
+    ft_old_diag: Vec<f64>,
+    ft_old_inv_diag: Vec<f64>,
+    // Row-etas F_t = I + e_{k_t} r_t^T
+    ft_r_start: Vec<usize>,
+    ft_r_idx: Vec<u32>,
+    ft_r_val: Vec<f64>,
+    // Replacement U spikes s^{(t)}
+    ft_s_start: Vec<usize>,
+    ft_s_idx: Vec<u32>,
+    ft_s_val: Vec<f64>,
 
     pub max_growth: f64,
 }
@@ -277,23 +309,29 @@ impl LuFactor {
             u_col_ptr: vec![0],
             u_col_idx: Vec::new(),
             u_col_val: Vec::new(),
-            eta_piv: Vec::new(),
-            eta_inv_piv: Vec::new(),
-            eta_start: vec![0],
-            eta_idx: Vec::new(),
-            eta_val: Vec::new(),
+            ver: Vec::new(),
+            ft_k: Vec::new(),
+            ft_old_ver: Vec::new(),
+            ft_old_diag: Vec::new(),
+            ft_old_inv_diag: Vec::new(),
+            ft_r_start: vec![0],
+            ft_r_idx: Vec::new(),
+            ft_r_val: Vec::new(),
+            ft_s_start: vec![0],
+            ft_s_idx: Vec::new(),
+            ft_s_val: Vec::new(),
             max_growth: 1.0,
         }
     }
 
     #[inline]
     pub fn eta_count(&self) -> usize {
-        self.eta_piv.len()
+        self.ft_k.len()
     }
 
     #[inline]
     pub fn eta_nnz(&self) -> usize {
-        self.eta_idx.len()
+        self.ft_r_idx.len() + self.ft_s_idx.len()
     }
 
     #[inline]
@@ -302,39 +340,62 @@ impl LuFactor {
     }
 
     #[inline]
-    pub fn snapshot_etas(&self) -> (usize, usize) {
-        (self.eta_piv.len(), self.eta_idx.len())
+    pub fn snapshot_etas(&self) -> (usize, usize, usize) {
+        (self.ft_k.len(), self.ft_r_idx.len(), self.ft_s_idx.len())
     }
 
     #[inline]
-    pub fn rollback_etas(&mut self, snap: (usize, usize)) {
-        let (count, nnz) = snap;
-        self.eta_piv.truncate(count);
-        self.eta_inv_piv.truncate(count);
-        self.eta_start.truncate(count + 1);
-        self.eta_idx.truncate(nnz);
-        self.eta_val.truncate(nnz);
+    pub fn rollback_etas(&mut self, snap: (usize, usize, usize)) {
+        let (count, r_nnz, s_nnz) = snap;
+        for t in (count..self.ft_k.len()).rev() {
+            let k = self.ft_k[t] as usize;
+            self.ver[k] = self.ft_old_ver[t];
+            self.u_diag[k] = self.ft_old_diag[t];
+            self.inv_u_diag[k] = self.ft_old_inv_diag[t];
+        }
+        self.ft_k.truncate(count);
+        self.ft_old_ver.truncate(count);
+        self.ft_old_diag.truncate(count);
+        self.ft_old_inv_diag.truncate(count);
+        self.ft_r_start.truncate(count + 1);
+        self.ft_r_idx.truncate(r_nnz);
+        self.ft_r_val.truncate(r_nnz);
+        self.ft_s_start.truncate(count + 1);
+        self.ft_s_idx.truncate(s_nnz);
+        self.ft_s_val.truncate(s_nnz);
     }
 
-    /// Push a PFI eta update for replacing column `p` of `B` with a column
-    /// whose FTRAN vector is `alpha_q`.
-    pub fn push_eta(&mut self, p: usize, alpha_q: &SparseVec) -> Result<(), LuError> {
-        let piv = alpha_q.values[p];
-        if !piv.is_finite() || piv.abs() < PIVOT_ABS_TOL {
+    /// Push a Forrest–Tomlin update using the row-eta saved during
+    /// `btran_unit_save_ft(p, ...)` and spike saved during
+    /// `ftran_save_ft(a_q, p, ...)`.
+    pub fn push_ft(&mut self, p: usize, apq: f64, ws: &LuWorkspace) -> Result<(), LuError> {
+        let kp = self.col_inv[p] as usize;
+        let old_diag = self.u_diag[kp];
+        let new_diag = old_diag * apq;
+        if !new_diag.is_finite()
+            || new_diag.abs() < PIVOT_ABS_TOL
+            || ws.ft_row_max > 1e6
+            || ws.ft_spike_max > 1e7 * new_diag.abs()
+        {
             return Err(LuError::Singular);
         }
-        self.eta_piv.push(p);
-        self.eta_inv_piv.push(1.0 / piv);
-        for &i in &alpha_q.indices {
-            if i != p {
-                let v = alpha_q.values[i];
-                if v.abs() > ZERO_PRUNE {
-                    self.eta_idx.push(i);
-                    self.eta_val.push(v);
-                }
-            }
-        }
-        self.eta_start.push(self.eta_idx.len());
+        let t = (self.ft_k.len() + 1) as u32;
+        self.ft_k.push(kp as u32);
+        self.ft_old_ver.push(self.ver[kp]);
+        self.ft_old_diag.push(old_diag);
+        self.ft_old_inv_diag.push(self.inv_u_diag[kp]);
+
+        self.ver[kp] = t;
+        self.u_diag[kp] = new_diag;
+        self.inv_u_diag[kp] = 1.0 / new_diag;
+
+        self.ft_r_idx.extend_from_slice(&ws.ft_row_idx);
+        self.ft_r_val.extend_from_slice(&ws.ft_row_val);
+        self.ft_r_start.push(self.ft_r_idx.len());
+
+        self.ft_s_idx.extend_from_slice(&ws.ft_spike_idx);
+        self.ft_s_val.extend_from_slice(&ws.ft_spike_val);
+        self.ft_s_start.push(self.ft_s_idx.len());
         Ok(())
     }
 
@@ -358,12 +419,20 @@ impl LuFactor {
         let n = lp.n;
         debug_assert_eq!(basic_var.len(), m);
         self.m = m;
-        self.eta_piv.clear();
-        self.eta_inv_piv.clear();
-        self.eta_start.clear();
-        self.eta_start.push(0);
-        self.eta_idx.clear();
-        self.eta_val.clear();
+        self.ver.clear();
+        self.ver.resize(m, 0);
+        self.ft_k.clear();
+        self.ft_old_ver.clear();
+        self.ft_old_diag.clear();
+        self.ft_old_inv_diag.clear();
+        self.ft_r_start.clear();
+        self.ft_r_start.push(0);
+        self.ft_r_idx.clear();
+        self.ft_r_val.clear();
+        self.ft_s_start.clear();
+        self.ft_s_start.push(0);
+        self.ft_s_idx.clear();
+        self.ft_s_val.clear();
 
         if m == 0 {
             self.row_perm.clear();
@@ -430,11 +499,13 @@ impl LuFactor {
         let mut row_active = vec![true; m];
         let mut col_active = vec![true; m];
 
+        let mut active_nnz = 0usize;
         for r in 0..m {
             let d = rows[r].len();
             if d == 0 {
                 return Err(LuError::Singular);
             }
+            active_nnz += d;
             let mut mx = 0.0_f64;
             for &(_, v) in &rows[r] {
                 let av = v.abs();
@@ -453,20 +524,20 @@ impl LuFactor {
             col_buckets.insert(c, d);
         }
 
-        let mut row_perm = vec![0usize; m];
-        let mut row_inv = vec![0usize; m];
-        let mut col_perm = vec![0usize; m];
-        let mut col_inv = vec![0usize; m];
+        let mut row_perm = vec![0u32; m];
+        let mut row_inv = vec![0u32; m];
+        let mut col_perm = vec![0u32; m];
+        let mut col_inv = vec![0u32; m];
         let mut u_diag = vec![0.0_f64; m];
         let mut inv_u_diag = vec![0.0_f64; m];
 
         let mut l_raw_ptr = Vec::with_capacity(m + 1);
-        let mut l_raw_idx = Vec::with_capacity(2 * m);
+        let mut l_raw_idx: Vec<u32> = Vec::with_capacity(2 * m);
         let mut l_raw_val = Vec::with_capacity(2 * m);
         l_raw_ptr.push(0);
 
         let mut u_raw_ptr = Vec::with_capacity(m + 1);
-        let mut u_raw_idx = Vec::with_capacity(2 * m);
+        let mut u_raw_idx: Vec<u32> = Vec::with_capacity(2 * m);
         let mut u_raw_val = Vec::with_capacity(2 * m);
         u_raw_ptr.push(0);
 
@@ -479,6 +550,144 @@ impl LuFactor {
         let mut max_elem = orig_max;
 
         for k in 0..m {
+            // Switch to a cache-friendly contiguous dense Schur-complement LU
+            // once the remaining active block is sufficiently dense (no
+            // singletons left, >= 20% density, up to 1024x1024).
+            let rem = m - k;
+            if col_buckets.head[1] == NONE
+                && row_buckets.head[1] == NONE
+                && rem >= 2
+                && rem <= 1024
+                && active_nnz * 5 >= rem * rem
+            {
+                let mut d_rperm: Vec<usize> = Vec::with_capacity(rem);
+                let mut d_cperm: Vec<usize> = Vec::with_capacity(rem);
+                for r in 0..m {
+                    if row_active[r] {
+                        d_rperm.push(r);
+                    }
+                }
+                for c in 0..m {
+                    if col_active[c] {
+                        col_inv[c] = d_cperm.len() as u32;
+                        d_cperm.push(c);
+                    }
+                }
+                if d_rperm.len() != rem || d_cperm.len() != rem {
+                    return Err(LuError::Singular);
+                }
+                let mut dense = vec![0.0_f64; rem * rem];
+                for (li, &r) in d_rperm.iter().enumerate() {
+                    let row_off = li * rem;
+                    for &(c, v) in &rows[r] {
+                        dense[row_off + col_inv[c] as usize] = v;
+                    }
+                }
+
+                // In-place dense LU with partial pivoting (and column fallback
+                // if a column slice is zero so nonsingular blocks never fail).
+                for s in 0..rem {
+                    let mut best_i = s;
+                    let mut best_v = dense[s * rem + s].abs();
+                    for i in (s + 1)..rem {
+                        let av = dense[i * rem + s].abs();
+                        if av > best_v {
+                            best_v = av;
+                            best_i = i;
+                        }
+                    }
+                    if best_v < PIVOT_ABS_TOL {
+                        // Search remaining submatrix for a non-zero column pivot.
+                        let mut found_j = NONE;
+                        for j in (s + 1)..rem {
+                            for i in s..rem {
+                                let av = dense[i * rem + j].abs();
+                                if av > best_v {
+                                    best_v = av;
+                                    best_i = i;
+                                    found_j = j;
+                                }
+                            }
+                        }
+                        if best_v < PIVOT_ABS_TOL || found_j == NONE {
+                            return Err(LuError::Singular);
+                        }
+                        // Swap columns s and found_j across all rows 0..rem.
+                        d_cperm.swap(s, found_j);
+                        for i in 0..rem {
+                            let off = i * rem;
+                            dense.swap(off + s, off + found_j);
+                        }
+                    }
+                    if best_i != s {
+                        d_rperm.swap(s, best_i);
+                        let (lo_r, hi_r) = (s * rem, best_i * rem);
+                        let (head, tail) = dense.split_at_mut(hi_r);
+                        head[lo_r..lo_r + rem].swap_with_slice(&mut tail[..rem]);
+                    }
+                    let piv = dense[s * rem + s];
+                    let inv_piv = 1.0 / piv;
+                    u_diag[k + s] = piv;
+                    inv_u_diag[k + s] = inv_piv;
+
+                    // Outer-product Schur complement update with split_at_mut
+                    // so LLVM auto-vectorizes the inner FMA loop.
+                    let trail = rem - s - 1;
+                    if trail > 0 {
+                        let (upper_part, lower_part) = dense.split_at_mut((s + 1) * rem);
+                        let piv_tail = &upper_part[s * rem + s + 1..(s + 1) * rem];
+                        for i_off in 0..trail {
+                            let row_slice = &mut lower_part[i_off * rem..(i_off + 1) * rem];
+                            let mult = row_slice[s] * inv_piv;
+                            row_slice[s] = mult;
+                            if mult != 0.0 {
+                                let dst = &mut row_slice[s + 1..rem];
+                                for j in 0..trail {
+                                    dst[j] -= mult * piv_tail[j];
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Track peak element growth and emit final perms + L/U factors.
+                for &v in &dense {
+                    let av = v.abs();
+                    if av > max_elem {
+                        max_elem = av;
+                    }
+                }
+                for s in 0..rem {
+                    let gk = (k + s) as u32;
+                    let r = d_rperm[s];
+                    let c = d_cperm[s];
+                    row_perm[k + s] = r as u32;
+                    row_inv[r] = gk;
+                    col_perm[k + s] = c as u32;
+                    col_inv[c] = gk;
+                }
+                for s in 0..rem {
+                    for i in (s + 1)..rem {
+                        let mv = dense[i * rem + s];
+                        if mv.abs() > DROP_TOL {
+                            l_raw_idx.push(d_rperm[i] as u32);
+                            l_raw_val.push(mv);
+                        }
+                    }
+                    l_raw_ptr.push(l_raw_idx.len());
+                    let row_off = s * rem;
+                    for j in (s + 1)..rem {
+                        let uv = dense[row_off + j];
+                        if uv.abs() > DROP_TOL {
+                            u_raw_idx.push(d_cperm[j] as u32);
+                            u_raw_val.push(uv);
+                        }
+                    }
+                    u_raw_ptr.push(u_raw_idx.len());
+                }
+                break;
+            }
+
             // 1. Choose pivot (pr, pc, piv).
             let (pr, pc, piv) = if col_buckets.head[1] != NONE {
                 // Column singleton: zero fill, zero Schur complement!
@@ -595,10 +804,10 @@ impl LuFactor {
             };
 
             // 2. Record pivot and deactivate pr, pc.
-            row_perm[k] = pr;
-            row_inv[pr] = k;
-            col_perm[k] = pc;
-            col_inv[pc] = k;
+            row_perm[k] = pr as u32;
+            row_inv[pr] = k as u32;
+            col_perm[k] = pc as u32;
+            col_inv[pc] = k as u32;
             u_diag[k] = piv;
             inv_u_diag[k] = 1.0 / piv;
             row_buckets.remove(pr);
@@ -608,6 +817,7 @@ impl LuFactor {
 
             let piv_row = std::mem::take(&mut rows[pr]);
             let piv_col = std::mem::take(&mut cols[pc]);
+            active_nnz -= piv_row.len();
 
             // 3. Store U row k and scatter into work_u.
             work_stamp = work_stamp.wrapping_add(1);
@@ -620,7 +830,7 @@ impl LuFactor {
                 if j == pc {
                     continue;
                 }
-                u_raw_idx.push(j);
+                u_raw_idx.push(j as u32);
                 u_raw_val.push(val);
                 // Remove pr from cols[j].
                 let cj = &mut cols[j];
@@ -647,9 +857,10 @@ impl LuFactor {
                     None => continue,
                 };
                 let a_rc = rr.swap_remove(pos).1;
+                active_nnz -= 1;
                 let mult = a_rc * inv_piv;
                 if mult.abs() > DROP_TOL {
-                    l_raw_idx.push(r);
+                    l_raw_idx.push(r as u32);
                     l_raw_val.push(mult);
                 }
 
@@ -668,6 +879,7 @@ impl LuFactor {
                             let av = nv.abs();
                             if av <= DROP_TOL {
                                 rr.swap_remove(idx);
+                                active_nnz -= 1;
                                 let cj = &mut cols[j];
                                 if let Some(p) = cj.iter().position(|&x| x == r) {
                                     cj.swap_remove(p);
@@ -690,6 +902,7 @@ impl LuFactor {
                             let av = fv.abs();
                             if av > DROP_TOL {
                                 rr.push((j, fv));
+                                active_nnz += 1;
                                 cols[j].push(r);
                                 col_buckets.move_to(j, cols[j].len());
                                 if av > max_elem {
@@ -722,10 +935,10 @@ impl LuFactor {
 
         // Map raw row/col indices to permuted 0..m indices.
         for idx in &mut l_raw_idx {
-            *idx = row_inv[*idx];
+            *idx = row_inv[*idx as usize];
         }
         for idx in &mut u_raw_idx {
-            *idx = col_inv[*idx];
+            *idx = col_inv[*idx as usize];
         }
 
         // Build L_row (transpose of L_col) and U_col (transpose of U_row).
@@ -754,92 +967,190 @@ impl LuFactor {
         Ok(())
     }
 
-    /// Hyper-sparse FTRAN: solve `B_t x = rhs`, writing result into `out`.
+    /// Hyper-sparse FTRAN: solve `B_T x = rhs`, writing result into `out`.
     pub fn ftran(&self, rhs: &SparseVec, out: &mut SparseVec, ws: &mut LuWorkspace) {
+        self.ftran_inner(rhs, None, out, ws);
+    }
+
+    /// Hyper-sparse FTRAN that also captures the Forrest–Tomlin spike vector
+    /// `s = F_T ... F_1 L^{-1} P rhs` (excluding slot `col_inv[leave_p]`) in `ws`.
+    pub fn ftran_save_ft(
+        &self,
+        rhs: &SparseVec,
+        leave_p: usize,
+        out: &mut SparseVec,
+        ws: &mut LuWorkspace,
+    ) {
+        self.ftran_inner(rhs, Some(leave_p), out, ws);
+    }
+
+    fn ftran_inner(
+        &self,
+        rhs: &SparseVec,
+        save_leave_p: Option<usize>,
+        out: &mut SparseVec,
+        ws: &mut LuWorkspace,
+    ) {
         let m = self.m;
         out.clear();
         if m == 0 {
+            if save_leave_p.is_some() {
+                ws.ft_spike_idx.clear();
+                ws.ft_spike_val.clear();
+                ws.ft_spike_max = 0.0;
+            }
             return;
         }
         ws.perm_vec.clear();
         for &r in &rhs.indices {
             let v = rhs.values[r];
             if v != 0.0 {
-                ws.perm_vec.set(self.row_inv[r], v);
+                ws.perm_vec.set(self.row_inv[r] as usize, v);
             }
         }
         if ws.perm_vec.indices.is_empty() {
+            if save_leave_p.is_some() {
+                ws.ft_spike_idx.clear();
+                ws.ft_spike_val.clear();
+                ws.ft_spike_max = 0.0;
+            }
             return;
         }
 
-        let dense_thresh = (m / 10).max(32);
+        let dense_thresh = (m / 16).max(24);
+        ws.dens_probe_ctr = ws.dens_probe_ctr.wrapping_add(1);
+        let skip_l_dfs = ws.ftran_l_dens > 0.08 && (ws.dens_probe_ctr & 63) != 0;
 
-        // Solve L y = w (column-wise forward, edges k -> i with i > k).
+        // 1. Solve L y = P rhs (column-wise forward, edges k -> i with i > k).
         solve_triangular_unit(
             m,
             &self.l_col_ptr,
             &self.l_col_idx,
             &self.l_col_val,
             true,
-            dense_thresh,
+            if skip_l_dfs { 0 } else { dense_thresh },
             ws,
         );
+        let l_d = ws.perm_vec.indices.len() as f64 / m as f64;
+        ws.ftran_l_dens = 0.875 * ws.ftran_l_dens + 0.125 * l_d;
 
-        // Solve U z = y (column-wise backward, edges k -> i with i < k).
-        solve_triangular_diag(
-            m,
-            &self.u_col_ptr,
-            &self.u_col_idx,
-            &self.u_col_val,
-            &self.inv_u_diag,
-            false,
-            dense_thresh,
-            ws,
-        );
-
-        // Unpermute into out via col_perm.
-        for &k in &ws.perm_vec.indices {
-            let v = ws.perm_vec.values[k];
-            if v.abs() > ZERO_PRUNE {
-                out.set(self.col_perm[k], v);
+        // 2. Apply FT row-etas F_1 ... F_T forward: y[k_t] += r_t^T y.
+        let t_len = self.ft_k.len();
+        for idx in 0..t_len {
+            let k = self.ft_k[idx] as usize;
+            let mut dot = 0.0_f64;
+            for pos in self.ft_r_start[idx]..self.ft_r_start[idx + 1] {
+                let v = ws.perm_vec.values[self.ft_r_idx[pos] as usize];
+                if v != 0.0 {
+                    dot += self.ft_r_val[pos] * v;
+                }
+            }
+            if dot != 0.0 {
+                ws.perm_vec.add(k, dot);
             }
         }
 
-        // Apply PFI etas E_1^{-1} ... E_t^{-1} in forward order.
-        if !self.eta_piv.is_empty() {
-            if out.indices.len() > m / 4 {
-                for e in 0..self.eta_piv.len() {
-                    let p = self.eta_piv[e];
-                    let vp = out.values[p];
-                    if vp != 0.0 {
-                        let xp = vp * self.eta_inv_piv[e];
-                        out.values[p] = xp;
-                        for t in self.eta_start[e]..self.eta_start[e + 1] {
-                            out.values[self.eta_idx[t]] -= self.eta_val[t] * xp;
+        // Optionally capture spike vector before U_T^{-1}.
+        if let Some(leave_p) = save_leave_p {
+            let kp = self.col_inv[leave_p] as usize;
+            ws.ft_spike_idx.clear();
+            ws.ft_spike_val.clear();
+            let mut smax = 0.0_f64;
+            for &i in &ws.perm_vec.indices {
+                if i != kp {
+                    let v = ws.perm_vec.values[i];
+                    let av = v.abs();
+                    if av > ZERO_PRUNE {
+                        ws.ft_spike_idx.push(i as u32);
+                        ws.ft_spike_val.push(v);
+                        if av > smax {
+                            smax = av;
                         }
                     }
                 }
-                out.rebuild_indices_from_dense(ZERO_PRUNE);
-                return;
             }
-            for e in 0..self.eta_piv.len() {
-                let p = self.eta_piv[e];
-                let vp = out.values[p];
-                if vp != 0.0 {
-                    let xp = vp * self.eta_inv_piv[e];
-                    out.values[p] = xp;
-                    let s = self.eta_start[e];
-                    let end = self.eta_start[e + 1];
-                    for t in s..end {
-                        out.add(self.eta_idx[t], -self.eta_val[t] * xp);
+            ws.ft_spike_max = smax;
+        }
+
+        // 3. Solve U_T z = y backward.
+        if t_len == 0 {
+            solve_triangular_diag(
+                m,
+                &self.u_col_ptr,
+                &self.u_col_idx,
+                &self.u_col_val,
+                &self.inv_u_diag,
+                false,
+                dense_thresh,
+                ws,
+            );
+        } else {
+            // 3a. Active spikes in reverse order t = T .. 1.
+            let is_dense = ws.perm_vec.indices.len() > dense_thresh;
+            if is_dense {
+                for idx in (0..t_len).rev() {
+                    let k = self.ft_k[idx] as usize;
+                    let t = (idx + 1) as u32;
+                    if self.ver[k] != t {
+                        continue;
+                    }
+                    let yk = ws.perm_vec.values[k];
+                    if yk != 0.0 {
+                        let zk = yk * self.inv_u_diag[k];
+                        ws.perm_vec.values[k] = zk;
+                        for pos in self.ft_s_start[idx]..self.ft_s_start[idx + 1] {
+                            let i = self.ft_s_idx[pos] as usize;
+                            if self.ver[i] < t {
+                                ws.perm_vec.values[i] -= self.ft_s_val[pos] * zk;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for idx in (0..t_len).rev() {
+                    let k = self.ft_k[idx] as usize;
+                    let t = (idx + 1) as u32;
+                    if self.ver[k] != t {
+                        continue;
+                    }
+                    let yk = ws.perm_vec.values[k];
+                    if yk != 0.0 {
+                        let zk = yk * self.inv_u_diag[k];
+                        ws.perm_vec.values[k] = zk;
+                        for pos in self.ft_s_start[idx]..self.ft_s_start[idx + 1] {
+                            let i = self.ft_s_idx[pos] as usize;
+                            if self.ver[i] < t {
+                                ws.perm_vec.add(i, -self.ft_s_val[pos] * zk);
+                            }
+                        }
                     }
                 }
             }
+            // 3b. Untouched U_0 columns (ver == 0) in reverse order.
+            solve_triangular_diag_filtered(
+                m,
+                &self.u_col_ptr,
+                &self.u_col_idx,
+                &self.u_col_val,
+                &self.inv_u_diag,
+                &self.ver,
+                false,
+                dense_thresh,
+                is_dense,
+                ws,
+            );
         }
-        out.prune(ZERO_PRUNE);
+
+        // 4. Unpermute into out via col_perm.
+        for &k in &ws.perm_vec.indices {
+            let v = ws.perm_vec.values[k];
+            if v.abs() > ZERO_PRUNE {
+                out.set(self.col_perm[k] as usize, v);
+            }
+        }
     }
 
-    /// Dense FTRAN: solve `B_t x = rhs_dense`, writing result into `out_dense` (len m).
+    /// Dense FTRAN: solve `B_T x = rhs_dense`, writing result into `out_dense` (len m).
     pub fn ftran_dense(&self, rhs: &[f64], out: &mut [f64], ws: &mut LuWorkspace) {
         let m = self.m;
         if m == 0 {
@@ -848,109 +1159,219 @@ impl LuFactor {
         ws.perm_vec.clear();
         let w = &mut ws.perm_vec.values;
         for k in 0..m {
-            w[k] = rhs[self.row_perm[k]];
+            w[k] = rhs[self.row_perm[k] as usize];
         }
-        // L y = w
+        // 1. L y = P rhs
         for k in 0..m {
             let yk = w[k];
             if yk != 0.0 {
                 for t in self.l_col_ptr[k]..self.l_col_ptr[k + 1] {
-                    w[self.l_col_idx[t]] -= self.l_col_val[t] * yk;
+                    w[self.l_col_idx[t] as usize] -= self.l_col_val[t] * yk;
                 }
             }
         }
-        // U z = y
-        for k in (0..m).rev() {
-            let zk = w[k] * self.inv_u_diag[k];
-            w[k] = zk;
-            if zk != 0.0 {
-                for t in self.u_col_ptr[k]..self.u_col_ptr[k + 1] {
-                    w[self.u_col_idx[t]] -= self.u_col_val[t] * zk;
+        // 2. Apply FT row-etas F_1 ... F_T forward.
+        let t_len = self.ft_k.len();
+        for idx in 0..t_len {
+            let k = self.ft_k[idx] as usize;
+            let mut dot = w[k];
+            for pos in self.ft_r_start[idx]..self.ft_r_start[idx + 1] {
+                dot += self.ft_r_val[pos] * w[self.ft_r_idx[pos] as usize];
+            }
+            w[k] = dot;
+        }
+        // 3. Solve U_T z = y backward.
+        if t_len == 0 {
+            for k in (0..m).rev() {
+                let zk = w[k] * self.inv_u_diag[k];
+                w[k] = zk;
+                if zk != 0.0 {
+                    for t in self.u_col_ptr[k]..self.u_col_ptr[k + 1] {
+                        w[self.u_col_idx[t] as usize] -= self.u_col_val[t] * zk;
+                    }
+                }
+            }
+        } else {
+            for idx in (0..t_len).rev() {
+                let k = self.ft_k[idx] as usize;
+                let t = (idx + 1) as u32;
+                if self.ver[k] != t {
+                    continue;
+                }
+                let zk = w[k] * self.inv_u_diag[k];
+                w[k] = zk;
+                if zk != 0.0 {
+                    for pos in self.ft_s_start[idx]..self.ft_s_start[idx + 1] {
+                        let i = self.ft_s_idx[pos] as usize;
+                        if self.ver[i] < t {
+                            w[i] -= self.ft_s_val[pos] * zk;
+                        }
+                    }
+                }
+            }
+            for k in (0..m).rev() {
+                if self.ver[k] != 0 {
+                    continue;
+                }
+                let zk = w[k] * self.inv_u_diag[k];
+                w[k] = zk;
+                if zk != 0.0 {
+                    for t in self.u_col_ptr[k]..self.u_col_ptr[k + 1] {
+                        let i = self.u_col_idx[t] as usize;
+                        if self.ver[i] == 0 {
+                            w[i] -= self.u_col_val[t] * zk;
+                        }
+                    }
                 }
             }
         }
         for k in 0..m {
-            out[self.col_perm[k]] = w[k];
+            out[self.col_perm[k] as usize] = w[k];
             w[k] = 0.0;
-        }
-        // Apply PFI etas forward.
-        for e in 0..self.eta_piv.len() {
-            let p = self.eta_piv[e];
-            let vp = out[p];
-            if vp != 0.0 {
-                let xp = vp * self.eta_inv_piv[e];
-                out[p] = xp;
-                for t in self.eta_start[e]..self.eta_start[e + 1] {
-                    out[self.eta_idx[t]] -= self.eta_val[t] * xp;
-                }
-            }
         }
     }
 
-    /// Hyper-sparse BTRAN for unit vector `e_p`: solve `B_t^T rho = e_p`.
+    /// Hyper-sparse BTRAN for unit vector `e_p`: solve `B_T^T rho = e_p`.
     pub fn btran_unit(&self, p: usize, out: &mut SparseVec, ws: &mut LuWorkspace) {
+        self.btran_unit_inner(p, false, out, ws);
+    }
+
+    /// Hyper-sparse BTRAN for unit vector `e_p` that also captures the
+    /// Forrest–Tomlin row-eta `r = u_{k_p} * (U_T^{-T} e_{k_p})` in `ws`.
+    pub fn btran_unit_save_ft(&self, p: usize, out: &mut SparseVec, ws: &mut LuWorkspace) {
+        self.btran_unit_inner(p, true, out, ws);
+    }
+
+    fn btran_unit_inner(&self, p: usize, save_ft: bool, out: &mut SparseVec, ws: &mut LuWorkspace) {
         let m = self.m;
         out.clear();
         if m == 0 {
+            if save_ft {
+                ws.ft_row_idx.clear();
+                ws.ft_row_val.clear();
+                ws.ft_row_max = 0.0;
+            }
             return;
         }
-        out.set(p, 1.0);
-        self.btran_in_place(out, ws);
-    }
+        ws.perm_vec.clear();
+        let kp = self.col_inv[p] as usize;
+        ws.perm_vec.set(kp, 1.0);
 
-    /// Hyper-sparse BTRAN: solve `B_t^T x = rhs` in-place on `vec`.
-    pub fn btran_in_place(&self, vec: &mut SparseVec, ws: &mut LuWorkspace) {
-        let m = self.m;
-        if m == 0 || vec.indices.is_empty() {
-            return;
-        }
-        // Apply PFI etas E_t^{-T} ... E_1^{-T} in reverse order.
-        for e in (0..self.eta_piv.len()).rev() {
-            let ep = self.eta_piv[e];
-            let mut s = vec.values[ep];
-            let start = self.eta_start[e];
-            let end = self.eta_start[e + 1];
-            for t in start..end {
-                let v = vec.values[self.eta_idx[t]];
-                if v != 0.0 {
-                    s -= self.eta_val[t] * v;
+        let dense_thresh = (m / 16).max(24);
+        let t_len = self.ft_k.len();
+        ws.dens_probe_ctr = ws.dens_probe_ctr.wrapping_add(1);
+        let skip_u_dfs = ws.btran_u_dens > 0.08 && (ws.dens_probe_ctr & 63) != 0;
+
+        // 1. Solve U_T^T y = e_{k_p} forward.
+        if t_len == 0 {
+            solve_triangular_diag(
+                m,
+                &self.u_row_ptr,
+                &self.u_row_idx,
+                &self.u_row_val,
+                &self.inv_u_diag,
+                true,
+                if skip_u_dfs { 0 } else { dense_thresh },
+                ws,
+            );
+        } else {
+            if self.ver[kp] == 0 {
+                solve_triangular_diag_filtered(
+                    m,
+                    &self.u_row_ptr,
+                    &self.u_row_idx,
+                    &self.u_row_val,
+                    &self.inv_u_diag,
+                    &self.ver,
+                    true,
+                    dense_thresh,
+                    skip_u_dfs,
+                    ws,
+                );
+            }
+            let start_idx = if self.ver[kp] > 0 {
+                self.ver[kp] as usize - 1
+            } else {
+                0
+            };
+            for idx in start_idx..t_len {
+                let k = self.ft_k[idx] as usize;
+                let t = (idx + 1) as u32;
+                if self.ver[k] != t {
+                    continue;
+                }
+                let mut s = ws.perm_vec.values[k];
+                for pos in self.ft_s_start[idx]..self.ft_s_start[idx + 1] {
+                    let i = self.ft_s_idx[pos] as usize;
+                    if self.ver[i] < t {
+                        let vi = ws.perm_vec.values[i];
+                        if vi != 0.0 {
+                            s -= self.ft_s_val[pos] * vi;
+                        }
+                    }
+                }
+                let yk = s * self.inv_u_diag[k];
+                if yk != 0.0 {
+                    ws.perm_vec.set(k, yk);
+                } else {
+                    ws.perm_vec.values[k] = 0.0;
                 }
             }
-            let nv = s * self.eta_inv_piv[e];
-            if nv != 0.0 {
-                vec.set(ep, nv);
+        }
+        let u_d = ws.perm_vec.indices.len() as f64 / m as f64;
+        ws.btran_u_dens = 0.875 * ws.btran_u_dens + 0.125 * u_d;
+
+        // Optionally capture FT row-eta r_i = u_diag[kp] * y_i (i != kp).
+        if save_ft {
+            let uk = self.u_diag[kp];
+            ws.ft_row_idx.clear();
+            ws.ft_row_val.clear();
+            let mut rmax = 0.0_f64;
+            for &i in &ws.perm_vec.indices {
+                if i != kp {
+                    let v = ws.perm_vec.values[i] * uk;
+                    let av = v.abs();
+                    if av > ZERO_PRUNE {
+                        ws.ft_row_idx.push(i as u32);
+                        ws.ft_row_val.push(v);
+                        if av > rmax {
+                            rmax = av;
+                        }
+                    }
+                }
+            }
+            ws.ft_row_max = rmax;
+        }
+
+        // 2. Apply FT row-etas backward: y <- F_1^T ... F_T^T y.
+        if t_len > 0 {
+            if ws.perm_vec.indices.len() > dense_thresh {
+                for idx in (0..t_len).rev() {
+                    let k = self.ft_k[idx] as usize;
+                    let yk = ws.perm_vec.values[k];
+                    if yk != 0.0 {
+                        for pos in self.ft_r_start[idx]..self.ft_r_start[idx + 1] {
+                            ws.perm_vec.values[self.ft_r_idx[pos] as usize] +=
+                                self.ft_r_val[pos] * yk;
+                        }
+                    }
+                }
+                ws.perm_vec.rebuild_indices_from_dense(ZERO_PRUNE);
             } else {
-                vec.values[ep] = 0.0;
+                for idx in (0..t_len).rev() {
+                    let k = self.ft_k[idx] as usize;
+                    let yk = ws.perm_vec.values[k];
+                    if yk != 0.0 {
+                        for pos in self.ft_r_start[idx]..self.ft_r_start[idx + 1] {
+                            ws.perm_vec
+                                .add(self.ft_r_idx[pos] as usize, self.ft_r_val[pos] * yk);
+                        }
+                    }
+                }
             }
         }
 
-        ws.perm_vec.clear();
-        for &j in &vec.indices {
-            let v = vec.values[j];
-            if v != 0.0 {
-                ws.perm_vec.set(self.col_inv[j], v);
-            }
-        }
-        if ws.perm_vec.indices.is_empty() {
-            vec.clear();
-            return;
-        }
-
-        let dense_thresh = (m / 10).max(32);
-
-        // Solve U^T y = w (row-wise U = col-wise U^T, forward, edges k -> j with j > k).
-        solve_triangular_diag(
-            m,
-            &self.u_row_ptr,
-            &self.u_row_idx,
-            &self.u_row_val,
-            &self.inv_u_diag,
-            true,
-            dense_thresh,
-            ws,
-        );
-
-        // Solve L^T z = y (row-wise L = col-wise L^T, backward, edges k -> j with j < k).
+        // 3. Solve L^T z = y backward (row-wise L = col-wise L^T, edges k -> j with j < k).
         solve_triangular_unit(
             m,
             &self.l_row_ptr,
@@ -961,86 +1382,120 @@ impl LuFactor {
             ws,
         );
 
-        // Unpermute via row_perm into vec.
-        vec.clear();
+        // 4. Unpermute via row_perm into out.
         for &k in &ws.perm_vec.indices {
             let v = ws.perm_vec.values[k];
             if v.abs() > ZERO_PRUNE {
-                vec.set(self.row_perm[k], v);
+                out.set(self.row_perm[k] as usize, v);
             }
         }
     }
 
-    /// Dense BTRAN: solve `B_t^T x = rhs`, writing result into `out` (len m).
+    /// Dense BTRAN: solve `B_T^T x = rhs`, writing result into `out` (len m).
     pub fn btran_dense(&self, rhs: &[f64], out: &mut [f64], ws: &mut LuWorkspace) {
         let m = self.m;
         if m == 0 {
             return;
         }
-        out.copy_from_slice(rhs);
-        // Apply PFI etas reverse.
-        for e in (0..self.eta_piv.len()).rev() {
-            let ep = self.eta_piv[e];
-            let mut s = out[ep];
-            for t in self.eta_start[e]..self.eta_start[e + 1] {
-                s -= self.eta_val[t] * out[self.eta_idx[t]];
-            }
-            out[ep] = s * self.eta_inv_piv[e];
-        }
         ws.perm_vec.clear();
         let w = &mut ws.perm_vec.values;
         for k in 0..m {
-            w[k] = out[self.col_perm[k]];
+            w[k] = rhs[self.col_perm[k] as usize];
         }
-        // U^T y = w
-        for k in 0..m {
-            let yk = w[k] * self.inv_u_diag[k];
-            w[k] = yk;
-            if yk != 0.0 {
-                for t in self.u_row_ptr[k]..self.u_row_ptr[k + 1] {
-                    w[self.u_row_idx[t]] -= self.u_row_val[t] * yk;
+        // 1. Solve U_T^T y = Q^T rhs forward.
+        let t_len = self.ft_k.len();
+        if t_len == 0 {
+            for k in 0..m {
+                let yk = w[k] * self.inv_u_diag[k];
+                w[k] = yk;
+                if yk != 0.0 {
+                    for t in self.u_row_ptr[k]..self.u_row_ptr[k + 1] {
+                        w[self.u_row_idx[t] as usize] -= self.u_row_val[t] * yk;
+                    }
+                }
+            }
+        } else {
+            for k in 0..m {
+                if self.ver[k] != 0 {
+                    continue;
+                }
+                let yk = w[k] * self.inv_u_diag[k];
+                w[k] = yk;
+                if yk != 0.0 {
+                    for t in self.u_row_ptr[k]..self.u_row_ptr[k + 1] {
+                        let j = self.u_row_idx[t] as usize;
+                        if self.ver[j] == 0 {
+                            w[j] -= self.u_row_val[t] * yk;
+                        }
+                    }
+                }
+            }
+            for idx in 0..t_len {
+                let k = self.ft_k[idx] as usize;
+                let t = (idx + 1) as u32;
+                if self.ver[k] != t {
+                    continue;
+                }
+                let mut s = w[k];
+                for pos in self.ft_s_start[idx]..self.ft_s_start[idx + 1] {
+                    let i = self.ft_s_idx[pos] as usize;
+                    if self.ver[i] < t {
+                        s -= self.ft_s_val[pos] * w[i];
+                    }
+                }
+                w[k] = s * self.inv_u_diag[k];
+            }
+            // 2. Apply FT row-etas backward: y <- F_1^T ... F_T^T y.
+            for idx in (0..t_len).rev() {
+                let k = self.ft_k[idx] as usize;
+                let yk = w[k];
+                if yk != 0.0 {
+                    for pos in self.ft_r_start[idx]..self.ft_r_start[idx + 1] {
+                        w[self.ft_r_idx[pos] as usize] += self.ft_r_val[pos] * yk;
+                    }
                 }
             }
         }
-        // L^T z = y
+        // 3. L^T z = y backward.
         for k in (0..m).rev() {
             let zk = w[k];
             if zk != 0.0 {
                 for t in self.l_row_ptr[k]..self.l_row_ptr[k + 1] {
-                    w[self.l_row_idx[t]] -= self.l_row_val[t] * zk;
+                    w[self.l_row_idx[t] as usize] -= self.l_row_val[t] * zk;
                 }
             }
         }
         for k in 0..m {
-            out[self.row_perm[k]] = w[k];
+            out[self.row_perm[k] as usize] = w[k];
             w[k] = 0.0;
         }
     }
 }
 
-/// Linear-time counting-sort transpose of an `m x m` sparse matrix.
+/// Linear-time counting-sort transpose of an `m x m` sparse matrix with `u32` indices.
 fn transpose_sparse(
     m: usize,
     ptr: &[usize],
-    idx: &[usize],
+    idx: &[u32],
     val: &[f64],
-) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+) -> (Vec<usize>, Vec<u32>, Vec<f64>) {
     let nnz = val.len();
     let mut t_ptr = vec![0usize; m + 1];
     for &j in idx {
-        t_ptr[j + 1] += 1;
+        t_ptr[j as usize + 1] += 1;
     }
     for i in 0..m {
         t_ptr[i + 1] += t_ptr[i];
     }
-    let mut t_idx = vec![0usize; nnz];
+    let mut t_idx = vec![0u32; nnz];
     let mut t_val = vec![0.0_f64; nnz];
     let mut cursor = t_ptr[..m].to_vec();
     for i in 0..m {
+        let i32v = i as u32;
         for k in ptr[i]..ptr[i + 1] {
-            let j = idx[k];
+            let j = idx[k] as usize;
             let pos = cursor[j];
-            t_idx[pos] = i;
+            t_idx[pos] = i32v;
             t_val[pos] = val[k];
             cursor[j] = pos + 1;
         }
@@ -1052,7 +1507,7 @@ fn transpose_sparse(
 /// `ws.perm_vec.indices`. Returns `true` if reach stayed within `dense_thresh`
 /// (in which case `ws.post_order` holds reverse-topological order), or `false`
 /// if it crossed the threshold and caller should switch to dense mode.
-fn compute_reach(ptr: &[usize], idx: &[usize], dense_thresh: usize, ws: &mut LuWorkspace) -> bool {
+fn compute_reach(ptr: &[usize], idx: &[u32], dense_thresh: usize, ws: &mut LuWorkspace) -> bool {
     if ws.perm_vec.indices.len() > dense_thresh {
         return false;
     }
@@ -1065,24 +1520,71 @@ fn compute_reach(ptr: &[usize], idx: &[usize], dense_thresh: usize, ws: &mut LuW
             continue;
         }
         ws.dfs_vis[root] = stamp;
-        ws.dfs_stack.push((root, ptr[root]));
+        ws.dfs_stack.push((root as u32, ptr[root]));
         while let Some((u, cur)) = ws.dfs_stack.last_mut() {
-            let u_node = *u;
+            let u_node = *u as usize;
             let end = ptr[u_node + 1];
             let mut pushed = false;
             while *cur < end {
-                let v = idx[*cur];
+                let v = idx[*cur] as usize;
                 *cur += 1;
                 if ws.dfs_vis[v] != stamp {
                     ws.dfs_vis[v] = stamp;
-                    ws.dfs_stack.push((v, ptr[v]));
+                    ws.dfs_stack.push((v as u32, ptr[v]));
                     pushed = true;
                     break;
                 }
             }
             if !pushed {
                 ws.dfs_stack.pop();
-                ws.post_order.push(u_node);
+                ws.post_order.push(u_node as u32);
+                if ws.post_order.len() > dense_thresh {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Filtered Gilbert–Peierls reachability DFS restricted to untouched `ver == 0` nodes.
+fn compute_reach_filtered(
+    ptr: &[usize],
+    idx: &[u32],
+    ver: &[u32],
+    dense_thresh: usize,
+    ws: &mut LuWorkspace,
+) -> bool {
+    if ws.perm_vec.indices.len() > dense_thresh {
+        return false;
+    }
+    let stamp = ws.next_dfs_stamp();
+    ws.post_order.clear();
+    ws.dfs_stack.clear();
+
+    for &root in &ws.perm_vec.indices {
+        if ver[root] != 0 || ws.dfs_vis[root] == stamp {
+            continue;
+        }
+        ws.dfs_vis[root] = stamp;
+        ws.dfs_stack.push((root as u32, ptr[root]));
+        while let Some((u, cur)) = ws.dfs_stack.last_mut() {
+            let u_node = *u as usize;
+            let end = ptr[u_node + 1];
+            let mut pushed = false;
+            while *cur < end {
+                let v = idx[*cur] as usize;
+                *cur += 1;
+                if ver[v] == 0 && ws.dfs_vis[v] != stamp {
+                    ws.dfs_vis[v] = stamp;
+                    ws.dfs_stack.push((v as u32, ptr[v]));
+                    pushed = true;
+                    break;
+                }
+            }
+            if !pushed {
+                ws.dfs_stack.pop();
+                ws.post_order.push(u_node as u32);
                 if ws.post_order.len() > dense_thresh {
                     return false;
                 }
@@ -1096,7 +1598,7 @@ fn compute_reach(ptr: &[usize], idx: &[usize], dense_thresh: usize, ws: &mut LuW
 fn solve_triangular_unit(
     m: usize,
     ptr: &[usize],
-    idx: &[usize],
+    idx: &[u32],
     val: &[f64],
     forward: bool,
     dense_thresh: usize,
@@ -1105,30 +1607,42 @@ fn solve_triangular_unit(
     if compute_reach(ptr, idx, dense_thresh, ws) {
         let len = ws.post_order.len();
         for pos in (0..len).rev() {
-            let k = ws.post_order[pos];
+            let k = ws.post_order[pos] as usize;
             let xk = ws.perm_vec.values[k];
             if xk != 0.0 {
                 for t in ptr[k]..ptr[k + 1] {
-                    ws.perm_vec.add(idx[t], -val[t] * xk);
+                    ws.perm_vec.add(idx[t] as usize, -val[t] * xk);
                 }
             }
         }
     } else if forward {
-        for k in 0..m {
+        let mut min_k = m;
+        for &r in &ws.perm_vec.indices {
+            if r < min_k {
+                min_k = r;
+            }
+        }
+        for k in min_k..m {
             let xk = ws.perm_vec.values[k];
             if xk != 0.0 {
                 for t in ptr[k]..ptr[k + 1] {
-                    ws.perm_vec.values[idx[t]] -= val[t] * xk;
+                    ws.perm_vec.values[idx[t] as usize] -= val[t] * xk;
                 }
             }
         }
         ws.perm_vec.rebuild_indices_from_dense(ZERO_PRUNE);
     } else {
-        for k in (0..m).rev() {
+        let mut max_k = 0usize;
+        for &r in &ws.perm_vec.indices {
+            if r > max_k {
+                max_k = r;
+            }
+        }
+        for k in (0..=max_k).rev() {
             let xk = ws.perm_vec.values[k];
             if xk != 0.0 {
                 for t in ptr[k]..ptr[k + 1] {
-                    ws.perm_vec.values[idx[t]] -= val[t] * xk;
+                    ws.perm_vec.values[idx[t] as usize] -= val[t] * xk;
                 }
             }
         }
@@ -1141,7 +1655,7 @@ fn solve_triangular_unit(
 fn solve_triangular_diag(
     m: usize,
     ptr: &[usize],
-    idx: &[usize],
+    idx: &[u32],
     val: &[f64],
     inv_diag: &[f64],
     forward: bool,
@@ -1151,33 +1665,129 @@ fn solve_triangular_diag(
     if compute_reach(ptr, idx, dense_thresh, ws) {
         let len = ws.post_order.len();
         for pos in (0..len).rev() {
-            let k = ws.post_order[pos];
+            let k = ws.post_order[pos] as usize;
             let xk = ws.perm_vec.values[k] * inv_diag[k];
             ws.perm_vec.values[k] = xk;
             if xk != 0.0 {
                 for t in ptr[k]..ptr[k + 1] {
-                    ws.perm_vec.add(idx[t], -val[t] * xk);
+                    ws.perm_vec.add(idx[t] as usize, -val[t] * xk);
                 }
             }
         }
     } else if forward {
-        for k in 0..m {
+        let mut min_k = m;
+        for &r in &ws.perm_vec.indices {
+            if r < min_k {
+                min_k = r;
+            }
+        }
+        for k in min_k..m {
             let xk = ws.perm_vec.values[k] * inv_diag[k];
             ws.perm_vec.values[k] = xk;
             if xk != 0.0 {
                 for t in ptr[k]..ptr[k + 1] {
-                    ws.perm_vec.values[idx[t]] -= val[t] * xk;
+                    ws.perm_vec.values[idx[t] as usize] -= val[t] * xk;
                 }
             }
         }
         ws.perm_vec.rebuild_indices_from_dense(ZERO_PRUNE);
     } else {
-        for k in (0..m).rev() {
+        let mut max_k = 0usize;
+        for &r in &ws.perm_vec.indices {
+            if r > max_k {
+                max_k = r;
+            }
+        }
+        for k in (0..=max_k).rev() {
             let xk = ws.perm_vec.values[k] * inv_diag[k];
             ws.perm_vec.values[k] = xk;
             if xk != 0.0 {
                 for t in ptr[k]..ptr[k + 1] {
-                    ws.perm_vec.values[idx[t]] -= val[t] * xk;
+                    ws.perm_vec.values[idx[t] as usize] -= val[t] * xk;
+                }
+            }
+        }
+        ws.perm_vec.rebuild_indices_from_dense(ZERO_PRUNE);
+    }
+}
+
+/// Solve non-unit-diagonal triangular system restricted to untouched `ver == 0`
+/// slots (used when Forrest–Tomlin updates are active).
+#[allow(clippy::too_many_arguments)]
+fn solve_triangular_diag_filtered(
+    m: usize,
+    ptr: &[usize],
+    idx: &[u32],
+    val: &[f64],
+    inv_diag: &[f64],
+    ver: &[u32],
+    forward: bool,
+    dense_thresh: usize,
+    force_dense: bool,
+    ws: &mut LuWorkspace,
+) {
+    if !force_dense && compute_reach_filtered(ptr, idx, ver, dense_thresh, ws) {
+        let len = ws.post_order.len();
+        for pos in (0..len).rev() {
+            let k = ws.post_order[pos] as usize;
+            let xk = ws.perm_vec.values[k] * inv_diag[k];
+            ws.perm_vec.values[k] = xk;
+            if xk != 0.0 {
+                for t in ptr[k]..ptr[k + 1] {
+                    let j = idx[t] as usize;
+                    if ver[j] == 0 {
+                        ws.perm_vec.add(j, -val[t] * xk);
+                    }
+                }
+            }
+        }
+    } else if forward {
+        let mut min_k = m;
+        for &r in &ws.perm_vec.indices {
+            if ver[r] == 0 && r < min_k {
+                min_k = r;
+            }
+        }
+        for k in min_k..m {
+            if ver[k] != 0 {
+                continue;
+            }
+            let xk = ws.perm_vec.values[k] * inv_diag[k];
+            ws.perm_vec.values[k] = xk;
+            if xk != 0.0 {
+                for t in ptr[k]..ptr[k + 1] {
+                    let j = idx[t] as usize;
+                    if ver[j] == 0 {
+                        ws.perm_vec.values[j] -= val[t] * xk;
+                    }
+                }
+            }
+        }
+        ws.perm_vec.rebuild_indices_from_dense(ZERO_PRUNE);
+    } else {
+        let max_k = if force_dense {
+            m - 1
+        } else {
+            let mut mx = 0usize;
+            for &r in &ws.perm_vec.indices {
+                if ver[r] == 0 && r > mx {
+                    mx = r;
+                }
+            }
+            mx
+        };
+        for k in (0..=max_k).rev() {
+            if ver[k] != 0 {
+                continue;
+            }
+            let xk = ws.perm_vec.values[k] * inv_diag[k];
+            ws.perm_vec.values[k] = xk;
+            if xk != 0.0 {
+                for t in ptr[k]..ptr[k + 1] {
+                    let j = idx[t] as usize;
+                    if ver[j] == 0 {
+                        ws.perm_vec.values[j] -= val[t] * xk;
+                    }
                 }
             }
         }

@@ -792,6 +792,298 @@ def test_lean_feed_offer_cuts_preserves_upper_sense():
     assert p_rhs == pytest.approx(rhs)
 
 
+def test_jaddle_log_tracks_only_jaddle_while_solver_bounds_tracks_overall(capsys):
+    """Jaddle's progress log table must show Jaddle's own proven bound only
+    (no feed bound suffixes or feed bounds), while ``status.snapshot()`` and
+    ``solver_bounds`` track overall progress across Jaddle and active feeds."""
+    import re
+
+    mip = generalised_assignment(seed=3, agents=4, jobs=8)
+    status = jm.SearchStatus(every=0.01)
+    res = solve(
+        mip,
+        tree="jaddle",
+        batch_size=8,
+        cuts=False,
+        tree_cuts=False,
+        feed_lean=True,
+        feed_lean_threads=2,
+        disable_jaddle_lb=True,
+        status=status,
+        verbose=True,
+        max_seconds=10.0,
+    )
+    out = capsys.readouterr().out
+    # Legend must not list BestBound holder marks; progress table rows under
+    # disable_jaddle_lb must show Jaddle's own bound (-inf), never Lean's.
+    assert "BestBound:" not in out
+    table_lines = [
+        ln for ln in out.splitlines()
+        if re.match(r"^ [A-Za-z0-9 ] +\d+ +\d+ +\d+ +[\d.]+% ", ln)
+    ]
+    assert table_lines, out
+    for ln in table_lines:
+        bound_tok = ln.split("%", 1)[1].split()[0]
+        assert bound_tok == "-inf", f"Expected Jaddle-only -inf bound, got {bound_tok!r} in {ln!r}"
+        assert not bound_tok.endswith(("j", "h", "s", "n"))
+
+    # Overall progress & per-solver bounds + gaps live in status.snapshot().
+    snap = status.snapshot()
+    assert snap is not None
+    assert snap["bound"] == pytest.approx(res["bound"])
+    sb = {row["solver"]: row for row in snap["solver_bounds"]}
+    assert "Jaddle" in sb and "Lean" in sb
+    assert sb["Jaddle"]["bound"] is None
+    assert sb["Lean"]["bound"] == pytest.approx(res["bound"])
+    assert sb["Lean"]["holds"] is True
+    assert "gap" in sb["Lean"]
+
+
+def test_dense_schur_lu_and_sparse_dse_warm_parity():
+    """Verify Pass 1 dense Schur-complement LU switch, u32 LU indices, sparse
+    infeasible-row DSE pricing, and sparse multi-column update_bounds_in_place
+    (including fixing -> pivoting -> infeasible -> unfixing) against HiGHS."""
+    import scipy.sparse as sp
+    import jaddle.jaddle_linear as jl
+    from jaddle._native import simplex as spx
+
+    # 1. Dense-core LP (triggers dense Schur-complement switch in lu.rs).
+    rng = np.random.default_rng(7)
+    n_sp, n_cr, n_cc = 400, 140, 220
+    n = n_sp + n_cc
+    m = n_sp + n_cr
+    rows_i, cols_j, vals = [], [], []
+    for i in range(n_sp):
+        rows_i.extend([i, i])
+        cols_j.extend([i, n_sp + int(rng.integers(0, n_cc))])
+        vals.extend([1.0, float(rng.uniform(0.5, 2.0))])
+    di, dj = np.nonzero(rng.random((n_cr, n_cc)) < 0.40)
+    rows_i.extend((n_sp + di).tolist())
+    cols_j.extend((n_sp + dj).tolist())
+    vals.extend(rng.uniform(0.2, 3.0, size=len(di)).tolist())
+    A = sp.csc_matrix((vals, (rows_i, cols_j)), shape=(m, n))
+    x0 = (rng.random(n) < 0.4).astype(float)
+    b = (A @ x0) + rng.uniform(0.2, 2.0, size=m)
+    c = -rng.uniform(1.0, 10.0, size=n)
+    mip_dense = jm.MIP(
+        jl.LP(c, sp.csc_matrix((0, n)), np.empty(0), A, b, np.zeros(n), np.ones(n)),
+        np.ones(n, dtype=bool),
+    )
+
+    h = jm._highs_rows(mip_dense)
+    h.setOptionValue("output_flag", False)
+    h.run()
+    hb = h.getBasis()
+    x_root = np.asarray(h.getSolution().col_value, np.float64)
+    frac = np.flatnonzero(np.abs(x_root - np.round(x_root)) > 1e-4)
+
+    tlp = jm._tree_lp(mip_dense)
+    sess = spx.SimplexSession(tlp)
+    nbasis = jm._to_native_basis(hb)
+    st0, x0_s, _, _, _, _, _ = sess.solve_node(
+        mip_dense.lower, mip_dense.upper, mip_dense.integrality, nbasis, 100000, 10.0
+    )
+    assert st0 == "optimal"
+    assert float(mip_dense.c @ x0_s) == pytest.approx(h.getObjectiveValue(), rel=1e-9, abs=1e-7)
+
+    # Sequential warm child solves (fix & unfix different fractional variables).
+    rng2 = np.random.default_rng(11)
+    for _ in range(12):
+        lo = mip_dense.lower.copy()
+        up = mip_dense.upper.copy()
+        js = rng2.choice(frac, size=min(3, len(frac)), replace=False)
+        for j in js:
+            if rng2.random() < 0.5:
+                up[j] = 0.0
+            else:
+                lo[j] = 1.0
+        st, x_sol, _, _, _, _, _ = sess.solve_node(
+            lo, up, mip_dense.integrality, None, 2000, 5.0
+        )
+        h.changeColsBounds(n, np.arange(n, dtype=np.int32), lo, up)
+        h.run()
+        hst = str(h.getModelStatus())
+        if st == "optimal":
+            assert "kOptimal" in hst
+            assert float(mip_dense.c @ x_sol) == pytest.approx(
+                h.getObjectiveValue(), rel=1e-8, abs=1e-6
+            )
+        elif st == "infeasible":
+            assert "kInfeasible" in hst
+        else:
+            pytest.fail(f"Unexpected status {st}")
+
+    # 2. Multi-thousand-row sparse block LP where sequential warm solves hit
+    #    infeasible and then unfix the previously Fixed variable without reload.
+    rng3 = np.random.default_rng(42)
+    nb, br, bc, nl, ld = 40, 50, 80, 40, 20
+    n2 = nb * bc
+    mb2 = nb * br
+    m2 = mb2 + nl
+    ri, cj, vv = [], [], []
+    for k in range(nb):
+        r0, c0 = k * br, k * bc
+        for r in range(br):
+            deg = int(rng3.integers(3, 7))
+            js = rng3.choice(bc, size=deg, replace=False)
+            ri.extend([r0 + r] * deg)
+            cj.extend((c0 + js).tolist())
+            vv.extend(rng3.uniform(0.5, 5.0, size=deg).tolist())
+    for l in range(nl):
+        js = rng3.choice(n2, size=ld, replace=False)
+        ri.extend([mb2 + l] * ld)
+        cj.extend(js.tolist())
+        vv.extend(rng3.uniform(0.2, 3.0, size=ld).tolist())
+    A2 = sp.csc_matrix((vv, (ri, cj)), shape=(m2, n2))
+    b2 = (A2 @ (rng3.random(n2) < 0.35).astype(float)) + rng3.uniform(0.5, 4.0, size=m2)
+    c2 = -rng3.uniform(1.0, 15.0, size=n2)
+    mip_sp = jm.MIP(
+        jl.LP(c2, sp.csc_matrix((0, n2)), np.empty(0), A2, b2, np.zeros(n2), np.ones(n2)),
+        np.ones(n2, dtype=bool),
+    )
+
+    h2 = jm._highs_rows(mip_sp)
+    h2.setOptionValue("output_flag", False)
+    h2.run()
+    hb2 = h2.getBasis()
+    x2_root = np.asarray(h2.getSolution().col_value, np.float64)
+    frac2 = np.flatnonzero(np.abs(x2_root - np.round(x2_root)) > 1e-4)
+
+    sess2 = spx.SimplexSession(jm._tree_lp(mip_sp))
+    nb2 = jm._to_native_basis(hb2)
+    st_r, _, _, _, _, _, _ = sess2.solve_node(
+        mip_sp.lower, mip_sp.upper, mip_sp.integrality, nb2, 100000, 10.0
+    )
+    assert st_r == "optimal"
+
+    rng4 = np.random.default_rng(19)
+    for _ in range(15):
+        lo = mip_sp.lower.copy()
+        up = mip_sp.upper.copy()
+        j = int(frac2[rng4.integers(0, len(frac2))])
+        if rng4.random() < 0.5:
+            up[j] = 0.0
+        else:
+            lo[j] = 1.0
+        st, x_sol, _, _, _, _, _ = sess2.solve_node(
+            lo, up, mip_sp.integrality, None, 2000, 5.0
+        )
+        h2.changeColsBounds(n2, np.arange(n2, dtype=np.int32), lo, up)
+        h2.run()
+        hst = str(h2.getModelStatus())
+        if st == "optimal":
+            assert "kOptimal" in hst
+            assert float(mip_sp.c @ x_sol) == pytest.approx(
+                h2.getObjectiveValue(), rel=1e-9, abs=1e-7
+            )
+        elif st == "infeasible":
+            assert "kInfeasible" in hst
+        else:
+            pytest.fail(f"Unexpected status {st}")
+
+
+def test_forrest_tomlin_long_chain_and_strong_branch_rollback():
+    """Verify Pass 2 zero-mutation Forrest–Tomlin updates, O(1) snapshot/rollback
+    under heavy pivot chains (re-updating the same basis slots), adaptive
+    sparse-to-dense triangular solves, and O(k) partial-selection BFRT."""
+    import scipy.sparse as sp
+    import jaddle.jaddle_linear as jl
+    from jaddle._native import simplex as spx
+
+    rng = np.random.default_rng(42)
+    nb, br, bc, nl, ld = 6, 40, 60, 80, 30
+    n = nb * bc
+    mb = nb * br
+    m = mb + nl
+    ri, cj, vv = [], [], []
+    for k in range(nb):
+        r0, c0 = k * br, k * bc
+        for r in range(br):
+            deg = int(rng.integers(3, 7))
+            js = rng.choice(bc, size=deg, replace=False)
+            ri.extend([r0 + r] * deg)
+            cj.extend((c0 + js).tolist())
+            vv.extend(rng.uniform(0.5, 5.0, size=deg).tolist())
+    for l in range(nl):
+        js = rng.choice(n, size=ld, replace=False)
+        ri.extend([mb + l] * ld)
+        cj.extend(js.tolist())
+        vv.extend(rng.uniform(0.2, 3.0, size=ld).tolist())
+    A = sp.csc_matrix((vv, (ri, cj)), shape=(m, n))
+    b = (A @ (rng.random(n) < 0.35).astype(float)) + rng.uniform(0.5, 4.0, size=m)
+    c = -rng.uniform(1.0, 15.0, size=n)
+    mip = jm.MIP(
+        jl.LP(c, sp.csc_matrix((0, n)), np.empty(0), A, b, np.zeros(n), np.ones(n)),
+        np.ones(n, dtype=bool),
+    )
+
+    h = jm._highs_rows(mip)
+    h.setOptionValue("output_flag", False)
+    h.run()
+    hb = h.getBasis()
+    x_root = np.asarray(h.getSolution().col_value, np.float64)
+    frac = np.flatnonzero(np.abs(x_root - np.round(x_root)) > 1e-4)
+    assert len(frac) >= 8
+
+    sess = spx.SimplexSession(jm._tree_lp(mip))
+    nbasis = jm._to_native_basis(hb)
+
+    # 1. Strong branching exercises FT updates + O(1) rollback across 16 sides.
+    chosen = frac[:8].astype(np.int64)
+    sb_out, sb_pivs = sess.strong_branch(
+        mip.lower, mip.upper, x_root, chosen, mip.integrality,
+        300, 10.0, None, None, nbasis, False, False, 1e-9, 1e-7,
+    )
+    assert sb_pivs > 50
+    for var, is_down, st, x_s, _, _, _, _ in sb_out:
+        lo = mip.lower.copy()
+        up = mip.upper.copy()
+        if is_down:
+            up[var] = np.floor(x_root[var])
+        else:
+            lo[var] = np.ceil(x_root[var])
+        h.changeColsBounds(n, np.arange(n, dtype=np.int32), lo, up)
+        h.run()
+        hst = str(h.getModelStatus())
+        if st == "optimal":
+            assert "kOptimal" in hst
+            assert float(mip.c @ x_s) == pytest.approx(h.getObjectiveValue(), rel=1e-8, abs=1e-6)
+        elif st == "infeasible":
+            assert "kInfeasible" in hst
+
+    # 2. Long warm chain fixing 5 variables at a time (hundreds of FT updates + refactors).
+    sess.solve_node(mip.lower, mip.upper, mip.integrality, nbasis, 100000, 10.0)
+    rng2 = np.random.default_rng(77)
+    total_pivs = 0
+    for _ in range(15):
+        lo = mip.lower.copy()
+        up = mip.upper.copy()
+        js = rng2.choice(frac, size=min(4, len(frac)), replace=False)
+        for j in js:
+            if rng2.random() < 0.5:
+                up[j] = 0.0
+            else:
+                lo[j] = 1.0
+        st, x_sol, _, _, _, pivs, _ = sess.solve_node(
+            lo, up, mip.integrality, None, 2000, 5.0
+        )
+        total_pivs += int(pivs)
+        h.changeColsBounds(n, np.arange(n, dtype=np.int32), lo, up)
+        h.run()
+        hst = str(h.getModelStatus())
+        if st == "optimal":
+            assert "kOptimal" in hst
+            assert float(mip.c @ x_sol) == pytest.approx(h.getObjectiveValue(), rel=1e-8, abs=1e-6)
+        elif st == "infeasible":
+            assert "kInfeasible" in hst
+        else:
+            pytest.fail(f"Unexpected status {st}")
+    assert total_pivs > 100
+
+
+
+
+
 
 
 

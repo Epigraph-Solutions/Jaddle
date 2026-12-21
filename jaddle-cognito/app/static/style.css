@@ -101,7 +101,8 @@ h3 { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacin
 .kpi-bound { position: relative; cursor: pointer; }
 .kpi-bound:hover, .kpi-bound[aria-expanded="true"] { border-color: #1f63d6; }
 .bound-pop { position: absolute; top: calc(100% + 6px); left: 0; z-index: 30; min-width: 100%; background: var(--card); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgba(20, 30, 60, 0.12); padding: 8px 10px; cursor: default; white-space: nowrap; }
-.bound-tbl td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.bound-tbl th.num, .bound-tbl td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.bound-tbl tr.overall td { font-weight: 650; background: rgba(31, 99, 214, 0.06); border-bottom: 1px solid var(--line); }
 .bound-tbl tr.holds td { font-weight: 650; }
 .kpi-sub { font-size: 12px; color: var(--ink-3); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .key { display: inline-block; width: 8px; height: 8px; border-radius: 2px; }

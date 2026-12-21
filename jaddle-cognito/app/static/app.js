@@ -87,36 +87,46 @@ async function pollState() {
 async function pollLive() {
   if (!S.dir) return;
   const dir = S.dir;
-  try { const live = await get("/api/live", { dir }); if (dir === S.dir) { S.live = live; renderKpis(); } } catch { /* shown by pollState */ }
+  try { const live = await get("/api/live", { dir }); if (dir === S.dir) { S.live = live; renderKpis(); renderSolverBounds(); } } catch { /* shown by pollState */ }
 }
 
 function renderKpis() {
   const lv = S.live, row = lv && lv.row, done = lv && lv.done;
+  const st = S.state && S.state.status;
   const set = (id, text) => { $(id).textContent = text; };
-  if (!row) {
+  const has = (x) => x !== null && x !== undefined && isFinite(x);
+  if (!row && !st) {
     for (const k of ["inc", "bound", "gap", "nodes", "frozen", "run"]) { set("k-" + k, "—"); set(`k-${k}-sub`, ""); }
     if (lv) set("k-run-sub", lv.log ? `waiting for progress rows in ${lv.log}` : "no jaddle_run*.log yet");
     return;
   }
-  const [t, rowBound, rowInc, rowGap, nodes, open, holder] = row;
-  const inc = done && done.objective !== null ? done.objective : rowInc;
-  const bound = done && done.bound !== null ? done.bound : rowBound;
-  const has = (x) => x !== null && x !== undefined;
-  const gapPct = done && has(inc) && has(bound) ? 100 * Math.abs(inc - bound) / Math.max(Math.abs(inc), 1e-9) : rowGap;
+  const [t, rowBound, rowInc, rowGap, nodes, open, holder] = row || [st.seconds ?? 0, null, null, null, st.nodes ?? 0, st.open_nodes ?? 0, 0];
+  // Overall incumbent, proven bound and gap come from status.json (all solvers combined) while
+  // running, and from DONE once ended; jaddle_run*.log tracks Jaddle's own progress.
+  const inc = done && has(done.objective) ? done.objective : (st && has(st.objective) ? st.objective : rowInc);
+  const bound = done && has(done.bound) ? done.bound : (st && has(st.bound) ? st.bound : rowBound);
+  const gapPct = done && has(inc) && has(bound)
+    ? 100 * Math.abs(inc - bound) / Math.max(Math.abs(inc), 1e-9)
+    : (st && has(st.gap) ? 100 * st.gap
+      : (has(inc) && has(bound) ? 100 * Math.abs(inc - bound) / Math.max(Math.abs(inc), 1e-9) : rowGap));
+  const sb = (st && st.solver_bounds) || [];
+  const holderRow = sb.find((b) => b.holds);
+  const holderName = holderRow ? holderRow.solver : boundHolderName(holder);
   const sense = has(inc) && has(bound) ? (bound <= inc ? "minimise" : "maximise") : "";
   set("k-inc", fmtNum(inc));
-  set("k-inc-sub", [`${lv.incumbents} found`, sense].filter(Boolean).join(" · "));
+  set("k-inc-sub", [`${lv ? lv.incumbents : (st && st.incumbents) || 0} found`, sense].filter(Boolean).join(" · "));
   set("k-bound", fmtNum(bound));
-  set("k-bound-sub", (done ? "final · " : "") + "from " + boundHolderName(holder));
+  set("k-bound-sub", (done ? "final · " : "") + "from " + holderName);
   set("k-gap", fmtPct(gapPct));
   set("k-gap-sub", has(inc) && has(bound) ? "abs " + fmtNum(Math.abs(inc - bound), 4) : "");
   set("k-nodes", fmtInt(nodes));
-  set("k-nodes-sub", `${fmtInt(open)} open` + (has(lv.rate) && !done ? ` · ${lv.rate.toFixed(1)}/s` : ""));
-  set("k-frozen", has(lv.bound_since) ? fmtDur(t - lv.bound_since) : "—");
-  set("k-frozen-sub", has(lv.bound_since) ? `since ${fmtClock(lv.bound_since)}` : "");
+  set("k-nodes-sub", `${fmtInt(open)} open` + (lv && has(lv.rate) && !done ? ` · ${lv.rate.toFixed(1)}/s` : ""));
+  const frozenSec = st && has(st.bound_unchanged_seconds) ? st.bound_unchanged_seconds : (lv && has(lv.bound_since) ? t - lv.bound_since : null);
+  set("k-frozen", has(frozenSec) ? fmtDur(frozenSec) : "—");
+  set("k-frozen-sub", has(frozenSec) ? `since ${fmtClock(Math.max(0, (st && has(st.seconds) ? st.seconds : t) - frozenSec))}` : "");
   set("k-run", fmtDur(t));
   const alive = !!(S.state && S.state.processes && S.state.processes.some((p) => p.role === "jaddle"));
-  set("k-run-sub", `${done ? done.status : alive ? "running" : "stopped"} · log ${ago(lv.mtime)}`);
+  set("k-run-sub", `${done ? done.status : alive ? "running" : "stopped"}` + (lv && lv.mtime ? ` · log ${ago(lv.mtime)}` : ""));
 }
 
 function renderState(st) {
@@ -170,20 +180,48 @@ function boundHolderName(holder) {
   return holder === "s" ? "SCIP" : holder === "n" ? "Lean" : holder ? "HiGHS" : "Jaddle";
 }
 
-// The Proven bound panel's drop-down: each solver's own bound (status.json's ``solver_bounds``),
-// the one holding the reported bound marked. Opened and closed by clicking the panel.
+// The Proven bound panel's drop-down: overall progress across all solvers, followed by each
+// solver's own bound and gap (status.json's ``solver_bounds``), with the holder marked.
 function renderSolverBounds() {
   const pop = $("bound-pop");
   if (pop.hidden) return;
-  const rows = (S.state && S.state.status && S.state.status.solver_bounds) || [];
-  if (!rows.length) { pop.replaceChildren(el("div", { class: "muted small", text: "No per-solver bounds in status.json yet (restart the run on this Jaddle)." })); return; }
+  const st = S.state && S.state.status;
+  const done = S.live && S.live.done;
+  const rows = (st && st.solver_bounds) || [];
+  if (!rows.length && !st) { pop.replaceChildren(el("div", { class: "muted small", text: "No per-solver bounds in status.json yet (restart the run on this Jaddle)." })); return; }
+  const has = (x) => x !== null && x !== undefined && isFinite(x);
+  const inc = done && has(done.objective) ? done.objective : (st && has(st.objective) ? st.objective : null);
+  const overallBound = done && has(done.bound) ? done.bound : (st && has(st.bound) ? st.bound : null);
+  const gapFor = (b, g) => has(g) ? 100 * g : (has(inc) && has(b) ? 100 * Math.abs(inc - b) / Math.max(Math.abs(inc), 1e-9) : null);
+  const overallGap = gapFor(overallBound, done ? null : (st ? st.gap : null));
+  const holderRow = rows.find((b) => b.holds);
+  const overallState = [
+    has(inc) ? `inc ${fmtNum(inc)}` : null,
+    (done && done.status) || (st && (st.status || st.phase)) || null,
+  ].filter(Boolean).join(" · ");
   const state = (b) => b.distrusted ? "ignored: " + b.distrusted : b.live ? "running" : (b.status || "ended");
+  const bodyRows = [
+    el("tr", { class: "overall" },
+      el("td", { text: "Overall" + (holderRow ? ` (${holderRow.solver})` : "") }),
+      el("td", { class: "num", text: has(overallBound) ? fmtNum(overallBound) : "—" }),
+      el("td", { class: "num", text: has(overallGap) ? fmtPct(overallGap) : "—" }),
+      el("td", { class: "muted", text: overallState || "—" })),
+    ...rows.map((b) => {
+      const g = gapFor(b.bound, b.gap);
+      return el("tr", { class: b.holds ? "holds" : "" },
+        el("td", { text: b.solver + (b.holds ? " ★" : "") }),
+        el("td", { class: "num", text: has(b.bound) ? fmtNum(b.bound) : "—" }),
+        el("td", { class: "num", text: has(g) ? fmtPct(g) : "—" }),
+        el("td", { class: "muted", text: state(b) }));
+    }),
+  ];
   pop.replaceChildren(el("table", { class: "tbl bound-tbl" },
-    el("thead", {}, el("tr", {}, el("th", { text: "Solver" }), el("th", { text: "Bound" }), el("th", { text: "State" }))),
-    el("tbody", {}, ...rows.map((b) => el("tr", { class: b.holds ? "holds" : "" },
-      el("td", { text: b.solver + (b.holds ? " ★" : "") }),
-      el("td", { class: "num", text: b.bound === null || b.bound === undefined ? "—" : fmtNum(b.bound) }),
-      el("td", { class: "muted", text: state(b) }))))));
+    el("thead", {}, el("tr", {},
+      el("th", { text: "Solver" }),
+      el("th", { class: "num", text: "Bound" }),
+      el("th", { class: "num", text: "Gap" }),
+      el("th", { text: "State" }))),
+    el("tbody", {}, ...bodyRows)));
 }
 
 function toggleSolverBounds(e) {
