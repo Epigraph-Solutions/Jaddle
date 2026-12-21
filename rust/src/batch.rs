@@ -29,7 +29,9 @@ const INF: f64 = f64::INFINITY;
 const CONFL_W: f64 = 1e-2;
 const CUTOFF_W: f64 = 1e-4;
 const INFER_W: f64 = 1e-4;
-const SIGN_FIX_CHUNK: usize = 3;
+const SIGN_FIX_CHUNK: usize = 10;
+const SIGN_FIX_SQUARE_SWEEPS: usize = 1000;
+const SIGN_FIX_MILLIS: u128 = 250;
 
 #[inline(always)]
 fn round_bound(bound: f64, step: f64) -> f64 {
@@ -374,10 +376,14 @@ fn run_dual_polish_one(
     is_int: &[bool],
     need_sign_fix: bool,
 ) -> Option<Vec<f64>> {
+    if y_in.len() + 1 != pv.ptr.len() || !y_in.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let mut y_cur = y_in.to_vec();
     let mut moved_sf = false;
     if need_sign_fix && pv.sign_fix_sweeps > 0 {
-        let (y_sf, _wrong) = dual_sign_fix_k(
+        let started = std::time::Instant::now();
+        let (mut fixed, mut wrong) = dual_sign_fix_k(
             c,
             pv.ptr,
             pv.idx,
@@ -393,9 +399,34 @@ fn run_dual_polish_one(
             SIGN_FIX_CHUNK,
             SIGN_FIX_CHUNK,
         );
-        if y_sf != y_cur {
+        let mut passes = SIGN_FIX_CHUNK;
+        while wrong > 0
+            && passes < SIGN_FIX_SQUARE_SWEEPS
+            && started.elapsed().as_millis() < SIGN_FIX_MILLIS
+        {
+            let (nxt, w) = dual_sign_fix_k(
+                c,
+                pv.ptr,
+                pv.idx,
+                pv.val,
+                pv.cptr,
+                pv.cidx,
+                n_eq,
+                &fixed,
+                lo,
+                up,
+                pv.margin,
+                0,
+                SIGN_FIX_CHUNK,
+                SIGN_FIX_CHUNK,
+            );
+            fixed = nxt;
+            wrong = w;
+            passes += SIGN_FIX_CHUNK;
+        }
+        if fixed != y_cur {
             moved_sf = true;
-            y_cur = y_sf;
+            y_cur = fixed;
         }
     }
     let (y_out, moves) = dual_ascent_k(
@@ -411,7 +442,7 @@ fn run_dual_polish_one(
         is_int,
         pv.sweeps,
         pv.target,
-        None,
+        Some((pv.cptr, pv.cidx)),
     );
     if moves > 0 || moved_sf {
         Some(y_out)

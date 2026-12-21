@@ -164,9 +164,10 @@ function icon(level) {
 }
 
 // Who holds the bound in a progress row (``LogSeries.parse``): 0 Jaddle,
-// "h" HiGHS (feed_highs; 1 in series parsed before SCIP), "s" SCIP (feed_scip).
+// "h" HiGHS (feed_highs; 1 in series parsed before SCIP), "s" SCIP (feed_scip),
+// "n" Lean (feed_lean).
 function boundHolderName(holder) {
-  return holder === "s" ? "SCIP" : holder ? "HiGHS" : "Jaddle";
+  return holder === "s" ? "SCIP" : holder === "n" ? "Lean" : holder ? "HiGHS" : "Jaddle";
 }
 
 // The Proven bound panel's drop-down: each solver's own bound (status.json's ``solver_bounds``),
@@ -387,7 +388,7 @@ function drawCharts() {
   // spans where HiGHS supplied the bound
   for (let i = 0; i < vis.length - 1; i++) if (vis[i][6]) {
     let j = i; while (j < vis.length - 1 && vis[j][6] === vis[i][6]) j++;
-    plot.append(svgEl("rect", { x: x(vis[i][0]), y: M.t, width: Math.max(1, x(vis[j][0]) - x(vis[i][0])), height: ph, class: vis[i][6] === "s" ? "scip-span" : "highs-span" }));
+    plot.append(svgEl("rect", { x: x(vis[i][0]), y: M.t, width: Math.max(1, x(vis[j][0]) - x(vis[i][0])), height: ph, class: vis[i][6] === "s" ? "scip-span" : vis[i][6] === "n" ? "lean-span" : "highs-span" }));
     i = j - 1;
     i = j;
   }
@@ -607,11 +608,11 @@ async function pollLog() {
   } catch { /* ignore */ }
 }
 
-// The HiGHS and SCIP feeds' own logs (``highs_run<n>.log``, ``scip_run<n>.log``) for the selected
-// run; each panel shows only when its file exists (the feed was on).
+// The HiGHS, SCIP and Lean feeds' own logs (``highs_run<n>.log``, ``scip_run<n>.log``,
+// ``lean_run<n>.log``) for the selected run; each panel shows only when its file exists.
 async function pollFeedLogs() {
   if (!S.dir) return;
-  await Promise.allSettled(["highs", "scip"].map(async (solver) => {
+  await Promise.allSettled(["highs", "scip", "lean"].map(async (solver) => {
     if (!$(`${solver}-log-follow`).checked) return;
     const r = await get("/api/feedlog", { dir: S.dir, log: S.log, solver });
     const card = $(`${solver}-log-card`), pre = $(`${solver}-log`);

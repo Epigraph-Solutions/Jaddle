@@ -504,3 +504,294 @@ def test_feed_lean_infeasible_and_parallel_sharing():
         assert res["bound"] <= res["objective"] + 1e-6
 
 
+def test_feed_lean_never_uses_suboptimal_incumbent_as_lower_bound():
+    # Regression test: feed a deliberately suboptimal incumbent alongside
+    # feed_lean=True (4 threads, symmetry=True, cuts=True) on both a min and
+    # a max MIP. Verify the lower bound never crosses the true optimum and the
+    # multi-thread _lean_tree plunge handoff never exits prematurely.
+    mip = generalised_assignment()
+    ref = reference(mip)  # 438.0 (min)
+    # Construct a valid but strictly suboptimal assignment (assign each job
+    # greedily to the highest-cost agent that still has capacity, or use HiGHS
+    # with an objective cutoff). Even simpler: solve a 2-knapsack problem where
+    # x = 0 is feasible (obj = 0) while the true optimum is strictly negative!
+    rng = np.random.default_rng(99)
+    n = 60
+    A = rng.integers(1, 20, size=(12, n)).astype(float)
+    b = 0.45 * A.sum(axis=1)
+    c = -rng.integers(5, 40, size=n).astype(float)
+    kmip_min = jm.MIP(
+        LP(c, sp.csc_matrix((0, n)), np.empty(0), sp.csc_matrix(A), b, np.zeros(n), np.ones(n)),
+        np.ones(n, dtype=bool),
+    )
+    ref_min = reference(kmip_min)
+    assert ref_min < -100.0
+    x_sub = np.zeros(n)  # feasible, objective = 0.0 (far worse than ref_min!)
+
+    res_min = solve(
+        kmip_min,
+        tree="jaddle",
+        batch_size=32,
+        cuts=True,
+        tree_cuts=True,
+        symmetry=True,
+        feed_lean=True,
+        feed_lean_threads=4,
+        feed_lean_cuts=True,
+        mip_start=x_sub,
+        max_seconds=1.5,
+    )
+    # Dual lower bound MUST never exceed the true optimum ref_min!
+    assert res_min["bound"] <= ref_min + 1e-5
+    if res_min["status"] == "optimal":
+        assert res_min["objective"] == pytest.approx(ref_min, rel=1e-4, abs=1e-4)
+    lf = res_min["lean_feed"]
+    assert lf is not None
+    assert lf["bound"] <= ref_min + 1e-5
+
+    # Same check on a maximisation MIP (true optimum > +100, suboptimal start = 0).
+    kmip_max = jm.MIP(
+        LP(c, sp.csc_matrix((0, n)), np.empty(0), sp.csc_matrix(A), b, np.zeros(n), np.ones(n)),
+        np.ones(n, dtype=bool),
+        maximise=True,
+    )
+    ref_max = reference(kmip_max)
+    assert ref_max > 100.0
+    res_max = solve(
+        kmip_max,
+        tree="jaddle",
+        batch_size=32,
+        cuts=True,
+        tree_cuts=True,
+        symmetry=True,
+        feed_lean=True,
+        feed_lean_threads=4,
+        feed_lean_cuts=True,
+        mip_start=x_sub,
+        max_seconds=1.5,
+    )
+    # For maximisation, dual upper bound MUST never fall below the true optimum!
+    assert res_max["bound"] >= ref_max - 1e-5
+    if res_max["status"] == "optimal":
+        assert res_max["objective"] == pytest.approx(ref_max, rel=1e-4, abs=1e-4)
+    lf_max = res_max["lean_feed"]
+    assert lf_max is not None
+    assert lf_max["bound"] >= ref_max - 1e-5
+
+    # Also verify exact solve on GAP with 4 lean threads + symmetry + cuts.
+    res_gap = solve(
+        mip,
+        tree="jaddle",
+        batch_size=32,
+        cuts=True,
+        tree_cuts=True,
+        symmetry=True,
+        feed_lean=True,
+        feed_lean_threads=4,
+        feed_lean_cuts=True,
+        max_seconds=15.0,
+    )
+    assert_solved(res_gap, mip, ref)
+
+
+def test_jaddle_launch_branches_holds_proven_bound(monkeypatch):
+    """While native ``finish_branches_native`` builds children, pending nodes
+    must stay registered in ``pending_children`` so ``proven_bound`` /
+    ``global_bound`` never jump to the incumbent when ``open`` is empty."""
+    mip = generalised_assignment(seed=3, agents=4, jobs=8)
+    holder = {}
+    monkeypatch.setattr(
+        jm._BranchAndBound, "run", lambda self: holder.setdefault("search", self)
+    )
+    solve(mip, batch_size=8, verbose=False)
+    search = holder["search"]
+    search.active_bound = search.active_proven = np.inf
+    search.incumbent = (500.0, np.zeros(mip.num_variables))
+    node = jm._Node(120.0, 1, None, None, None, proven=110.0)
+    search.deferred_branches = [{"node": node, "bound": 120.0}]
+
+    observed = {}
+
+    def spy_finish(pending):
+        observed["proven"] = search.proven_bound()
+        observed["global"] = search.global_bound()
+        observed["pending"] = search.pending_children is not None
+
+    monkeypatch.setattr(search, "batch_children_native", lambda: True)
+    monkeypatch.setattr(search, "finish_branches_native", spy_finish)
+    search.launch_branches()
+
+    assert observed["pending"] is True
+    assert observed["proven"] == 110.0
+    assert observed["global"] == 120.0
+    assert search.pending_children is None
+
+
+def test_eval_batch_dual_polish_matches_rigorous_sign_fix():
+    """``eval_batch``'s Rust ``DualPolish`` must run full chunked sign-fixing
+    on unbounded variables just like Python ``DualPolish``, never dropping
+    rigorous finite bounds to ``-inf``."""
+    batch_mod = jm._native_batch()
+    if batch_mod is None:
+        pytest.skip("native batch module not built")
+
+    rng = np.random.default_rng(12345)
+    for trial in range(10):
+        n, m_eq, m_ineq = 36, 3, 14
+        m = m_eq + m_ineq
+        A_dense = rng.integers(-4, 6, size=(m, n)).astype(float)
+        A_dense[rng.random((m, n)) < 0.5] = 0.0
+        A = sp.csr_matrix(A_dense)
+        x0 = rng.uniform(0, 1, size=n)
+        b = A @ x0 + np.concatenate([np.zeros(m_eq), rng.uniform(0.0, 5.0, size=m_ineq)])
+        c = rng.uniform(-10, 10, size=n)
+        lo = np.zeros(n)
+        up = np.ones(n)
+        is_int = rng.random(n) < 0.7
+        cont = np.flatnonzero(~is_int)
+        for j in cont[: max(1, len(cont) // 2)]:
+            up[j] = np.inf
+        lp = LP(
+            c,
+            A[:m_eq].tocsc(),
+            b[:m_eq],
+            A[m_eq:].tocsc(),
+            b[m_eq:],
+            lo,
+            up,
+        )
+        mip = jm.MIP(lp, is_int)
+        A_T = mip.A.T.tocsr()
+        pol = jm.DualPolish(mip, is_int, sweeps=4)
+
+        B = 4
+        y_all = rng.normal(0.0, 2.0, size=(B, m))
+        x_all = rng.uniform(0.0, 1.0, size=(B, n))
+        lo_all = np.tile(lo, (B, 1))
+        up_all = np.tile(up, (B, 1))
+        z = np.zeros(n, dtype=np.float64)
+
+        out = batch_mod.eval_batch(
+            pol.c,
+            A_T.indptr,
+            A_T.indices,
+            np.asarray(A_T.data, np.float64),
+            pol.b,
+            int(m_eq),
+            is_int,
+            y_all.ravel(),
+            x_all.ravel(),
+            lo_all.ravel(),
+            up_all.ravel(),
+            np.full(B, -1e9),
+            np.ones(B, dtype=bool),
+            np.zeros(B, dtype=bool),
+            pol.ptr,
+            pol.idx,
+            pol.val,
+            pol.cptr,
+            pol.cidx,
+            pol.margin,
+            4,
+            10,
+            np.inf,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            False,
+            1e-6,
+            1e-6,
+            z,
+            z,
+            z,
+            z,
+            z,
+            z,
+            z,
+            z,
+            z,
+            z,
+            z,
+            z,
+            z,
+            None,
+            np.inf,
+            np.inf,
+            0.0,
+            1e-7,
+            1e-5,
+            False,
+            2,
+        )
+        for i in range(B):
+            raw_b = float(out["raws"][i])
+            rig_b = bool(out["rigorous"][i])
+            _, base_raw, base_rig = pol.evaluate(y_all[i], lo_all[i], up_all[i], A_T, 1e-7)
+            py_pol = pol(
+                y_all[i],
+                lo_all[i],
+                up_all[i],
+                need_sign_fix=not (base_rig and np.isfinite(base_raw)),
+            )
+            if py_pol is not None:
+                _, p_raw, p_rig = pol.evaluate(py_pol, lo_all[i], up_all[i], A_T, 1e-7)
+                if p_rig and np.isfinite(p_raw):
+                    assert rig_b and np.isfinite(raw_b), (
+                        f"trial={trial} i={i}: py=({p_raw}, {p_rig}) vs batch=({raw_b}, {rig_b})"
+                    )
+
+
+def test_cognito_log_row_parses_inf_and_lean_mark():
+    """COGNITO's ``LOG_ROW`` regex must parse ``-inf``/``inf``/``nan`` bounds
+    as well as ``j``/``h``/``s``/``n`` holder marks."""
+    import importlib.util
+    from pathlib import Path
+
+    srv_path = Path(__file__).resolve().parents[1] / "jaddle-cognito" / "app" / "server.py"
+    spec = importlib.util.spec_from_file_location("_cognito_server_test", srv_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    cases = [
+        (" Z       0       0         0   0.00%   -inf            0                    inf        0      0      0         0     0.0s", ("-inf", "")),
+        ("         1       0         1   0.00%   inf             0                    inf        0      0      0         0     0.0s", ("inf", "")),
+        (" r       1       0         1   0.00%   10.34717863n    12.5               20.81%      17     17      0        14     0.1s", ("10.34717863", "n")),
+        ("         2       5         1   0.00%   10.34717863j    12.5               20.81%      17     17      0        14     0.2s", ("10.34717863", "j")),
+    ]
+    for line, expected in cases:
+        m = mod.LOG_ROW.match(line)
+        assert m is not None, line
+        assert (m.group(6), m.group(7)) == expected
+
+
+def test_lean_feed_offer_cuts_preserves_upper_sense():
+    """``_LeanFeed.offer_cuts`` must enqueue ``coef·x <= rhs`` with
+    ``upper=rhs`` (not positional ``lower=rhs``, which inverted every cut to
+    ``coef·x >= rhs`` and made the lean tree declare the MIP empty)."""
+    mip = generalised_assignment(seed=3, agents=4, jobs=8)
+    n = mip.num_variables
+    lf = jm._LeanFeed(mip, 1e-4, 1e-6, verbose=False, options={"lean_cuts": True})
+    idx = np.array([0, 1], dtype=np.int64)
+    coef = np.array([1.0, 2.0], dtype=np.float64)
+    rhs = 1.5
+    lf.offer_cuts([("mir", idx, coef, rhs)])
+    rows = lf.cut_in.poll()
+    assert len(rows) == 1
+    parsed = jm._external_cuts(rows[0], n)
+    assert parsed is not None and len(parsed) == 1
+    p_idx, p_coef, p_rhs = parsed[0]
+    np.testing.assert_array_equal(p_idx, idx)
+    np.testing.assert_allclose(p_coef, coef)
+    assert p_rhs == pytest.approx(rhs)
+
+
+
+
+

@@ -9684,6 +9684,7 @@ class _LeanFeed:
         self.tree_cut_every = int(opts.pop("tree_cut_every", 100))
         self.base_settings = dict(opts.pop("_base_settings", {}) or {})
         self.extra_options = opts
+        self.log_file = log_file
         self.lock = threading.Lock()
         self.inc_in = IncumbentQueue()
         self.cut_in = CutQueue()
@@ -9731,7 +9732,7 @@ class _LeanFeed:
                 if key in self._sent_cut_keys:
                     continue
                 self._sent_cut_keys.add(key)
-                self.cut_in.put(idx, coef, float(rhs))
+                self.cut_in.put(idx, coef, upper=float(rhs))
                 added += 1
                 if len(self._sent_cut_keys) > 4096:
                     break
@@ -9762,10 +9763,24 @@ class _LeanFeed:
             if len(self.received_cuts) < 2048:
                 self.received_cuts.extend(cuts)
 
-    def _on_tick(self, search):
-        pb = search.proven_bound(feeds=False)
+    @staticmethod
+    def _uncapped_proven(search):
+        """Rigorous dual lower bound of ``search`` WITHOUT capping at
+        ``search.incumbent[0]``. Never substitutes an upper bound when the
+        open frontier is empty or uninitialized."""
+        nodes = list(search.open_nodes())
+        if nodes:
+            pb = min(node.proven for node in nodes)
+            pb = min(pb, search.proven_closed, search.active_proven)
+        else:
+            pb = min(search.proven_closed, search.active_proven)
+        pb = max(pb, search.proven_floor, search.lagrange_floor, search.level_floor())
         if search.unresolved_nodes > 0:
             pb = min(pb, search.unresolved_floor)
+        return pb
+
+    def _on_tick(self, search):
+        pb = self._uncapped_proven(search)
         with self.lock:
             if np.isfinite(pb) and pb > self.dual_bound:
                 self.dual_bound = float(pb)
@@ -9780,7 +9795,18 @@ class _LeanFeed:
 
     def start(self):
         def run():
+            log_fh = None
             try:
+                if self.log_file:
+                    parent_dir = os.path.dirname(os.path.abspath(str(self.log_file)))
+                    if parent_dir:
+                        os.makedirs(parent_dir, exist_ok=True)
+                    log_fh = open(str(self.log_file), "w", encoding="utf-8", buffering=1)
+                    log_fh.write(
+                        f"Lean tree feed (Rust dual simplex, {self.threads} thread(s), "
+                        f"lean_cuts={'on' if self.lean_cuts else 'off'})\n"
+                    )
+                    log_fh.flush()
                 cpu = jax.devices("cpu")[0]
                 with jax.default_device(cpu):
                     now = time.time()
@@ -9812,17 +9838,23 @@ class _LeanFeed:
                         symmetry=False,
                         restarts=0,
                         cutoff_probing=False,
+                        objective_propagation=False,
                         exact_root_candidates=0,
                         exact_nodes=0,
                         objective_levels=False,
                         feed_highs=False,
                         feed_scip=False,
                         feed_lean=False,
+                        highs_feed_log=None,
+                        scip_feed_log=None,
+                        lean_feed_log=None,
                         park_tree=False,
                         disable_jaddle_lb=False,
                         lns_library=None,
                         cut_library=None,
                         node_policy=None,
+                        mip_start=None,
+                        primal_target=None,
                         near_integral_tolerance=0,
                         checkpoint=None,
                         resume_from=None,
@@ -9832,11 +9864,14 @@ class _LeanFeed:
                         incumbent_callback=None,
                         interrupt=None,
                         device=cpu,
-                        verbose=False,
+                        verbose=log_fh is not None,
+                        log_every_seconds=1.0,
                     )
                     kw.update(self.extra_options)
                     search = _BranchAndBound(self.mip, **kw)
                     search._lean_feed_bridge = self
+                    if log_fh is not None:
+                        search._log_stream = log_fh
                     self.search = search
                     if self.cancelled:
                         search.request_interrupt()
@@ -9857,6 +9892,8 @@ class _LeanFeed:
                         )
                         if inf:
                             self.status = "Infeasible"
+                            if log_fh is not None:
+                                log_fh.write("Root propagation proved infeasible.\n")
                             return
                     search.root_lower, search.root_upper = lower, upper
                     root = _Node(-np.inf, 0, None, None, None, proven=-np.inf)
@@ -9864,31 +9901,57 @@ class _LeanFeed:
                     search.active_bound = search.active_proven = np.inf
                     search.tree_started = True
                     st = search._lean_tree()
-                    self._on_tick(search)
+                    pb = self._uncapped_proven(search)
                     with self.lock:
+                        if np.isfinite(pb) and pb > self.dual_bound:
+                            self.dual_bound = float(pb)
                         self.lean_stats = dict(search.lean_stats)
                         self.nodes = int(search.nodes)
                         self.leaves = int(search.lean_stats.get("leaves", 0))
+                    tree_empty = not search.open and not search.lean_active
                     if st == "optimal" and search.unresolved_nodes == 0:
                         if search.incumbent is not None:
-                            pb = search.proven_bound(feeds=False)
-                            with self.lock:
-                                if np.isfinite(pb):
-                                    self.dual_bound = max(self.dual_bound, float(pb))
-                                self.dual_bound = max(
-                                    self.dual_bound, float(search.incumbent[0])
-                                )
-                            self.status = "Optimal"
-                        else:
+                            gap_closed = np.isfinite(pb) and (
+                                search.round_bound(pb) >= search.cutoff()
+                            )
+                            if tree_empty or gap_closed:
+                                self.status = "Optimal"
+                            else:
+                                self.status = "Stopped"
+                        elif tree_empty:
                             self.status = "Infeasible"
+                        else:
+                            self.status = "Stopped"
                     elif st == "interrupted":
                         self.status = "Interrupted"
                     elif st == "time_limit":
                         self.status = "TimeLimit"
                     else:
                         self.status = str(st)
+                    if log_fh is not None:
+                        search._log(" ", None, force=True)
+                        ls = search.lean_stats
+                        dt = max(ls.get("seconds", 0.0), 1e-6)
+                        log_fh.write(
+                            f"\nLean feed ended: status={self.status} nodes={self.nodes} "
+                            f"leaves={self.leaves} rate={self.nodes / dt:.1f}/s "
+                            f"bound={self.mip.sign * (self.bound() + self.mip.offset):.6g} "
+                            f"cuts={ls.get('cuts', 0)} (gmi={ls.get('gmi_cuts', 0)})\n"
+                        )
             except Exception as error:
                 self.status = f"error: {error}"
+                if log_fh is not None:
+                    try:
+                        log_fh.write(f"\nLean feed error: {error}\n")
+                    except Exception:
+                        pass
+            finally:
+                if log_fh is not None:
+                    try:
+                        log_fh.flush()
+                        log_fh.close()
+                    except Exception:
+                        pass
 
         self.thread = threading.Thread(
             target=run, name="jaddle-lean-feed", daemon=True
@@ -13777,6 +13840,7 @@ class _BranchAndBound:
         feed_lean_options=None,
         highs_feed_log=None,
         scip_feed_log=None,
+        lean_feed_log=None,
         park_tree=False,
         park_tree_seconds=60.0,
         disable_jaddle_lb=False,
@@ -13826,13 +13890,15 @@ class _BranchAndBound:
         if feed_lean_threads is not None:
             self.feed_lean_options["threads"] = feed_lean_threads
         self.feed_lean_options.setdefault("lean_cuts", bool(feed_lean_cuts))
-        # Files for the feeds' own logs (COGNITO's HiGHS and SCIP panels).
+        # Files for the feeds' own logs (COGNITO's HiGHS, SCIP and Lean panels).
         self.highs_feed_log = highs_feed_log
         self.scip_feed_log = scip_feed_log
+        self.lean_feed_log = lean_feed_log
         self.highs_feed = None
         self.scip_feed = None
         self.lean_feed = None
         self._lean_feed_bridge = None
+        self._log_stream = None
         self.highs_closed = False
         # The tree parks while HiGHS's bound leads (``park_tree``,
         # ``tree_parked``); ``park_events`` has ``(seconds, "park" or
@@ -15395,7 +15461,21 @@ class _BranchAndBound:
         if cuts:
             with self._shared_lock:
                 self.cut_pool.add(cuts)
-            if not from_lean and self.lean_feed is not None:
+            # Only forward cuts into _LeanFeed when the parent has NOT altered
+            # the original feasible region via symmetry breaking or root
+            # reduced-cost fixing (otherwise symmetry-dependent cuts can
+            # invalidate _LeanFeed's un-symmetry-broken subtrees).
+            sym = self.symmetry_stats or {}
+            if (
+                not from_lean
+                and self.lean_feed is not None
+                and not sym.get("rows")
+                and not sym.get("fixed")
+                and self.root_fixed_at is None
+                and not self.restart_log
+                and not self.probe_stats["fixed"]
+                and not self.root_exact_stats["fixed"]
+            ):
                 self.lean_feed.offer_cuts(cuts)
 
     def archive_cuts(self, cuts):
@@ -15594,7 +15674,7 @@ class _BranchAndBound:
         if self.feed_lean:
             lean_opts = dict(self.feed_lean_options)
             lean_opts["_base_settings"] = self.settings
-            self.lean_feed = self.start_feed(_LeanFeed, lean_opts, None)
+            self.lean_feed = self.start_feed(_LeanFeed, lean_opts, self.lean_feed_log)
 
     def start_feed(self, kind, options, log_file=None):
         """A started ``kind`` feed, or None if it could not be built."""
@@ -16109,8 +16189,10 @@ class _BranchAndBound:
         if pending is not None:
             if hasattr(pending["out"], "result"):
                 self.await_device(pending["out"])
-            self.pending_children = None
-            self.finish_branches(pending)
+            try:
+                self.finish_branches(pending)
+            finally:
+                self.pending_children = None
         current, self.in_flight = self.in_flight, None
         self.in_transit = []
         if current is not None:
@@ -17369,8 +17451,8 @@ class _BranchAndBound:
         """
         share = self.fixed_share()
         free = int(np.count_nonzero(self.is_int & (self.root_lower < self.root_upper)))
-        self.bound_floor = max(self.bound_floor, self.global_bound())
-        self.proven_floor = max(self.proven_floor, self.proven_bound())
+        self.bound_floor = max(self.bound_floor, self.frontier_bound())
+        self.proven_floor = max(self.proven_floor, self.proven_bound(feeds=False))
         kept = [cut for cut in self.cut_list if cut["age"] == 0]
         if kept:
             lengths = [cut["idx"].size for cut in kept]
@@ -18904,6 +18986,11 @@ class _BranchAndBound:
                         self.infeasible_nodes += 1
                         self.branch_cutoffs[side, var] += 1
                         self.learn_nogood(*branched)
+                        if isinstance(self.propagator, CutoffPropagator):
+                            self.close(
+                                max(bound, self.cutoff_bound()),
+                                proven=max(node.proven, self.cutoff_bound()),
+                            )
                         continue
             if precomputed is not None:
                 self.branch_children[side, var] += 1
@@ -19954,12 +20041,14 @@ class _BranchAndBound:
         if not force and now - self.last_log < self.log_every:
             return
         self.last_log = now
+        stream = self._log_stream
+        flush = stream is not None
         if not self.log_header_printed:
             self.log_header_printed = True
-            print(_log_legend(self.log_sources()))
-            print()
-            print(_LOG_HEADER)
-            print()
+            print(_log_legend(self.log_sources()), file=stream, flush=flush)
+            print(file=stream, flush=flush)
+            print(_LOG_HEADER, file=stream, flush=flush)
+            print(file=stream, flush=flush)
         if bound is None:
             bound = self.proven_bound()
             if threading.get_ident() == self.search_thread:
@@ -19991,7 +20080,11 @@ class _BranchAndBound:
             gap_text = "Large"
         else:
             gap_text = f"{100 * gap:.2f}%"
-        leaves = max(0, self.nodes - self.branched_nodes)
+        leaves = (
+            self.lean_stats.get("leaves", 0)
+            if self.tree == "lean"
+            else max(0, self.nodes - self.branched_nodes)
+        )
         conflicts = 0 if self.conflicts is None else len(self.conflicts)
         print(
             f" {source:1.1} {_log_count(self.nodes):>7} {_log_count(len(self.open) + len(self.exact_reserved)):>7}"
@@ -19999,7 +20092,9 @@ class _BranchAndBound:
             f"   {bound_text:<15}"
             f" {_log_value(self.model_value(best)):<15} {gap_text:>8}"
             f"   {len(self.cut_pool):6d} {len(self.cut_list):6d} {conflicts:6d}"
-            f"   {_log_count(self.lp_epochs):>7} {now - self.start:7.1f}s"
+            f"   {_log_count(self.lp_epochs):>7} {now - self.start:7.1f}s",
+            file=stream,
+            flush=flush,
         )
 
     def log_heartbeat(self, stop):
@@ -22585,6 +22680,7 @@ class _BranchAndBound:
                         result = dict(
                             result,
                             solution=solution._replace(dual_ineq=jnp.asarray(duals)),
+                            slab_warm=None,
                         )
                 fixed.append(result)
             results = fixed
@@ -25754,8 +25850,10 @@ class _BranchAndBound:
                 time.perf_counter() - started
                 - (self.exact_service_seconds - serviced)
             )
-            self.pending_children = None
-            self.finish_branches(pending)
+            try:
+                self.finish_branches(pending)
+            finally:
+                self.pending_children = None
         current, self.in_flight = self.in_flight, self.launch_next()
         self.in_transit = []  # the new batch is ``in_flight``
         if current is not None:
@@ -25869,10 +25967,13 @@ class _BranchAndBound:
         """Empty the pipeline when the tree loop stops: the children on the
         device are queued, and the dispatched batch's nodes go back to the
         queue unevaluated (their LPs are dropped)."""
-        pending, self.pending_children = self.pending_children, None
+        pending = self.pending_children
         batch, self.in_flight = self.in_flight, None
         if pending is not None:
-            self.finish_branches(pending)
+            try:
+                self.finish_branches(pending)
+            finally:
+                self.pending_children = None
         if batch is not None:
             for node in batch["members"]:
                 self.push(node)
@@ -26731,7 +26832,11 @@ class _BranchAndBound:
             # block: those slots' duals are zeroed (a zero multiplier is
             # valid), so the bounds hold for the rows as they are now.
             results = [
-                dict(result, solution=self.stale_free(result["solution"], batch["version"]))
+                dict(
+                    result,
+                    solution=self.stale_free(result["solution"], batch["version"]),
+                    slab_warm=None,
+                )
                 for result in results
             ]
         evaluating = time.perf_counter()
@@ -26927,7 +27032,14 @@ class _BranchAndBound:
         if not pending:
             return None
         if self.batch_children_native():
-            self.finish_branches_native(pending)
+            # Keep pending registered in pending_children while their children
+            # are built and queued, so proven_bound()/global_bound()/explored()
+            # never see these nodes vanish if read concurrently.
+            self.pending_children = {"items": pending, "out": None}
+            try:
+                self.finish_branches_native(pending)
+            finally:
+                self.pending_children = None
             return None
         kernels = self.child_kernels()
         size, n = kernels.size, self.mip.num_variables
@@ -27127,6 +27239,11 @@ class _BranchAndBound:
                     ex = extras[ci]
                     if ex is not None:
                         self.learn_nogood(ex[0], ex[1])
+                    if isinstance(self.propagator, CutoffPropagator):
+                        self.close(
+                            max(bound, cutoff_bound),
+                            proven=max(node.proven, cutoff_bound),
+                        )
                     continue
                 if st == 3:  # conflict infeasible
                     self.conflict_pruned += 1
@@ -28272,8 +28389,14 @@ class _BranchAndBound:
                         return node
                     # Nodes held for the node queue (``delegated``) come
                     # back by a claim or at the end of their hold: the search
-                    # is not over while any is out.
-                    if not self.parked and not state["busy"] and not self.delegated:
+                    # is not over while any is out (nor while any plunge node
+                    # is held in ``lean_active``).
+                    if (
+                        not self.parked
+                        and not state["busy"]
+                        and not self.lean_active
+                        and not self.delegated
+                    ):
                         stop.set()
                         return None
                 stop.wait(_PARK_WAIT_SECONDS if self.parked else 0.001)
@@ -28320,21 +28443,23 @@ class _BranchAndBound:
                             if stop.is_set():
                                 self.lean_active.pop(id(plunge_node), None)
                                 self.push(plunge_node)
+                                state["busy"] -= 1
                                 plunge_node = None
                                 return
                             if self.max_nodes is not None and self.nodes >= self.max_nodes:
                                 state["node_limit"] = True
                                 self.lean_active.pop(id(plunge_node), None)
                                 self.push(plunge_node)
+                                state["busy"] -= 1
                                 plunge_node = None
                                 stop.set()
                                 return
                             if self.parked:
                                 self.lean_active.pop(id(plunge_node), None)
                                 self.push(plunge_node)
+                                state["busy"] -= 1
                                 plunge_node, plunge_left, plunge_hot = None, 0, False
                                 continue
-                            state["busy"] += 1
                         node = plunge_node
                         hot_start = plunge_hot
                         plunge_node, plunge_hot = None, False
@@ -28374,14 +28499,20 @@ class _BranchAndBound:
                     finally:
                         with lock:
                             self.lean_active.pop(id(node), None)
-                            state["busy"] -= 1
-                    if next_plunge is not None:
-                        plunge_node, plunge_left, plunge_hot = next_plunge
+                            if next_plunge is not None:
+                                plunge_node, plunge_left, plunge_hot = next_plunge
+                                # Keep state["busy"] held across the atomic
+                                # node -> plunge_node handoff so another idle
+                                # worker in take() can never observe busy == 0
+                                # while plunge_node is still live.
+                            else:
+                                state["busy"] -= 1
             except BaseException as exc:  # surfaced on the main thread
                 if plunge_node is not None:
                     with lock:
                         self.lean_active.pop(id(plunge_node), None)
                         self.push(plunge_node)
+                        state["busy"] -= 1
                 state["error"] = exc
                 stop.set()
 
@@ -28494,8 +28625,14 @@ class _BranchAndBound:
             raise state["error"]
         if status == "optimal" and state["node_limit"]:
             status = "node_limit"
-        if status == "optimal" and self.out_of_time() and (self.open or self.lean_active):
-            status = "time_limit"
+        if status == "optimal" and (self.open or self.lean_active):
+            if not (self.incumbent is not None and self.global_bound() >= self.cutoff()):
+                if self.interrupt.is_set():
+                    status = "interrupted"
+                elif self.out_of_time():
+                    status = "time_limit"
+                else:
+                    status = "node_limit"
         # The workers finish their node before they stop, so every open node
         # is back in the queue: the state to resume from.
         self.maybe_checkpoint(force=True)
@@ -28913,6 +29050,7 @@ class _BranchAndBound:
         raw_sibs = res["siblings"]
         kept_sibs = []
         sib_conflict_pruned = 0
+        sib_conflict_bounds = []
         conflict_used_boxes = []
         for sib in raw_sibs:
             slo, sup = sib[0], sib[1]
@@ -28920,6 +29058,7 @@ class _BranchAndBound:
                 clo, cup, cinf = cprop(slo, sup, max_passes=2)
                 if cinf:
                     sib_conflict_pruned += 1
+                    sib_conflict_bounds.append((sib[2], sib[3]))
                     conflict_used_boxes.append((slo, sup))
                     continue
                 if np.any((clo > slo) | (cup < sup)):
@@ -28948,6 +29087,9 @@ class _BranchAndBound:
 
             if sib_conflict_pruned:
                 self.conflict_pruned += sib_conflict_pruned
+                cb_floor = self.cutoff_bound()
+                for sbnd, sprov in sib_conflict_bounds:
+                    self.close(max(sbnd, cb_floor), True, max(sprov, cb_floor))
             if conflict_used_boxes and self.conflicts is not None and self.conflicts.version == cver:
                 for blo, bup in conflict_used_boxes:
                     self.conflicts._credit(blo, bup)
@@ -29631,16 +29773,22 @@ class _BranchAndBound:
                 stats["prop_infeasible"] += len(prop_infs)
                 stats["infeasible"] += len(prop_infs)
                 stats["leaves"] += len(prop_infs)
+                cb_floor = self.cutoff_bound()
+                is_cutoff_prop = isinstance(prop, CutoffPropagator)
                 for pdown, plo, pup in prop_infs:
                     self.record_cutoff((var, pdown, 1.0, value))
                     self.bump_conflict(plo, pup)
                     self.learn_nogood(plo, pup)
+                    if is_cutoff_prop:
+                        self.close(max(bound, cb_floor), True, max(node.proven, cb_floor))
             if conflict_inf_count:
                 stats["conflict_pruned"] += conflict_inf_count
                 stats["infeasible"] += conflict_inf_count
                 stats["leaves"] += conflict_inf_count
                 self.conflict_pruned += conflict_inf_count
                 self.bump_conflict(lower, upper)
+                cb_floor = self.cutoff_bound()
+                self.close(max(bound, cb_floor), True, max(node.proven, cb_floor))
             cutoff = self.cutoff()
             live = []  # (down, child, side_basis)
             for down, lo, up in children:
@@ -29980,6 +30128,7 @@ def solve(
     feed_lean_options=None,
     highs_feed_log=None,
     scip_feed_log=None,
+    lean_feed_log=None,
     park_tree=False,
     park_tree_seconds=60.0,
     disable_jaddle_lb=False,
@@ -31843,6 +31992,7 @@ def solve(
         feed_lean_options=feed_lean_options,
         highs_feed_log=highs_feed_log,
         scip_feed_log=scip_feed_log,
+        lean_feed_log=lean_feed_log,
         park_tree=park_tree,
         park_tree_seconds=park_tree_seconds,
         disable_jaddle_lb=disable_jaddle_lb,
