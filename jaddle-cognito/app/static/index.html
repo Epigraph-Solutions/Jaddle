@@ -28,13 +28,13 @@
     <span class="ac-wrap">
       <input id="model-path" spellcheck="false" autocomplete="off" placeholder="/path/to/model.mps.gz ({MODEL_PATH})"
              role="combobox" aria-autocomplete="list" aria-controls="model-ac" aria-expanded="false"
-             title="The MIP to solve: a file HiGHS reads (MPS, LP), or a CVXPY model script (.py defining `problem`), which is written to the run folder's model.mps. Jaddle uses it to write run_jaddle.py if the run folder has none; Claude gets it in the prompt. Tab completes folders and model files.">
+             title="The MIP to solve: a file HiGHS reads (MPS, LP), or a CVXPY model script (.py defining `problem`), which is written to the run folder's model.mps. Jaddle-GPU uses it to write run_jaddle.py if the run folder has none; Claude gets it in the prompt. Tab completes folders and model files.">
       <div id="model-ac" class="ac" role="listbox" hidden></div>
     </span>
-    <label class="check" title="Presolve the model with HiGHS first: Jaddle (and Claude's workers) solve the run folder's presolved.mps, and the answer is postsolved to the model's columns at the end (final_x_original.npy). Only for a new run folder."><input type="checkbox" id="m-presolve"> Presolve</label>
+    <label class="check" title="Presolve the model with HiGHS first: Jaddle-GPU (and Claude's workers) solve the run folder's presolved.mps, and the answer is postsolved to the model's columns at the end (final_x_original.npy). Only for a new run folder."><input type="checkbox" id="m-presolve"> Presolve</label>
   </div>
   <div class="run-btns">
-    <button type="button" class="btn btn-solid btn-run" id="run-jaddle" title="Start Jaddle in this run folder (resume and extra settings: Steer › Jaddle)">Run</button>
+    <button type="button" class="btn btn-solid btn-run" id="run-jaddle" title="Start Jaddle-GPU in this run folder (resume and extra settings: Steer › Jaddle-GPU)">Run</button>
     <button type="button" class="btn btn-run btn-settings" id="ss-open" title="jm.solve's settings for the next Run or Orchestrate">
       <svg viewBox="0 0 24 24" aria-hidden="true" class="sb-icon"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
       Settings<span class="count-badge" id="ss-count" hidden></span>
@@ -58,10 +58,12 @@
 
     <div id="kpis" class="kpis">
       <div class="kpi kpi-inc"><div class="kpi-label"><i class="key key-inc"></i>Incumbent</div><div class="kpi-value" id="k-inc">—</div><div class="kpi-sub" id="k-inc-sub"></div></div>
-      <div class="kpi kpi-bound" id="kpi-bound" role="button" tabindex="0" aria-expanded="false" aria-controls="bound-pop" title="Overall and per-solver progress"><div class="kpi-label"><i class="key key-bound"></i>Proven bound</div><div class="kpi-value" id="k-bound">—</div><div class="kpi-sub" id="k-bound-sub"></div>
+      <div class="kpi kpi-pop kpi-bound" id="kpi-bound" role="button" tabindex="0" aria-expanded="false" aria-controls="bound-pop" title="Per-solver proven bounds and running state"><div class="kpi-label"><i class="key key-bound"></i>Proven bound</div><div class="kpi-value" id="k-bound">—</div><div class="kpi-sub" id="k-bound-sub"></div>
         <div class="bound-pop" id="bound-pop" hidden></div></div>
-      <div class="kpi"><div class="kpi-label">Gap</div><div class="kpi-value" id="k-gap">—</div><div class="kpi-sub" id="k-gap-sub"></div></div>
-      <div class="kpi"><div class="kpi-label">Nodes</div><div class="kpi-value" id="k-nodes">—</div><div class="kpi-sub" id="k-nodes-sub"></div></div>
+      <div class="kpi kpi-pop" id="kpi-gap" role="button" tabindex="0" aria-expanded="false" aria-controls="gap-pop" title="Current gap to each feed"><div class="kpi-label">Gap</div><div class="kpi-value" id="k-gap">—</div><div class="kpi-sub" id="k-gap-sub"></div>
+        <div class="bound-pop" id="gap-pop" hidden></div></div>
+      <div class="kpi kpi-pop" id="kpi-nodes" role="button" tabindex="0" aria-expanded="false" aria-controls="nodes-pop" title="Nodes processed for each running feed"><div class="kpi-label">Nodes</div><div class="kpi-value" id="k-nodes">—</div><div class="kpi-sub" id="k-nodes-sub"></div>
+        <div class="bound-pop" id="nodes-pop" hidden></div></div>
       <div class="kpi"><div class="kpi-label">Bound unchanged</div><div class="kpi-value" id="k-frozen">—</div><div class="kpi-sub" id="k-frozen-sub"></div></div>
       <div class="kpi"><div class="kpi-label">Run</div><div class="kpi-value" id="k-run">—</div><div class="kpi-sub" id="k-run-sub"></div></div>
     </div>
@@ -76,16 +78,17 @@
           <button type="button" class="lg" data-series="bound"><i class="line-key key-bound"></i>Proven bound</button>
           <button type="button" class="lg" data-series="gap"><i class="band-key"></i>Gap band</button>
           <button type="button" class="lg" data-series="ev"><i class="dot-key"></i>New incumbent</button>
-          <span class="lg static"><i class="highs-key"></i>Bound from HiGHS</span>
         </div>
         <div class="spacer"></div>
         <button type="button" class="btn-link" id="zoom-reset" hidden>Reset zoom</button>
         <span class="muted small zoom-hint" title="Alt+wheel: zoom time · Alt+Shift+wheel: zoom values · Drag: box zoom · Shift/Alt+drag: pan · Double-click: reset">Alt+scroll / drag to zoom</span>
         <select id="log-select" class="small-select" title="Log file"></select>
+        <button type="button" class="btn btn-toggle" id="all-feeds-toggle" aria-pressed="false" title="Plot the bound for all feeds">All feeds</button>
         <button type="button" class="btn-link" id="table-toggle">Table</button>
       </div>
       <div class="chart-wrap" id="chart-wrap">
         <div id="chart-stats" class="chart-stats"></div>
+        <div id="feed-legend" class="feed-legend" hidden></div>
         <svg id="chart-bounds" class="chart" role="img" aria-label="Incumbent and proven bound over time"></svg>
         <div class="chart-sub">Gap, % (log scale)</div>
         <svg id="chart-gap" class="chart chart-small" role="img" aria-label="Relative gap over time"></svg>
@@ -112,7 +115,7 @@
         </div>
         <h3>Live settings</h3>
         <div id="f-setting" class="form">
-          <p class="hint">Jaddle's live settings at their current values. Change any of them in the switchboard and send them together; Jaddle applies them between batches. A setting that isn't live needs a restart from the checkpoint.</p>
+          <p class="hint">Jaddle-GPU's live settings at their current values. Change any of them in the switchboard and send them together; Jaddle-GPU applies them between batches. A setting that isn't live needs a restart from the checkpoint.</p>
           <div class="btn-row">
             <button type="button" class="btn btn-solid" id="sb-open">
               <svg viewBox="0 0 24 24" aria-hidden="true" class="sb-icon"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
@@ -128,7 +131,7 @@
             <label>Proven bound <input id="claim-bound" autocomplete="off"></label>
           </div>
           <label class="check"><input type="checkbox" id="claim-close"> Close the node (proven: nothing better inside)</label>
-          <p class="hint">Jaddle trusts claims without checking them. Claim only HiGHS's <code>mip_dual_bound</code> or a proven optimum.</p>
+          <p class="hint">Jaddle-GPU trusts claims without checking them. Claim only HiGHS's <code>mip_dual_bound</code> or a proven optimum.</p>
           <button class="btn btn-solid" type="submit">Submit to NodeQueue</button>
         </form>
         <h3>Cuts</h3>
@@ -136,19 +139,19 @@
           <label>One cut per line, in the model's columns
             <textarea id="cuts-text" rows="4" spellcheck="false" placeholder="x0 + x4 + x7 <= 2&#10;3 x2 - 1.5 x9 >= -4&#10;0 <= x1 - x3 <= 1"></textarea>
           </label>
-          <p class="hint">Write terms as <code>coef x&lt;column&gt;</code>, then <code>&lt;=</code>, <code>&gt;=</code> or <code>=</code> and a number, or bound both sides. JSON rows (<code>{"idx": [...], "coef": [...], "upper": 2}</code>, or a list of them) work too. Jaddle trusts cuts: it checks only their shape and that the incumbent satisfies them. They go into the cut pool, which the tree's cut refreshes read, and the checkpoint keeps them.</p>
+          <p class="hint">Write terms as <code>coef x&lt;column&gt;</code>, then <code>&lt;=</code>, <code>&gt;=</code> or <code>=</code> and a number, or bound both sides. JSON rows (<code>{"idx": [...], "coef": [...], "upper": 2}</code>, or a list of them) work too. Jaddle-GPU trusts cuts: it checks only their shape and that the incumbent satisfies them. They go into the cut pool, which the tree's cut refreshes read, and the checkpoint keeps them.</p>
           <div class="btn-row">
             <button class="btn btn-solid" type="submit">Submit to CutQueue</button>
             <span class="muted small" id="cuts-preview"></span>
           </div>
         </form>
-        <h3>Jaddle</h3>
+        <h3>Jaddle-GPU</h3>
         <div id="f-jaddle" class="form">
           <label class="check"><input type="checkbox" id="j-resume"> Run resumes from <code>checkpoint.npz</code></label>
           <div class="btn-row">
             <button class="btn btn-danger" type="button" id="j-stop">Stop (SIGINT)</button>
           </div>
-          <p class="hint">Stop sends SIGINT to the python process; Jaddle writes its checkpoint and prints <code>DONE</code>.</p>
+          <p class="hint">Stop sends SIGINT to the python process; Jaddle-GPU writes its checkpoint and prints <code>DONE</code>.</p>
         </div>
         <h3>Recent inbox traffic</h3>
         <ul class="inbox-list" id="inbox-list"></ul>
@@ -172,7 +175,7 @@
     </div>
 
     <div class="card">
-      <div class="card-head"><h2>Jaddle log</h2><span class="muted small" id="log-name"></span><div class="spacer"></div>
+      <div class="card-head"><h2>Jaddle-GPU log</h2><span class="muted small" id="log-name"></span><div class="spacer"></div>
         <label class="check small"><input type="checkbox" id="log-follow" checked> Follow</label></div>
       <pre class="log" id="log"></pre>
     </div>
@@ -187,7 +190,7 @@
       <pre class="log" id="scip-log"></pre>
     </div>
     <div class="card feed-log-card" id="lean-log-card" hidden>
-      <div class="card-head"><h2>Lean log</h2><span class="muted small" id="lean-log-name"></span><div class="spacer"></div>
+      <div class="card-head"><h2>Jaddle-Simplex log</h2><span class="muted small" id="lean-log-name"></span><div class="spacer"></div>
         <label class="check small"><input type="checkbox" id="lean-log-follow" checked> Follow</label></div>
       <pre class="log" id="lean-log"></pre>
     </div>
@@ -243,13 +246,13 @@
         <label class="check check-inline"><input type="checkbox" id="a-nudge" checked> Check in when idle</label>
       </div>
       <label>Extra guidance <textarea id="a-guidance" rows="2" placeholder="Optional: appended to the prompt"></textarea></label>
-      <p class="hint" id="a-hint">Runs <code>claude -p</code> headless in the repository, with this run folder added. The agent starts Jaddle itself from the seed script, on the model given in the top bar.</p>
+      <p class="hint" id="a-hint">Runs <code>claude -p</code> headless in the repository, with this run folder added. The agent starts Jaddle-GPU itself from the seed script, on the model given in the top bar.</p>
       <div class="btn-row">
         <button type="submit" class="btn btn-claude" id="a-start">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.2 6.6L21 11l-6.8 2.4L12 20l-2.2-6.6L3 11l6.8-2.4z"/></svg>
           Orchestrate
         </button>
-        <button type="button" class="btn btn-claude" id="a-join" title="Jaddle is not running in this run folder" disabled>
+        <button type="button" class="btn btn-claude" id="a-join" title="Jaddle-GPU is not running in this run folder" disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.2 6.6L21 11l-6.8 2.4L12 20l-2.2-6.6L3 11l6.8-2.4z"/></svg>
           Jump in
         </button>
@@ -301,7 +304,7 @@
     <span id="sb-note" class="hint"></span>
     <div class="spacer"></div>
     <button type="button" class="btn" id="sb-reset">Reset</button>
-    <button type="button" class="btn btn-solid" id="sb-send">Send to Jaddle</button>
+    <button type="button" class="btn btn-solid" id="sb-send">Send to Jaddle-GPU</button>
   </div>
 </dialog>
 <dialog id="solve-dialog" class="sb-dialog">

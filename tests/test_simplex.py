@@ -1407,6 +1407,173 @@ def test_cognito_solve_settings_save_load_delete_and_validate(tmp_path, monkeypa
         mod.load_settings_preset("fast_lean")
 
 
+def test_cognito_feed_log_series_and_state_nodes(tmp_path):
+    """COGNITO's FeedLogSeries must parse HiGHS, SCIP, and Jaddle-Simplex (lean)
+    feed logs into ``(t, bound)`` series for the All feeds plot and enrich
+    ``status.solver_bounds`` with fallback node counts."""
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    srv_path = Path(__file__).resolve().parents[1] / "jaddle-cognito" / "app" / "server.py"
+    spec = importlib.util.spec_from_file_location("_cognito_server_feeds_test", srv_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    (tmp_path / "jaddle_run1.log").write_text(
+        " Z       0       0         0   0.00%   -inf            0                    inf        0      0      0         0     0.0s\n"
+        "        12       4         2   0.00%   10.5            15.0               30.00%       0      0      0        10     1.5s\n"
+    )
+    (tmp_path / "highs_run1.log").write_text(
+        " z       0       0         0   0.00%   -inf            0                  Large        0      0      0         0     0.0s\n"
+        "         5       3         1   0.00%   11.25           15.0               25.00%       0      0      1        20     0.8s\n"
+        "        17       0         4 100.00%   12.0            15.0               20.00%       2      2      3        50     1.4s\n"
+    )
+    (tmp_path / "scip_run1.log").write_text(
+        " time | node  | left  |LP iter|LP it/n|mem/heur|mdpt |vars |cons |rows |cuts |sepa|confs|strbr|  dualbound   | primalbound  |  gap   | compl. \n"
+        "p 0.1s|     1 |     0 |     0 |     - |   locks|   0 |  25 |   5 |   5 |   0 |  0 |   0 |   0 |      --      | 1.500000e+01 |    Inf | unknown\n"
+        "  0.5s|     9 |     4 |    18 |   2.0 |  1200k |   3 |  25 |   5 |   7 |   2 |  2 |   0 |   0 | 1.150000e+01 | 1.500000e+01 |  30.43%| unknown\n"
+        "  1.2s|    23 |     2 |    42 |   1.8 |  1300k |   4 |  25 |   5 |   8 |   3 |  3 |   0 |   0 | 1.225000e+01 | 1.500000e+01 |  22.45%| unknown\n"
+    )
+    (tmp_path / "lean_run1.log").write_text(
+        "Lean tree feed (Rust dual simplex, 2 thread(s), lean_cuts=on)\n"
+        "         3       2         1   0.00%   10.75           15.0               28.33%       0      0      0         5     0.4s\n"
+        "        41      10        15   0.00%   11.8            15.0               21.33%       4      4      0        80     1.3s\n"
+    )
+    (tmp_path / "status.json").write_text(json.dumps({
+        "seconds": 1.5,
+        "phase": "tree",
+        "nodes": 12,
+        "open_nodes": 4,
+        "objective": 15.0,
+        "bound": 12.25,
+        "gap": (15.0 - 12.25) / 15.0,
+        "solver_bounds": [
+            {"solver": "Jaddle", "bound": 10.5, "gap": 0.3, "live": True, "status": None, "distrusted": None, "holds": False},
+            {"solver": "HiGHS", "bound": 12.0, "gap": 0.2, "live": True, "status": None, "distrusted": None, "holds": False},
+            {"solver": "SCIP", "bound": 12.25, "gap": 0.1833, "live": True, "status": None, "distrusted": None, "holds": True},
+            {"solver": "Lean", "bound": 11.8, "gap": 0.2133, "live": True, "status": None, "distrusted": None, "holds": False},
+        ],
+    }))
+
+    feeds = mod.feed_series_for(tmp_path, "jaddle_run1.log")
+    assert feeds["highs"] == [[0.8, 11.25], [1.4, 12.0]]
+    assert feeds["scip"] == [[0.5, 11.5], [1.2, 12.25]]
+    assert feeds["lean"] == [[0.4, 10.75], [1.3, 11.8]]
+
+    st = mod.state(tmp_path)
+    sb = {r["solver"]: r for r in st["status"]["solver_bounds"]}
+    assert sb["Jaddle"]["nodes"] == 12
+    assert sb["HiGHS"]["nodes"] == 17
+    assert sb["SCIP"]["nodes"] == 23
+    assert sb["Lean"]["nodes"] == 41
+
+
+def test_solver_bounds_reports_nodes_for_feeds():
+    """``solver_bounds`` must expose integer ``nodes`` for Jaddle-GPU, HiGHS,
+    Jaddle-Simplex (Lean), and SCIP feeds."""
+    mip = generalised_assignment(seed=3, agents=4, jobs=8)
+    status = jm.SearchStatus(every=0.01)
+    solve(
+        mip,
+        tree="jaddle",
+        batch_size=8,
+        cuts=False,
+        tree_cuts=False,
+        feed_highs=True,
+        feed_lean=True,
+        feed_lean_threads=1,
+        status=status,
+        verbose=False,
+        max_seconds=10.0,
+    )
+    snap = status.snapshot()
+    assert snap is not None
+    sb = {row["solver"]: row for row in snap["solver_bounds"]}
+    for name in ("Jaddle", "HiGHS", "Lean"):
+        assert name in sb
+        assert isinstance(sb[name]["nodes"], int)
+        assert sb[name]["nodes"] >= 0
+
+
+def test_cognito_ui_updates():
+    """Verify the COGNITO static assets implement the requested UI changes:
+    Jaddle-GPU/Jaddle-Simplex naming, clickable Bound/Gap/Nodes popups,
+    no HiGHS bound shading, All feeds plot toggle, and no node columns in the
+    bounds table."""
+    from pathlib import Path
+
+    static = Path(__file__).resolve().parents[1] / "jaddle-cognito" / "app" / "static"
+    html = (static / "index.html").read_text()
+    css = (static / "style.css").read_text()
+    js = (static / "app.js").read_text()
+
+    # 1. Lean -> Jaddle-Simplex, Jaddle -> Jaddle-GPU
+    assert "<h2>Jaddle-GPU log</h2>" in html
+    assert "<h2>Jaddle-Simplex log</h2>" in html
+    assert "<h2>Jaddle log</h2>" not in html
+    assert "<h2>Lean log</h2>" not in html
+    assert 'if (low === "jaddle") return "Jaddle-GPU";' in js
+    assert 'if (low === "lean") return "Jaddle-Simplex";' in js
+
+    # 2, 3, 4. Clickable Bound (no gap), Gap, and Nodes KPI popups
+    assert 'id="bound-pop"' in html
+    assert 'id="gap-pop"' in html
+    assert 'id="nodes-pop"' in html
+    bound_pop_fn = js.split("function renderBoundPop()", 1)[1].split("function renderGapPop()", 1)[0]
+    assert 'text: "Bound"' in bound_pop_fn
+    assert 'text: "State"' in bound_pop_fn
+    assert 'text: "Gap"' not in bound_pop_fn
+
+    # 5. HiGHS bound shading removed
+    assert "Bound from HiGHS" not in html
+    assert "highs-span" not in js and "highs-span" not in css
+    assert "scip-span" not in js and "scip-span" not in css
+    assert "lean-span" not in js and "lean-span" not in css
+
+    # 6. All feeds plot toggle button
+    assert 'id="all-feeds-toggle"' in html
+    assert 'id="feed-legend"' in html
+    assert "activeFeedSeries" in js
+
+    # 7. Bound plot table has no Nodes/Open columns
+    table_fn = js.split("function renderSeriesTable(pts)", 1)[1].split("// ---------- log", 1)[0]
+    assert '["Time", "Incumbent", "Bound", "Gap"]' in table_fn
+    assert '"Nodes"' not in table_fn
+    assert '"Open"' not in table_fn
+
+    # Run button disables while presolve worker is running or starting
+    assert 'p.role === "presolve"' in js
+    assert 'alive || presolving || starting' in js
+
+
+def test_cognito_presolve_worker_blocks_run(tmp_path, monkeypatch):
+    """A running ``jaddle.highs_presolve`` worker in the run folder must be
+    classified as role ``presolve`` and prevent starting another run."""
+    import importlib.util
+    import types
+    from pathlib import Path
+
+    srv_path = Path(__file__).resolve().parents[1] / "jaddle-cognito" / "app" / "server.py"
+    spec = importlib.util.spec_from_file_location("_cognito_server_presolve_test", srv_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    rd = tmp_path.resolve()
+    fake_ps = f" 99999     1    12  98.0 200000 /usr/bin/python -m jaddle.highs_presolve export /tmp/m.mps {rd}/presolved.mps\n"
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout=fake_ps))
+    monkeypatch.setattr(mod.os, "readlink", lambda *a, **k: str(rd))
+
+    procs = mod.processes(rd)
+    assert len(procs) == 1
+    assert procs[0]["role"] == "presolve"
+
+    with pytest.raises(ValueError, match="Presolve is already running"):
+        mod.jaddle_start({"dir": str(rd), "model_path": "/tmp/m.mps", "presolve": True})
+
+
+
+
 
 
 

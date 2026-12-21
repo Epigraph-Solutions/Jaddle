@@ -4,7 +4,8 @@
 
 const $ = (id) => document.getElementById(id);
 const S = { dir: "", config: null, state: null, live: null, series: null, log: "",
-            agentOffset: 0, agentDir: "", tools: new Map(), timers: [] };
+            agentOffset: 0, agentDir: "", tools: new Map(), timers: [],
+            allFeeds: false, liveFeeds: {}, starting: "" };
 
 // ---------- formatting ----------
 const fmtNum = (x, d = 6) => (x === null || x === undefined || !isFinite(x)) ? "—" :
@@ -58,12 +59,13 @@ function setConn(ok, text) { $("conn-dot").className = "dot " + (ok ? "ok" : "ba
 const recentDirs = () => S.recent || [];
 function openDir(dir) {
   dir = dir.trim(); if (dir.length > 1) dir = dir.replace(/\/+$/, ""); if (!dir) return;
-  S.dir = dir; S.log = ""; S.live = null; S.agentOffset = 0; S.agentDir = ""; S.tools.clear();
+  S.dir = dir; S.log = ""; S.live = null; S.liveFeeds = {}; S.agentOffset = 0; S.agentDir = ""; S.tools.clear();
   $("transcript").replaceChildren(); $("dir-input").value = dir;
   if (dir !== S.lastDir) { $("model-path").value = ""; ssReset(); }
   S.lastDir = dir;
   const dirs = [dir, ...recentDirs().filter((d) => d !== dir)].slice(0, 12);
   S.recent = dirs;
+  updateRunButton(null);
   refreshAll();
 }
 // After something is sent to Jaddle: read the state a few times over the next
@@ -87,7 +89,7 @@ async function pollState() {
 async function pollLive() {
   if (!S.dir) return;
   const dir = S.dir;
-  try { const live = await get("/api/live", { dir }); if (dir === S.dir) { S.live = live; renderKpis(); renderSolverBounds(); } } catch { /* shown by pollState */ }
+  try { const live = await get("/api/live", { dir }); if (dir === S.dir) { S.live = live; renderKpis(); renderKpiPopups(); } } catch { /* shown by pollState */ }
 }
 
 function renderKpis() {
@@ -111,7 +113,7 @@ function renderKpis() {
       : (has(inc) && has(bound) ? 100 * Math.abs(inc - bound) / Math.max(Math.abs(inc), 1e-9) : rowGap));
   const sb = (st && st.solver_bounds) || [];
   const holderRow = sb.find((b) => b.holds);
-  const holderName = holderRow ? holderRow.solver : boundHolderName(holder);
+  const holderName = holderRow ? solverDisplayName(holderRow.solver) : boundHolderName(holder);
   const sense = has(inc) && has(bound) ? (bound <= inc ? "minimise" : "maximise") : "";
   set("k-inc", fmtNum(inc));
   set("k-inc-sub", [`${lv ? lv.incumbents : (st && st.incumbents) || 0} found`, sense].filter(Boolean).join(" · "));
@@ -129,21 +131,35 @@ function renderKpis() {
   set("k-run-sub", `${done ? done.status : alive ? "running" : "stopped"}` + (lv && lv.mtime ? ` · log ${ago(lv.mtime)}` : ""));
 }
 
+function updateRunButton(st) {
+  const procs = (st && st.processes) || [];
+  const alive = procs.some((p) => p.role === "jaddle");
+  const presolving = procs.some((p) => p.role === "presolve");
+  const starting = !!S.dir && S.starting === S.dir;
+  $("run-jaddle").disabled = alive || presolving || starting;
+  $("run-jaddle").title = presolving ? "Presolve worker is running in this run folder"
+    : alive ? "Jaddle-GPU is running in this run folder"
+    : starting ? "Starting Jaddle-GPU in this run folder…"
+    : "Start Jaddle-GPU in this run folder (resume from the checkpoint: Steer › Jaddle-GPU)";
+}
+
 function renderState(st) {
   const exists = st.exists, hasStatus = exists && st.status;
   $("empty").hidden = !!hasStatus;
   $("empty-text").textContent = !exists ? "This folder does not exist yet. Start a solve with Claude and it will be created." :
-    hasStatus ? "" : "No status.json here yet. Start Jaddle or let Claude orchestrate the solve.";
+    hasStatus ? "" : "No status.json here yet. Start Jaddle-GPU or let Claude orchestrate the solve.";
   $("kpis").hidden = $("bounds-card").hidden = !hasStatus && !(exists && st.logs.length);
-  if (!exists) { renderAgentForm(st); return; }
+  if (!exists) { updateRunButton(st); renderAgentForm(st); return; }
   const s = st.status || {}, alive = st.processes.some((p) => p.role === "jaddle");
+  recordLiveFeeds(st);
   renderKpis();
 
   // alerts
-  $("alerts").replaceChildren(...st.alerts.map((a) => el("div", { class: "alert " + a.level }, icon(a.level), el("span", { text: a.text }))));
+  $("alerts").replaceChildren(...st.alerts.map((a) => el("div", { class: "alert " + a.level }, icon(a.level), el("span", { text: displayLabel(a.text) }))));
 
   renderTree(s);
-  renderSolverBounds();
+  renderKpiPopups();
+  if (!S.drag && S.series) drawCharts();
   renderPool(st);
   renderNodes(st);
   renderProcesses(st);
@@ -159,8 +175,7 @@ function renderState(st) {
   renderSettingsSummary(st);
   if ($("switchboard").open) sbFooter();
   $("j-stop").disabled = !alive;
-  $("run-jaddle").disabled = alive;
-  $("run-jaddle").title = alive ? "Jaddle is running in this run folder" : "Start Jaddle in this run folder (resume from the checkpoint: Steer › Jaddle)";
+  updateRunButton(st);
   renderAgentForm(st);
 }
 
@@ -173,71 +188,186 @@ function icon(level) {
   return svg;
 }
 
-// Who holds the bound in a progress row (``LogSeries.parse``): 0 Jaddle,
-// "h" HiGHS (feed_highs; 1 in series parsed before SCIP), "s" SCIP (feed_scip),
-// "n" Lean (feed_lean).
-function boundHolderName(holder) {
-  return holder === "s" ? "SCIP" : holder === "n" ? "Lean" : holder ? "HiGHS" : "Jaddle";
+// Display names: "Jaddle" -> "Jaddle-GPU" and "Lean" -> "Jaddle-Simplex".
+function solverDisplayName(name) {
+  if (!name) return "—";
+  const low = String(name).toLowerCase();
+  if (low === "jaddle") return "Jaddle-GPU";
+  if (low === "lean") return "Jaddle-Simplex";
+  return name;
 }
 
-// The Proven bound panel's drop-down: overall progress across all solvers, followed by each
-// solver's own bound and gap (status.json's ``solver_bounds``), with the holder marked.
-function renderSolverBounds() {
+function displayLabel(text) {
+  if (!text) return text;
+  return String(text)
+    .replace(/\bLean\s+tree\s+feed\b/gi, "Jaddle-Simplex feed")
+    .replace(/\bLean\b/gi, "Jaddle-Simplex")
+    .replace(/\bJaddle\b(?!-(?:GPU|Simplex)|\s+COGNITO)/g, "Jaddle-GPU");
+}
+
+// Who holds the bound in a progress row (``LogSeries.parse``): 0 Jaddle-GPU,
+// "h" HiGHS (feed_highs; 1 in series parsed before SCIP), "s" SCIP (feed_scip),
+// "n" Jaddle-Simplex (feed_lean).
+function boundHolderName(holder) {
+  return holder === "s" ? "SCIP" : holder === "n" ? "Jaddle-Simplex" : holder ? "HiGHS" : "Jaddle-GPU";
+}
+
+const solverState = (b) => b.distrusted ? "ignored: " + b.distrusted : b.live ? (b.status || "running") : (b.status || "ended");
+
+const FEED_META = [
+  { key: "lean", solver: "Lean", label: "Jaddle-Simplex", shortLabel: "Simplex", color: "#0f9d74" },
+  { key: "highs", solver: "HiGHS", label: "HiGHS", shortLabel: "HiGHS", color: "#7b5cd6" },
+  { key: "scip", solver: "SCIP", label: "SCIP", shortLabel: "SCIP", color: "#c2185b" },
+];
+
+function recordLiveFeeds(st) {
+  const s = st && st.status;
+  if (!s || !Array.isArray(s.solver_bounds) || !isFinite(s.seconds)) return;
+  const t = s.seconds;
+  for (const fm of FEED_META) {
+    const row = s.solver_bounds.find((b) => b.solver === fm.solver);
+    if (!row || row.bound === null || row.bound === undefined || !isFinite(row.bound)) continue;
+    const arr = (S.liveFeeds[fm.key] ||= []);
+    const prev = arr[arr.length - 1];
+    if (!prev || prev[1] !== row.bound || t - prev[0] >= 15) arr.push([t, row.bound]);
+  }
+}
+
+function overallRunState() {
+  const st = S.state && S.state.status;
+  const done = S.live && S.live.done;
+  const alive = jaddleAlive();
+  return (done && done.status) || (alive ? "running" : (st && (st.status || st.phase)) || "stopped");
+}
+
+// The Proven bound panel's drop-down: bound information and running state only (no gap).
+function renderBoundPop() {
   const pop = $("bound-pop");
   if (pop.hidden) return;
   const st = S.state && S.state.status;
   const done = S.live && S.live.done;
   const rows = (st && st.solver_bounds) || [];
-  if (!rows.length && !st) { pop.replaceChildren(el("div", { class: "muted small", text: "No per-solver bounds in status.json yet (restart the run on this Jaddle)." })); return; }
+  if (!rows.length && !st) { pop.replaceChildren(el("div", { class: "muted small", text: "No per-solver bounds in status.json yet (restart the run on this Jaddle-GPU)." })); return; }
+  const has = (x) => x !== null && x !== undefined && isFinite(x);
+  const overallBound = done && has(done.bound) ? done.bound : (st && has(st.bound) ? st.bound : null);
+  const holderRow = rows.find((b) => b.holds);
+  const bodyRows = [
+    el("tr", { class: "overall" },
+      el("td", { text: "Overall" + (holderRow ? ` (${solverDisplayName(holderRow.solver)})` : "") }),
+      el("td", { class: "num", text: has(overallBound) ? fmtNum(overallBound) : "—" }),
+      el("td", { class: "muted", text: overallRunState() })),
+    ...rows.map((b) => el("tr", { class: b.holds ? "holds" : "" },
+      el("td", { text: solverDisplayName(b.solver) + (b.holds ? " ★" : "") }),
+      el("td", { class: "num", text: has(b.bound) ? fmtNum(b.bound) : "—" }),
+      el("td", { class: "muted", text: solverState(b) }))),
+  ];
+  pop.replaceChildren(el("table", { class: "tbl bound-tbl" },
+    el("thead", {}, el("tr", {},
+      el("th", { text: "Solver" }),
+      el("th", { class: "num", text: "Bound" }),
+      el("th", { text: "State" }))),
+    el("tbody", {}, ...bodyRows)));
+}
+
+// The Gap panel's drop-down: current gap to each feed.
+function renderGapPop() {
+  const pop = $("gap-pop");
+  if (pop.hidden) return;
+  const st = S.state && S.state.status;
+  const done = S.live && S.live.done;
+  const rows = (st && st.solver_bounds) || [];
+  if (!rows.length && !st) { pop.replaceChildren(el("div", { class: "muted small", text: "No per-solver data in status.json yet." })); return; }
   const has = (x) => x !== null && x !== undefined && isFinite(x);
   const inc = done && has(done.objective) ? done.objective : (st && has(st.objective) ? st.objective : null);
   const overallBound = done && has(done.bound) ? done.bound : (st && has(st.bound) ? st.bound : null);
   const gapFor = (b, g) => has(g) ? 100 * g : (has(inc) && has(b) ? 100 * Math.abs(inc - b) / Math.max(Math.abs(inc), 1e-9) : null);
   const overallGap = gapFor(overallBound, done ? null : (st ? st.gap : null));
   const holderRow = rows.find((b) => b.holds);
-  const overallState = [
-    has(inc) ? `inc ${fmtNum(inc)}` : null,
-    (done && done.status) || (st && (st.status || st.phase)) || null,
-  ].filter(Boolean).join(" · ");
-  const state = (b) => b.distrusted ? "ignored: " + b.distrusted : b.live ? "running" : (b.status || "ended");
   const bodyRows = [
     el("tr", { class: "overall" },
-      el("td", { text: "Overall" + (holderRow ? ` (${holderRow.solver})` : "") }),
-      el("td", { class: "num", text: has(overallBound) ? fmtNum(overallBound) : "—" }),
+      el("td", { text: "Overall" + (holderRow ? ` (${solverDisplayName(holderRow.solver)})` : "") }),
       el("td", { class: "num", text: has(overallGap) ? fmtPct(overallGap) : "—" }),
-      el("td", { class: "muted", text: overallState || "—" })),
+      el("td", { class: "muted", text: overallRunState() })),
     ...rows.map((b) => {
-      const g = gapFor(b.bound, b.gap);
+      const g = gapFor(b.bound, done ? null : b.gap);
       return el("tr", { class: b.holds ? "holds" : "" },
-        el("td", { text: b.solver + (b.holds ? " ★" : "") }),
-        el("td", { class: "num", text: has(b.bound) ? fmtNum(b.bound) : "—" }),
+        el("td", { text: solverDisplayName(b.solver) + (b.holds ? " ★" : "") }),
         el("td", { class: "num", text: has(g) ? fmtPct(g) : "—" }),
-        el("td", { class: "muted", text: state(b) }));
+        el("td", { class: "muted", text: solverState(b) }));
     }),
   ];
   pop.replaceChildren(el("table", { class: "tbl bound-tbl" },
     el("thead", {}, el("tr", {},
       el("th", { text: "Solver" }),
-      el("th", { class: "num", text: "Bound" }),
       el("th", { class: "num", text: "Gap" }),
       el("th", { text: "State" }))),
     el("tbody", {}, ...bodyRows)));
 }
 
-function toggleSolverBounds(e) {
-  if (e.type === "keydown" && e.key !== "Enter" && e.key !== " ") return;
-  if (e.target.closest && e.target.closest("#bound-pop")) return;  // clicks inside the table keep it open
-  e.preventDefault();
-  const pop = $("bound-pop"); pop.hidden = !pop.hidden;
-  $("kpi-bound").setAttribute("aria-expanded", String(!pop.hidden));
-  renderSolverBounds();
+// The Nodes panel's drop-down: nodes processed for each running feed.
+function renderNodesPop() {
+  const pop = $("nodes-pop");
+  if (pop.hidden) return;
+  const st = S.state && S.state.status;
+  const rows = (st && st.solver_bounds) || [];
+  if (!rows.length && !st) { pop.replaceChildren(el("div", { class: "muted small", text: "No per-solver data in status.json yet." })); return; }
+  const has = (x) => x !== null && x !== undefined && isFinite(x);
+  const running = rows.filter((b) => b.live && b.solver !== "Lagrange");
+  if (!running.length) {
+    pop.replaceChildren(el("div", { class: "muted small", text: "No feeds currently running." }));
+    return;
+  }
+  const bodyRows = running.map((b) => {
+    const n = has(b.nodes) ? b.nodes : (b.solver === "Jaddle" && has(st && st.nodes) ? st.nodes : null);
+    return el("tr", {},
+      el("td", { text: solverDisplayName(b.solver) }),
+      el("td", { class: "num", text: has(n) ? fmtInt(n) : "—" }),
+      el("td", { class: "muted", text: solverState(b) }));
+  });
+  pop.replaceChildren(el("table", { class: "tbl bound-tbl" },
+    el("thead", {}, el("tr", {},
+      el("th", { text: "Feed" }),
+      el("th", { class: "num", text: "Nodes" }),
+      el("th", { text: "State" }))),
+    el("tbody", {}, ...bodyRows)));
+}
+
+const KPI_POPS = [
+  ["kpi-bound", "bound-pop", renderBoundPop],
+  ["kpi-gap", "gap-pop", renderGapPop],
+  ["kpi-nodes", "nodes-pop", renderNodesPop],
+];
+
+function renderKpiPopups() {
+  for (const [, , render] of KPI_POPS) render();
+}
+
+function closeKpiPopups(exceptPopId = null) {
+  for (const [kpiId, popId] of KPI_POPS) {
+    if (popId === exceptPopId) continue;
+    $(popId).hidden = true;
+    $(kpiId).setAttribute("aria-expanded", "false");
+  }
+}
+
+function toggleKpiPopup(kpiId, popId, render) {
+  return (e) => {
+    if (e.type === "keydown" && e.key !== "Enter" && e.key !== " ") return;
+    if (e.target.closest && e.target.closest("#" + popId)) return;  // clicks inside the table keep it open
+    e.preventDefault();
+    const pop = $(popId), opening = pop.hidden;
+    closeKpiPopups(opening ? popId : null);
+    pop.hidden = !opening;
+    $(kpiId).setAttribute("aria-expanded", String(opening));
+    if (opening) render();
+  };
 }
 
 function renderTree(s) {
   $("tree-phase").textContent = [s.phase, s.status].filter(Boolean).join(" · ");
   const h = s.bound_holder || {}, iq = s.incumbent_queue || {}, nq = s.node_queue || {};
   const rows = [
-    ["Bound holder", h.source ? [h.source,
+    ["Bound holder", h.source ? [solverDisplayName(h.source),
       h.node && h.node.id != null ? `node ${h.node.id}` : null,
       h.node && h.node.depth != null ? `depth ${h.node.depth}` : null,
       h.node && h.node.pushes != null ? `pushes ${h.node.pushes}` : null,
@@ -281,7 +411,7 @@ function renderPool(st) {
   const head = el("tr", {}, el("th", { class: "num", text: "Objective" }), el("th", { text: "Source" }), el("th", { text: "Found" }), el("th", {}));
   const rows = st.pool.best.map((p, i) => el("tr", { class: i === 0 ? "best" : "" },
     el("td", { class: "num", text: fmtNum(p.objective) }),
-    el("td", {}, el("span", { class: "src", text: p.source, title: legend[p.source] || "external worker" })),
+    el("td", {}, el("span", { class: "src", text: p.source, title: displayLabel(legend[p.source]) || "external worker" })),
     el("td", { class: "muted", text: ago(p.t) }),
     el("td", { class: "act" }, el("button", { class: "btn", text: "Resend", title: "Copy to inbox/inc for the IncumbentQueue",
       onclick: () => post("/api/resend", { file: p.file }).then(() => { toast("Sent to the IncumbentQueue"); pollSoon(); }).catch((e) => toast(e.message, true)) }))));
@@ -308,15 +438,15 @@ function renderProcesses(st) {
   const head = el("tr", {}, el("th", { text: "Role" }), el("th", { class: "num", text: "PID" }), el("th", { class: "num", text: "CPU" }),
     el("th", { class: "num", text: "RSS" }), el("th", { class: "num", text: "Up" }), el("th", { text: "Command" }), el("th", {}));
   const rows = st.processes.map((p) => el("tr", {},
-    el("td", {}, el("span", { class: "role " + p.role, text: p.role })), el("td", { class: "num", text: p.pid }),
+    el("td", {}, el("span", { class: "role " + p.role, text: p.role === "jaddle" ? "Jaddle COGNITO" : p.role })), el("td", { class: "num", text: p.pid }),
     el("td", { class: "num", text: p.cpu.toFixed(0) + "%" }), el("td", { class: "num", text: p.rss_gb.toFixed(1) + " GB" }),
     el("td", { class: "num", text: fmtDur(p.elapsed) }), el("td", { class: "args", text: p.args }),
-    el("td", { class: "act" }, p.role === "worker" ? el("button", { class: "btn btn-danger", text: "Stop", onclick: () => {
+    el("td", { class: "act" }, (p.role === "worker" || p.role === "presolve") ? el("button", { class: "btn btn-danger", text: "Stop", onclick: () => {
       if (confirm(`Send SIGTERM to ${p.pid}?\n${p.args.slice(0, 200)}`))
         post("/api/process/signal", { pid: p.pid, sig: "TERM" }).then(() => toast(`SIGTERM sent to ${p.pid}`)).catch((e) => toast(e.message, true)); } })
-      : p.role === "jaddle" ? el("button", { class: "btn btn-danger", text: "Kill", title: "SIGKILL: ends Jaddle at once, without a checkpoint", onclick: () => {
-      if (confirm(`Kill Jaddle (pid ${p.pid}) with SIGKILL?\nIt stops at once and writes no checkpoint or result; work since the last checkpoint is lost. Stop (SIGINT) in Steer › Jaddle shuts it down cleanly.`))
-        post("/api/process/signal", { pid: p.pid, sig: "KILL" }).then(() => { toast(`Jaddle (pid ${p.pid}) killed`); setTimeout(pollState, 800); }).catch((e) => toast(e.message, true)); } }) : null)));
+      : p.role === "jaddle" ? el("button", { class: "btn btn-danger", text: "Kill", title: "SIGKILL: ends Jaddle COGNITO at once, without a checkpoint", onclick: () => {
+      if (confirm(`Kill Jaddle COGNITO (pid ${p.pid}) with SIGKILL?\nIt stops at once and writes no checkpoint or result; work since the last checkpoint is lost. Stop (SIGINT) in Steer › Jaddle-GPU shuts it down cleanly.`))
+        post("/api/process/signal", { pid: p.pid, sig: "KILL" }).then(() => { toast(`Jaddle COGNITO (pid ${p.pid}) killed`); setTimeout(pollState, 800); }).catch((e) => toast(e.message, true)); } }) : null)));
   $("proc-table").replaceChildren(el("thead", {}, head), el("tbody", {}, ...(rows.length ? rows : [el("tr", {}, el("td", { colspan: 7, class: "muted", text: "No processes are working on this run." }))])));
 }
 
@@ -362,6 +492,69 @@ const evColor = (src) => { const keys = Object.keys((S.series && S.series.legend
 S.view = null;   // {t0, t1, y0, y1}: null fields follow the data
 S.hide = new Set();
 
+function activeFeedSeries(sr, tEnd) {
+  const feeds = (sr && sr.feeds) || {};
+  const newestLog = S.state && S.state.logs && S.state.logs[0];
+  const isNewest = !S.log || !newestLog || S.log === newestLog;
+  const sb = (S.state && S.state.status && S.state.status.solver_bounds) || [];
+  const out = [];
+  for (const fm of FEED_META) {
+    let pts = Array.isArray(feeds[fm.key]) && feeds[fm.key].length ? feeds[fm.key]
+      : (isNewest && Array.isArray(S.liveFeeds[fm.key]) ? S.liveFeeds[fm.key] : []);
+    const row = isNewest ? sb.find((b) => b.solver === fm.solver) : null;
+    const liveBound = row && row.bound !== null && row.bound !== undefined && isFinite(row.bound) ? row.bound : null;
+    if (!pts.length && liveBound !== null) {
+      pts = [[0, liveBound], [tEnd, liveBound]];
+    } else if (pts.length && row && row.live && pts[pts.length - 1][0] < tEnd) {
+      pts = [...pts, [tEnd, liveBound !== null ? liveBound : pts[pts.length - 1][1]]];
+    }
+    if (pts.length) out.push({ ...fm, points: pts });
+  }
+  return out;
+}
+
+function feedVisible(pts, t0, t1) {
+  if (!pts.length || pts[0][0] > t1) return [];
+  let i0 = pts.findIndex((p) => p[0] >= t0); if (i0 < 0) i0 = pts.length - 1; i0 = Math.max(0, i0 - 1);
+  let i1 = pts.findIndex((p) => p[0] > t1); if (i1 < 0) i1 = pts.length - 1;
+  return pts.slice(i0, i1 + 1);
+}
+
+function bestBoundSeries(pts, feeds, flip) {
+  const sources = [{ label: "Jaddle-GPU", pts: pts.map((p) => [p[0], p[1]]) }];
+  for (const f of feeds) sources.push({ label: f.label, pts: f.points });
+  const tSet = new Set();
+  for (const s of sources) for (const p of s.pts) tSet.add(p[0]);
+  const ts = [...tSet].sort((a, b) => a - b);
+  const idx = sources.map(() => -1);
+  const cur = sources.map(() => null);
+  const out = [];
+  for (let ti = 0; ti < ts.length; ti++) {
+    const t = ts[ti];
+    for (let k = 0; k < sources.length; k++) {
+      const sp = sources[k].pts;
+      while (idx[k] + 1 < sp.length && sp[idx[k] + 1][0] <= t) {
+        idx[k]++;
+        cur[k] = sp[idx[k]][1];
+      }
+    }
+    let best = null, holder = null;
+    for (let k = 0; k < sources.length; k++) {
+      const q = cur[k];
+      if (q === null || q === undefined || !isFinite(q)) continue;
+      if (best === null || (flip ? q < best : q > best)) {
+        best = q;
+        holder = sources[k].label;
+      }
+    }
+    const prev = out[out.length - 1];
+    if (!prev || prev[1] !== best || prev[2] !== holder || ti === ts.length - 1) {
+      out.push([t, best, holder]);
+    }
+  }
+  return out;
+}
+
 function drawCharts() {
   const sr = S.series, svgB = $("chart-bounds"), svgG = $("chart-gap"), svgN = $("chart-nodes");
   for (const s of [svgB, svgG, svgN]) s.replaceChildren();
@@ -373,32 +566,63 @@ function drawCharts() {
     svgB.append(svgEl("text", { x: W / 2, y: H / 2, "text-anchor": "middle", class: "empty-text" }));
     svgB.lastChild.textContent = sr && sr.log ? "Waiting for progress rows in the log…" : "No jaddle_run*.log in this folder yet.";
     $("chart-stats").replaceChildren();
+    $("feed-legend").hidden = true;
     return;
   }
   const tEnd = Math.max(pts[pts.length - 1][0], 1);
   const v = S.view || {};
   const t0 = v.t0 ?? 0, t1 = v.t1 ?? tEnd;
+  const flip = S.state && S.state.minimise === false;
   // rows in view, plus the one before (step lines carry it in) and after
   let i0 = pts.findIndex((p) => p[0] >= t0); if (i0 < 0) i0 = pts.length - 1; i0 = Math.max(0, i0 - 1);
   let i1 = pts.findIndex((p) => p[0] > t1); if (i1 < 0) i1 = pts.length - 1;
   const vis = pts.slice(i0, i1 + 1);
   const last = pts[pts.length - 1];
+  const allFeeds = activeFeedSeries(sr, tEnd);
+  const feedList = S.allFeeds ? allFeeds.map((f) => ({ ...f, vis: feedVisible(f.points, t0, t1) })) : [];
+  const bestPts = bestBoundSeries(pts, allFeeds, flip);
+  const bestVis = feedVisible(bestPts, t0, t1);
+  const bestLast = bestPts.length ? bestPts[bestPts.length - 1] : null;
+
+  const fl = $("feed-legend");
+  fl.hidden = !S.allFeeds;
+  if (S.allFeeds) {
+    const items = [
+      el("span", { class: "fl-item" }, el("i", { class: "line-key key-bound" }), "Jaddle-GPU"),
+      ...feedList.map((f) => el("span", { class: "fl-item" }, el("i", { class: "line-key", style: `background:${f.color}` }), f.label)),
+    ];
+    if (!feedList.length) items.push(el("span", { class: "muted", text: "no external feed bounds recorded yet" }));
+    fl.replaceChildren(...items);
+  }
 
   // ---- bounds: y fits what is in view (each series that is shown), unless the user zoomed it
   let lo, hi, clipped = 0;
   if (v.y0 != null) { lo = v.y0; hi = v.y1; } else {
-    const vals = vis.flatMap((p) => [S.hide.has("bound") ? null : p[1], S.hide.has("inc") ? null : p[2]]).filter((q) => q !== null);
-    if (!vals.length) vals.push(...vis.flatMap((p) => [p[1], p[2]]).filter((q) => q !== null));
+    const vals = [];
+    if (!S.hide.has("inc")) for (const p of vis) if (p[2] !== null) vals.push(p[2]);
+    if (S.allFeeds) {
+      if (!S.hide.has("bound")) for (const p of vis) if (p[1] !== null) vals.push(p[1]);
+      for (const f of feedList) for (const p of f.vis) if (p[1] !== null) vals.push(p[1]);
+    } else if (!S.hide.has("bound")) {
+      for (const p of bestVis) if (p[1] !== null) vals.push(p[1]);
+    }
+    if (!vals.length) {
+      for (const p of bestVis) if (p[1] !== null) vals.push(p[1]);
+      for (const p of vis) if (p[2] !== null) vals.push(p[2]);
+    }
     // keep early outliers (a first incumbent miles off) from flattening the rest: fit values
     // within 30 widths of the latest gap of it, and flag what lies beyond
-    const lb = vis[vis.length - 1][1], li = vis[vis.length - 1][2];
-    if (lb !== null && li !== null) {
-      const w = Math.max(Math.abs(li - lb), Math.abs(li) * 1e-4, 1e-6);
-      const near = vals.filter((q) => q >= Math.min(lb, li) - 30 * w && q <= Math.max(lb, li) + 30 * w);
-      if (near.length < vals.length) { clipped = vals.length - near.length; vals.length = 0; vals.push(...near); }
+    const refB = bestVis.length && bestVis[bestVis.length - 1][1] !== null ? bestVis[bestVis.length - 1][1] : vis[vis.length - 1][1];
+    const li = vis[vis.length - 1][2];
+    if (refB !== null && li !== null) {
+      const w = Math.max(Math.abs(li - refB), Math.abs(li) * 1e-4, 1e-6);
+      const near = vals.filter((q) => q >= Math.min(refB, li) - 30 * w && q <= Math.max(refB, li) + 30 * w);
+      if (near.length < vals.length && near.length > 0) { clipped = vals.length - near.length; vals.length = 0; vals.push(...near); }
     }
-    lo = Math.min(...vals); hi = Math.max(...vals);
-    const pad = (hi - lo) * 0.06 || Math.abs(hi) * 1e-6 || 1; lo -= pad; hi += pad;
+    if (vals.length) {
+      lo = Math.min(...vals); hi = Math.max(...vals);
+      const pad = (hi - lo) * 0.06 || Math.abs(hi) * 1e-6 || 1; lo -= pad; hi += pad;
+    } else { lo = 0; hi = 1; }
   }
   // the plot starts just right of its widest value label
   const yTicks = niceTicks(lo, hi, 6);
@@ -414,7 +638,6 @@ function drawCharts() {
   for (const [id, h] of [["clipB", H], ["clipG", HG], ["clipN", HN]]) {
     const c = svgEl("clipPath", { id }); c.append(svgEl("rect", { x: M.l, y: M.t - 1, width: pw, height: h - M.t - M.b + 2 })); defs.append(c);
   }
-  const flip = S.state && S.state.minimise === false;
   const grad = svgEl("linearGradient", { id: "gapFill", gradientUnits: "userSpaceOnUse", x1: 0, x2: 0,
                                          y1: flip ? H - M.b : M.t, y2: flip ? M.t : H - M.b });
   grad.append(svgEl("stop", { offset: "0", "stop-color": "#e8730c", "stop-opacity": "0.14" }), svgEl("stop", { offset: "1", "stop-color": "#1f63d6", "stop-opacity": "0.14" }));
@@ -423,38 +646,62 @@ function drawCharts() {
   const xt = timeTicks(t0, t1);
   axes(svgB, yTicks, y, W, H, (q) => fmtNum(q, 5), xt, x);
   const plot = svgEl("g", { "clip-path": "url(#clipB)" }); svgB.append(plot);
-  // spans where HiGHS supplied the bound
-  for (let i = 0; i < vis.length - 1; i++) if (vis[i][6]) {
-    let j = i; while (j < vis.length - 1 && vis[j][6] === vis[i][6]) j++;
-    plot.append(svgEl("rect", { x: x(vis[i][0]), y: M.t, width: Math.max(1, x(vis[j][0]) - x(vis[i][0])), height: ph, class: vis[i][6] === "s" ? "scip-span" : vis[i][6] === "n" ? "lean-span" : "highs-span" }));
-    i = j - 1;
-    i = j;
-  }
-  if (!S.hide.has("gap")) {
+  if (!S.hide.has("gap") && bestPts.length) {
+    const bts = [...new Set([...vis.map((p) => p[0]), ...bestVis.map((p) => p[0])])].sort((a, b) => a - b);
     let band = "";
-    for (let i = 0; i < vis.length - 1; i++) {
-      const [t, b, u] = vis[i]; if (b === null || u === null) continue;
-      const xa = x(t), xb = x(vis[i + 1][0]);
+    for (let i = 0; i < bts.length - 1; i++) {
+      const ta = bts[i], tb = bts[i + 1];
+      const up = pts[rowAt(pts, ta)], bp = bestPts[rowAt(bestPts, ta)];
+      const u = up && up[0] <= ta ? up[2] : null;
+      const b = bp && bp[0] <= ta ? bp[1] : null;
+      if (b === null || u === null) continue;
+      const xa = x(ta), xb = x(tb);
       band += `M${xa},${y(u)}H${xb}V${y(b)}H${xa}Z`;
     }
     plot.append(svgEl("path", { d: band, fill: "url(#gapFill)" }));
   }
-  if (!S.hide.has("bound")) plot.append(svgEl("path", { d: stepPath(vis, 1, x, y), class: "s-bound" }));
+  if (S.allFeeds) {
+    if (!S.hide.has("bound")) plot.append(svgEl("path", { d: stepPath(vis, 1, x, y), class: "s-bound" }));
+    for (const f of feedList) {
+      plot.append(svgEl("path", { d: stepPath(f.vis, 1, x, y), class: "s-feed", stroke: f.color }));
+    }
+  } else if (!S.hide.has("bound")) {
+    plot.append(svgEl("path", { d: stepPath(bestVis, 1, x, y), class: "s-bound" }));
+  }
   if (!S.hide.has("inc")) plot.append(svgEl("path", { d: stepPath(vis, 2, x, y), class: "s-inc" }));
   if (!S.hide.has("ev")) for (const [t, src, q] of sr.events) {
     if (t < t0 || t > t1) continue;
     const c = svgEl("circle", { cx: x(t), cy: y(q), r: 4.5, class: "ev", fill: evColor(src) });
-    const title = svgEl("title"); title.textContent = `${fmtNum(q)} · ${sr.legend[src] || src} · ${fmtClock(t)}`; c.append(title); plot.append(c);
+    const title = svgEl("title"); title.textContent = `${fmtNum(q)} · ${displayLabel(sr.legend[src] || src)} · ${fmtClock(t)}`; c.append(title); plot.append(c);
   }
   // current values, labelled at the right edge
   const labels = [];
-  if (!S.hide.has("inc")) labels.push([last[2], "inc", "inc"]);
-  if (!S.hide.has("bound")) labels.push([last[1], "bound", "bnd"]);
-  const inView = labels.filter((l) => l[0] !== null && l[0] >= lo && l[0] <= hi);
-  for (const [q, cls] of inView) svgB.append(svgEl("line", { x1: M.l, x2: W - M.r, y1: y(q), y2: y(q), class: "ref " + cls }));
-  const ys = inView.map((l) => y(l[0]));
-  if (ys.length === 2 && Math.abs(ys[0] - ys[1]) < 13) { const m = (ys[0] + ys[1]) / 2, up = ys[0] <= ys[1] ? 0 : 1; ys[up] = m - 6.5; ys[1 - up] = m + 6.5; }
-  inView.forEach(([q, cls, label], k) => { const t = svgEl("text", { x: W - M.r + 6, y: ys[k] + 4, class: "ref-label " + cls }); t.textContent = label + " " + fmtNum(q, 6); svgB.append(t); });
+  if (!S.hide.has("inc")) labels.push({ q: last[2], cls: "inc", label: "inc", color: null });
+  if (S.allFeeds) {
+    if (!S.hide.has("bound")) labels.push({ q: last[1], cls: "bound", label: "GPU", color: null });
+    for (const f of feedList) {
+      const flast = f.points[f.points.length - 1];
+      if (flast) labels.push({ q: flast[1], cls: "feed", label: f.shortLabel, color: f.color });
+    }
+  } else if (!S.hide.has("bound") && bestLast) {
+    labels.push({ q: bestLast[1], cls: "bound", label: "bnd", color: null });
+  }
+  const inView = labels.filter((l) => l.q !== null && l.q >= lo && l.q <= hi);
+  for (const l of inView) {
+    const attrs = { x1: M.l, x2: W - M.r, y1: y(l.q), y2: y(l.q), class: "ref " + l.cls };
+    if (l.color) attrs.stroke = l.color;
+    svgB.append(svgEl("line", attrs));
+  }
+  // Space right-edge labels vertically so none overlap.
+  const placed = inView.map((l) => ({ ...l, py: y(l.q) })).sort((a, b) => a.py - b.py);
+  for (let i = 1; i < placed.length; i++) {
+    if (placed[i].py - placed[i - 1].py < 13) placed[i].py = placed[i - 1].py + 13;
+  }
+  for (const l of placed) {
+    const attrs = { x: W - M.r + 6, y: l.py + 4, class: "ref-label " + l.cls };
+    if (l.color) attrs.fill = l.color;
+    const t = svgEl("text", attrs); t.textContent = l.label + " " + fmtNum(l.q, 6); svgB.append(t);
+  }
   if (clipped) {
     const t = svgEl("text", { x: M.l + 6, y: M.t + 12, class: "clip-note" });
     t.textContent = `${clipped} value${clipped > 1 ? "s" : ""} off scale · Alt+Shift+wheel to zoom out`; svgB.append(t);
@@ -494,7 +741,7 @@ function drawCharts() {
     const sel = svgEl("rect", { class: "sel", visibility: "hidden" }); svg.append(sel);
     const hit = svgEl("rect", { x: M.l, y: 0, width: pw, height: h, fill: "transparent", class: "hit" }); svg.append(hit);
     const local = (e) => { const r = svg.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
-    hit.addEventListener("pointermove", (e) => { if (!S.drag) hover(e, svg, pts, x, tAt, W, (py) => (box ? yAt(py) : null)); });
+    hit.addEventListener("pointermove", (e) => { if (!S.drag) hover(e, svg, pts, x, tAt, W, (py) => (box ? yAt(py) : null), feedList, bestPts); });
     hit.addEventListener("pointerleave", () => { if (S.drag) return; $("tooltip").hidden = true; document.querySelectorAll(".cross").forEach((c) => c.setAttribute("visibility", "hidden")); });
     hit.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
@@ -581,7 +828,7 @@ function rowAt(pts, t) {
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (pts[mid][0] <= t) lo = mid; else hi = mid - 1; }
   return lo;
 }
-function hover(e, svg, pts, x, tAt, W, valueAt) {
+function hover(e, svg, pts, x, tAt, W, valueAt, feedList = [], bestPts = []) {
   const rect = svg.getBoundingClientRect(), px0 = e.clientX - rect.left;
   const t = tAt(px0), i = rowAt(pts, t), p = pts[i], px = x(p[0]);
   document.querySelectorAll(".cross").forEach((c) => { c.setAttribute("x1", px); c.setAttribute("x2", px); c.setAttribute("visibility", "visible"); });
@@ -594,14 +841,28 @@ function hover(e, svg, pts, x, tAt, W, valueAt) {
   const row = (cls, value, label, color) => el("div", { class: "tt-row" },
     cls ? el("i", { class: "line-key " + cls }) : color ? el("i", { class: "dot", style: `background:${color}` }) : el("i", { class: "line-key blank" }),
     el("b", { text: value }), el("span", { text: label }));
-  const absGap = p[1] !== null && p[2] !== null ? Math.abs(p[2] - p[1]) : null;
+  const feedRows = feedList.map((f) => {
+    if (!f.points.length || f.points[0][0] > p[0]) return null;
+    const fp = f.points[rowAt(f.points, p[0])];
+    return el("div", { class: "tt-row" },
+      el("i", { class: "line-key", style: `background:${f.color}` }),
+      el("b", { text: fmtNum(fp[1]) }), el("span", { text: `${f.label} bound` }));
+  });
+  const bp = bestPts.length && bestPts[0][0] <= p[0] ? bestPts[rowAt(bestPts, p[0])] : null;
+  const bestBound = bp ? bp[1] : p[1];
+  const bestHolder = bp && bp[2] ? bp[2] : (p[6] ? boundHolderName(p[6]) : null);
+  const shownBound = S.allFeeds ? p[1] : bestBound;
+  const absGap = bestBound !== null && p[2] !== null ? Math.abs(p[2] - bestBound) : null;
+  const relGap = absGap !== null ? 100 * absGap / Math.max(Math.abs(p[2]), 1e-9) : p[3];
   const q = valueAt(e.clientY - rect.top);
   tip.replaceChildren(el("div", { class: "tt-time", text: fmtClock(p[0]) + " into the run" }),
-    row("key-inc", fmtNum(p[2]), "incumbent"), row("key-bound", fmtNum(p[1]), p[6] ? `bound (from ${boundHolderName(p[6])})` : "bound"),
-    row(null, fmtPct(p[3]), "gap"), row(null, fmtNum(absGap, 4), "absolute gap"),
+    row("key-inc", fmtNum(p[2]), "incumbent"),
+    row("key-bound", fmtNum(shownBound), S.allFeeds ? "Jaddle-GPU bound" : (bestHolder ? `bound (from ${bestHolder})` : "bound")),
+    ...feedRows,
+    row(null, fmtPct(relGap), "gap"), row(null, fmtNum(absGap, 4), "absolute gap"),
     row(null, `${fmtInt(p[4])} / ${fmtInt(p[5])}`, "nodes / open"),
     row(null, rate === null ? "—" : fmtInt(rate) + "/s", "node rate"),
-    lastEv ? row(null, fmtDur(p[0] - lastEv[0]), `since incumbent (${S.series.legend[lastEv[1]] || lastEv[1]})`, evColor(lastEv[1])) : null,
+    lastEv ? row(null, fmtDur(p[0] - lastEv[0]), `since incumbent (${displayLabel(S.series.legend[lastEv[1]] || lastEv[1])})`, evColor(lastEv[1])) : null,
     q !== null ? el("div", { class: "tt-cursor", text: "cursor " + fmtNum(q, 6) }) : null);
   tip.hidden = false;
   const left = e.clientX - wrap.left + 16;
@@ -624,14 +885,14 @@ function renderStats(pts, vis, t0, t1) {
     stat("Incumbents", String(evs.length)),
   ];
   for (const [src, n] of Object.entries(bySrc).sort((p, q) => q[1] - p[1]))
-    kids.push(el("span", { class: "stat stat-src" }, el("i", { class: "dot", style: `background:${evColor(src)}` }), el("span", { text: `${sr.legend[src] || src} ×${n}` })));
+    kids.push(el("span", { class: "stat stat-src" }, el("i", { class: "dot", style: `background:${evColor(src)}` }), el("span", { text: `${displayLabel(sr.legend[src] || src)} ×${n}` })));
   $("chart-stats").replaceChildren(...kids);
 }
 function renderSeriesTable(pts) {
   const host = $("series-table"); if (host.hidden) return;
-  const head = el("tr", {}, ...["Time", "Incumbent", "Bound", "Gap", "Nodes", "Open"].map((h, i) => el("th", { class: i ? "num" : "", text: h })));
+  const head = el("tr", {}, ...["Time", "Incumbent", "Bound", "Gap"].map((h, i) => el("th", { class: i ? "num" : "", text: h })));
   const rows = pts.slice(-300).reverse().map((p) => el("tr", {}, el("td", { text: fmtClock(p[0]) }), el("td", { class: "num", text: fmtNum(p[2]) }),
-    el("td", { class: "num", text: fmtNum(p[1]) }), el("td", { class: "num", text: fmtPct(p[3]) }), el("td", { class: "num", text: fmtInt(p[4]) }), el("td", { class: "num", text: fmtInt(p[5]) })));
+    el("td", { class: "num", text: fmtNum(p[1]) }), el("td", { class: "num", text: fmtPct(p[3]) })));
   host.replaceChildren(el("table", { class: "tbl" }, el("thead", {}, head), el("tbody", {}, ...rows)));
 }
 
@@ -725,8 +986,8 @@ function openSwitchboard() {
   SB.known = !!(status && status.settings);
   SB.edits = {}; SB.bad = new Set();
   $("sb-asof").textContent = !status ? "no status.json yet: current values unknown"
-    : !SB.known ? "this Jaddle doesn't publish its settings: current values unknown"
-    : `Jaddle's values ${st.status_age != null ? `as of ${fmtDur(st.status_age)} ago` : ""}`;
+    : !SB.known ? "this Jaddle-GPU doesn't publish its settings: current values unknown"
+    : `Jaddle-GPU's values ${st.status_age != null ? `as of ${fmtDur(st.status_age)} ago` : ""}`;
   renderSwitchboard();
   $("switchboard").showModal();
 }
@@ -748,16 +1009,16 @@ function renderSwitchboard() {
 }
 
 const SB_HINTS = {
-  jaddle_lb: "Jaddle's own B&B tree",
+  jaddle_lb: "Jaddle-GPU's own B&B tree",
   feed_highs: "HiGHS lower-bound feed",
   feed_scip: "SCIP lower-bound feed",
-  feed_lean: "Rust lean-tree feed",
+  feed_lean: "Jaddle-Simplex lower-bound feed",
   heuristics: "all of them, and gpu_jump",
 };
 
 function sbSwitch(spec) {
   const name = spec.name, base = SB.base[name], value = name in SB.edits ? SB.edits[name] : base;
-  const changed = name in SB.edits, lock = SB.locked[name] && SB.locked[name].replace(name + " was", "was");
+  const changed = name in SB.edits, lock = SB.locked[name] && displayLabel(SB.locked[name].replace(name + " was", "was"));
   const hint = SB_HINTS[name];
   const sub = lock && base !== true ? lock
     : changed ? `was ${sbFmt(base)}`
@@ -818,7 +1079,7 @@ function sbNumber(spec) {
 function sbFooter() {
   const n = Object.keys(SB.edits).length, alive = jaddleAlive();
   $("sb-count").textContent = n ? `${n} change${n === 1 ? "" : "s"}` : "No changes";
-  $("sb-note").textContent = SB.bad.size ? `Fix ${[...SB.bad].join(", ")} first.` : !alive ? "Jaddle is not running in this run folder." : n ? "Sent together, in one SettingsQueue.put." : "";
+  $("sb-note").textContent = SB.bad.size ? `Fix ${[...SB.bad].join(", ")} first.` : !alive ? "Jaddle-GPU is not running in this run folder." : n ? "Sent together, in one SettingsQueue.put." : "";
   $("sb-send").disabled = !n || SB.bad.size > 0 || !alive;
   $("sb-reset").disabled = !n && !SB.bad.size;
 }
@@ -847,7 +1108,7 @@ function setupSettings() {
   $("f-claim").addEventListener("submit", (e) => {
     e.preventDefault();
     const close = $("claim-close").checked, id = $("claim-id").value;
-    if (!confirm(close ? `Close node ${id}? Jaddle will not check this.` : `Claim bound ${$("claim-bound").value} for node ${id}? Jaddle will not check this.`)) return;
+    if (!confirm(close ? `Close node ${id}? Jaddle-GPU will not check this.` : `Claim bound ${$("claim-bound").value} for node ${id}? Jaddle-GPU will not check this.`)) return;
     post("/api/claim", { id, close, bound: $("claim-bound").value })
       .then(() => { toast("Claim submitted to the NodeQueue"); pollSoon(); }).catch((x) => toast(x.message, true));
   });
@@ -861,7 +1122,7 @@ function setupSettings() {
     let cuts;
     try { cuts = parseCuts($("cuts-text").value); } catch (x) { toast(x.message, true); return; }
     if (!cuts.length) { toast("No cuts to send", true); return; }
-    if (!confirm(`Send ${cuts.length} cut${cuts.length === 1 ? "" : "s"}? Jaddle trusts them: a wrong cut can cut off the optimum.`)) return;
+    if (!confirm(`Send ${cuts.length} cut${cuts.length === 1 ? "" : "s"}? Jaddle-GPU trusts them: a wrong cut can cut off the optimum.`)) return;
     post("/api/cuts", { cuts })
       .then((r) => { toast(`${r.sent} cut${r.sent === 1 ? "" : "s"} submitted to the CutQueue`); $("cuts-text").value = ""; cutsPreview(); pollSoon(); })
       .catch((x) => toast(x.message, true));
@@ -869,14 +1130,18 @@ function setupSettings() {
   $("claim-close").addEventListener("change", (e) => ($("claim-bound").disabled = e.target.checked));
   const startJaddle = () => {
     if (!S.dir) { toast("Open a run folder first", true); $("dir-input").focus(); return; }
-    const n = Object.keys(SS.edits).length;
+    const dir = S.dir, n = Object.keys(SS.edits).length;
+    S.starting = dir;
+    updateRunButton(S.state);
     post("/api/jaddle/start", { model_path: $("model-path").value.trim(), resume: $("j-resume").checked, solve_settings: SS.edits,
                                 presolve: $("m-presolve").checked })
-      .then((r) => { toast(`Jaddle started${n ? ` with ${n} changed setting${n === 1 ? "" : "s"}` : ""}, logging to ${r.log}`); S.log = ""; setTimeout(refreshAll, 1500); }).catch((x) => toast(x.message, true));
+      .then((r) => { toast(`Jaddle-GPU started${n ? ` with ${n} changed setting${n === 1 ? "" : "s"}` : ""}, logging to ${r.log}`); S.log = ""; setTimeout(refreshAll, 1500); })
+      .catch((x) => toast(x.message, true))
+      .finally(() => { if (S.starting === dir) S.starting = ""; updateRunButton(S.state); pollState(); });
   };
   $("run-jaddle").addEventListener("click", startJaddle);
   $("j-stop").addEventListener("click", () => {
-    if (!confirm("Send SIGINT to Jaddle? It writes its checkpoint and stops.")) return;
+    if (!confirm("Send SIGINT to Jaddle-GPU? It writes its checkpoint and stops.")) return;
     post("/api/jaddle/stop", {}).then(() => toast("SIGINT sent: wait for DONE in the log")).catch((x) => toast(x.message, true));
   });
 }
@@ -898,7 +1163,7 @@ function updateJoin() {
   const ok = S.config && S.config.claude, alive = jaddleAlive();
   $("a-join").disabled = !ok || !alive;
   $("a-join").title = !ok ? "The claude CLI was not found on the server's PATH"
-    : alive ? "Start a Claude session that picks up the Jaddle run already going in this folder" : "Jaddle is not running in this run folder";
+    : alive ? "Start a Claude session that picks up the Jaddle-GPU run already going in this folder" : "Jaddle-GPU is not running in this run folder";
 }
 
 async function pollAgent() {
@@ -1011,11 +1276,11 @@ function setupAgent() {
     const v = { ...agentValues(), join };
     if (!S.dir) { toast("Open a run folder first", true); $("dir-input").focus(); return; }
     if (!$("agent-form").reportValidity()) return;
-    if (join && !jaddleAlive()) { toast("Jaddle is not running in this run folder: use Run or Orchestrate", true); return; }
+    if (join && !jaddleAlive()) { toast("Jaddle-GPU is not running in this run folder: use Run or Orchestrate", true); return; }
     if (!v.model_path && !join) { toast("Give the model path in the top bar", true); $("model-path").focus(); return; }
     if (v.permission_mode === "bypassPermissions" && !confirm("Bypass mode runs every command without any check. Continue?")) return;
     const nSet = Object.keys(SS.edits).length;
-    const what = join ? "join the running Jaddle solve" : `solve ${v.model_path}${nSet ? ` with ${nSet} changed jm.solve setting${nSet === 1 ? "" : "s"}` : ""}`;
+    const what = join ? "join the running Jaddle-GPU solve" : `solve ${v.model_path}${nSet ? ` with ${nSet} changed jm.solve setting${nSet === 1 ? "" : "s"}` : ""}`;
     if (!confirm(`Start a Claude session to ${what} for ${v.budget_minutes} min?\nIt runs Claude Code headless (billed to your Claude account) until the budget is spent or you end it.`)) return;
     $("a-start").disabled = $("a-join").disabled = true;
     try {
@@ -1037,7 +1302,7 @@ function setupAgent() {
   });
   $("prompt-close").addEventListener("click", () => $("prompt-dialog").close());
   $("a-stop").addEventListener("click", () => {
-    if (!confirm("End the Claude session? The Jaddle run and any workers it started keep running.")) return;
+    if (!confirm("End the Claude session? The Jaddle-GPU run and any workers it started keep running.")) return;
     post("/api/agent/stop", {}).then(() => toast("Ending the session…")).catch((x) => toast(x.message, true));
   });
   $("a-new").addEventListener("click", () => { $("a-new").dataset.wantNew = "1"; $("agent-form").hidden = false; $("model-path").focus(); });
@@ -1336,7 +1601,7 @@ function ssCheck(p, v) {
 
 function renderSolveSettings() {
   const q = $("ss-search").value.trim().toLowerCase(), only = $("ss-only").checked, view = SS.view;
-  const keep = (p) => (!q || p.name.toLowerCase().includes(q) || (p.doc || "").toLowerCase().includes(q))
+  const keep = (p) => (!q || p.name.toLowerCase().includes(q) || displayLabel(p.doc || "").toLowerCase().includes(q) || displayLabel(p.section || "").toLowerCase().includes(q))
     && (!only || p.name in SS.edits || !ssSame(ssBase(p), p.default));
   const groups = view.groups.map((g) => [g, view.params.filter((p) => p.group === g && keep(p))]).filter(([, ps]) => ps.length);
   $("ss-body").replaceChildren(...(groups.length ? groups.map(([g, ps]) => el("section", { class: "sb-group" },
@@ -1351,7 +1616,7 @@ function ssSub(p, base) {
   if (p.name in SS.edits) return `was ${ssShow(base)}${seeded ? " (seed)" : ""}`;
   return seeded ? `seed: ${ssShow(base)} · default ${ssShow(p.default)}` : `default ${ssShow(p.default)}`;
 }
-function ssTitle(p) { return [p.name, p.section && p.doc ? `${p.section}: ${p.doc}` : p.doc].filter(Boolean).join("\n\n"); }
+function ssTitle(p) { return displayLabel([p.name, p.section && p.doc ? `${p.section}: ${p.doc}` : p.doc].filter(Boolean).join("\n\n")); }
 
 function ssSwitch(p) {
   const base = ssBase(p), owned = SS.view.owned[p.name], changed = p.name in SS.edits;
@@ -1523,8 +1788,22 @@ async function main() {
   $("zoom-reset").addEventListener("click", () => setView(null));
   document.querySelectorAll("#legend [data-series]").forEach((b) => b.addEventListener("click", () => {
     const k = b.dataset.series; S.hide.has(k) ? S.hide.delete(k) : S.hide.add(k); b.classList.toggle("off", S.hide.has(k)); drawCharts(); }));
-  $("kpi-bound").addEventListener("click", toggleSolverBounds);
-  $("kpi-bound").addEventListener("keydown", toggleSolverBounds);
+  for (const [kpiId, popId, render] of KPI_POPS) {
+    const fn = toggleKpiPopup(kpiId, popId, render);
+    $(kpiId).addEventListener("click", fn);
+    $(kpiId).addEventListener("keydown", fn);
+  }
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest || !e.target.closest(".kpi-pop")) closeKpiPopups();
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeKpiPopups(); });
+  $("all-feeds-toggle").addEventListener("click", () => {
+    S.allFeeds = !S.allFeeds;
+    const b = $("all-feeds-toggle");
+    b.classList.toggle("on", S.allFeeds);
+    b.setAttribute("aria-pressed", String(S.allFeeds));
+    drawCharts();
+  });
   $("log-select").addEventListener("change", (e) => { S.log = e.target.value; pollSeries(); pollLog(); pollFeedLogs(); });
   $("table-toggle").addEventListener("click", () => { const h = $("series-table"); h.hidden = !h.hidden; $("table-toggle").textContent = h.hidden ? "Table" : "Hide table"; drawCharts(); });
   $("dir-form").addEventListener("submit", (e) => { e.preventDefault(); openDir($("dir-input").value); });

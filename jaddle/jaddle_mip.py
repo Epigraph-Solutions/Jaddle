@@ -9284,6 +9284,7 @@ class _HighsFeed:
         self.offered_value = np.inf
         self.received = []  # HiGHS's improving points, not yet polled
         self.dual_bound = -np.inf  # min form, without the offset
+        self.nodes = 0
         self.cancelled = False
         self.solutions_fed = 0
         self.solutions_received = 0
@@ -9314,6 +9315,13 @@ class _HighsFeed:
             value = self.min_form(bound)
             with self.lock:
                 self.dual_bound = max(self.dual_bound, value)
+        try:
+            nodes = int(out.mip_node_count)
+        except Exception:
+            nodes = -1
+        if nodes >= 0:
+            with self.lock:
+                self.nodes = max(self.nodes, nodes)
         if kind == CT.kCallbackMipUserSolution:
             with self.lock:
                 pending, self.pending = self.pending, None
@@ -9359,8 +9367,12 @@ class _HighsFeed:
                 self.status = self.highs.modelStatusToString(
                     self.highs.getModelStatus()
                 )
+                info = self.highs.getInfo()
+                nodes = int(getattr(info, "mip_node_count", -1))
+                if nodes >= 0:
+                    with self.lock:
+                        self.nodes = max(self.nodes, nodes)
                 if self.status == "Optimal":
-                    info = self.highs.getInfo()
                     value = self.min_form(info.mip_dual_bound)
                     if np.isfinite(value):
                         with self.lock:
@@ -9402,6 +9414,7 @@ class _HighsFeed:
         return {
             "status": self.status,
             "bound": self.mip.sign * (self.bound() + self.mip.offset),
+            "nodes": self.nodes,
             "solutions_fed": self.solutions_fed,
             "solutions_received": self.solutions_received,
             "contradiction": self.contradiction,
@@ -9475,10 +9488,13 @@ def _make_plugins(feed):
                 m.interruptSolve()
                 return
             bound = m.getDualbound()
-            if np.isfinite(bound):
-                value = feed.min_form(bound)
-                with feed.lock:
+            nodes = int(m.getNNodes())
+            with feed.lock:
+                if np.isfinite(bound):
+                    value = feed.min_form(bound)
                     feed.dual_bound = max(feed.dual_bound, value)
+                if nodes >= 0:
+                    feed.nodes = max(feed.nodes, nodes)
             if event.getType() == SCIP_EVENTTYPE.BESTSOLFOUND:
                 # Skip our own points echoed back: ``trySol`` in ``In`` raises
                 # this event before it returns.
@@ -9558,6 +9574,7 @@ class _ScipFeed:
         self.offered_value = np.inf
         self.received = []
         self.dual_bound = -np.inf
+        self.nodes = 0
         self.cancelled = False
         self.solutions_fed = 0
         self.solutions_refused = 0
@@ -9613,6 +9630,10 @@ class _ScipFeed:
                 # that "Optimal", and the search treats it so.
                 self.status = {"optimal": "Optimal", "gaplimit": "Optimal",
                                "infeasible": "Infeasible"}.get(status, status)
+                nodes = int(self.model.getNNodes())
+                if nodes >= 0:
+                    with self.lock:
+                        self.nodes = max(self.nodes, nodes)
                 if self.status == "Optimal":
                     value = self.min_form(self.model.getDualbound())
                     if np.isfinite(value):
@@ -9650,6 +9671,7 @@ class _ScipFeed:
         return {
             "status": self.status,
             "bound": self.mip.sign * (self.bound() + self.mip.offset),
+            "nodes": self.nodes,
             "solutions_fed": self.solutions_fed,
             "solutions_refused": self.solutions_refused,
             "callback_errors": self.callback_errors,
@@ -16364,6 +16386,7 @@ class _BranchAndBound:
             "solver": "Jaddle",
             "bound": value(own),
             "gap": gap_of(own),
+            "nodes": int(self.nodes),
             "live": bool(self.jaddle_lb_live and not self.interrupt.is_set()),
             "status": (
                 "off" if not self.jaddle_lb_live
@@ -16385,6 +16408,7 @@ class _BranchAndBound:
                 "solver": "Lagrange",
                 "bound": value(self.lagrange_floor),
                 "gap": gap_of(self.lagrange_floor),
+                "nodes": None,
                 "live": lane is not None and lane.running(),
                 # Why it is not running: no structure, or stopped.
                 "status": (
@@ -16396,10 +16420,12 @@ class _BranchAndBound:
             })
         for feed in self.feeds:
             fb = self.round_bound(feed.bound())
+            fnodes = getattr(feed, "nodes", None)
             out.append({
                 "solver": getattr(feed, "name", "HiGHS"),
                 "bound": value(fb),
                 "gap": gap_of(fb),
+                "nodes": int(fnodes) if fnodes is not None else None,
                 "live": bool(not feed.done() and not feed.cancelled),
                 "status": feed.status or ("stopping" if feed.cancelled else None),
                 "distrusted": feed.contradiction,

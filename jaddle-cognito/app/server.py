@@ -818,13 +818,15 @@ def processes(run_dir):
             role = "agent"
         elif any(os.path.basename(a) == "run_jaddle.py" for a in argv[1:3]):
             role = "jaddle"
+        elif "jaddle.highs_presolve" in args:
+            role = "presolve"
         else:
             role = "worker"
         found.append({
             "pid": int(pid), "ppid": int(ppid), "elapsed": int(elapsed), "cpu": float(cpu),
             "rss_gb": int(rss) / 1048576, "role": role, "args": args[:400],
         })
-    order = {"jaddle": 0, "agent": 1, "driver": 2, "worker": 3}
+    order = {"jaddle": 0, "presolve": 1, "agent": 2, "driver": 3, "worker": 4}
     found.sort(key=lambda p: (order[p["role"]], -p["cpu"]))
     return found
 
@@ -1034,6 +1036,170 @@ class LogSeries:
 
 SERIES = LogSeries()
 
+HIGHS_ROW = re.compile(
+    r"^ (.) +(\d+) +(\d+) +(\d+) +([\d.]+)% +(\S+) +(\S+) +(\S+) +(\d+) +(\d+) +(\d+) +(\d+) +([\d.]+)s\s*$"
+)
+SCIP_TIME = re.compile(r"^\s*[^\s|]*?\s*([\d.]+)s\s*$")
+LEAN_ENDED = re.compile(r"Lean feed ended:.*?\bnodes=(\d+)")
+
+
+def parse_compact_int(text):
+    text = (text or "").strip().rstrip("*")
+    if not text:
+        return None
+    mult = 1
+    if text[-1] in ("k", "K"):
+        mult, text = 1_000, text[:-1]
+    elif text[-1] in ("m", "M"):
+        mult, text = 1_000_000, text[:-1]
+    try:
+        return int(round(float(text) * mult))
+    except ValueError:
+        return None
+
+
+class FeedLogSeries:
+    """Incremental parser of HiGHS, SCIP and Jaddle-Simplex (lean) feed logs:
+    extracts ``(t, bound)`` series for the bounds plot and latest node counts."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cache = {}
+
+    def _record(self, entry, t, bound, nodes=None):
+        if nodes is not None and nodes >= 0:
+            entry["nodes"] = max(entry["nodes"] or 0, nodes)
+        if t is None or bound is None:
+            return
+        point = [t, bound]
+        prev = entry["points"][-1] if entry["points"] else None
+        if prev is None or prev[1] != bound or t - prev[0] >= 60:
+            entry["points"].append(point)
+        entry["last"] = point
+
+    def parse_line(self, entry, solver, line):
+        if solver == "lean":
+            m = LOG_ROW.match(line)
+            if m:
+                self._record(entry, num(m.group(14)), finite(num(m.group(6))), int(m.group(2)))
+                return
+            em = LEAN_ENDED.search(line)
+            if em:
+                self._record(entry, None, None, int(em.group(1)))
+            return
+        if solver == "highs":
+            m = HIGHS_ROW.match(line)
+            if m:
+                self._record(entry, num(m.group(13)), finite(num(m.group(6))), int(m.group(2)))
+                return
+            s = line.strip()
+            if s.startswith("Dual bound "):
+                val = finite(num(s[len("Dual bound "):].strip().split()[0]))
+                if val is not None:
+                    entry["report_bound"] = val
+            elif s.startswith("Timing "):
+                toks = s[len("Timing "):].strip().split()
+                if toks:
+                    t = finite(num(toks[0]))
+                    if t is not None and entry.get("report_bound") is not None:
+                        self._record(entry, t, entry["report_bound"])
+            elif s.startswith("Nodes "):
+                toks = s[len("Nodes "):].strip().split()
+                if toks and toks[0].isdigit():
+                    self._record(entry, None, None, int(toks[0]))
+            return
+        if solver == "scip":
+            if "|" in line:
+                cols = [c.strip() for c in line.split("|")]
+                low = [c.lower() for c in cols]
+                if "dualbound" in low and "node" in low:
+                    entry["scip_node_col"] = low.index("node")
+                    entry["scip_dual_col"] = low.index("dualbound")
+                    return
+                if len(cols) >= 10:
+                    tm = SCIP_TIME.match(cols[0])
+                    if tm:
+                        t = finite(num(tm.group(1)))
+                        nc = entry.get("scip_node_col", 1)
+                        dc = entry.get("scip_dual_col", len(cols) - 4)
+                        nodes = parse_compact_int(cols[nc]) if 0 <= nc < len(cols) else None
+                        bound = finite(num(cols[dc])) if 0 <= dc < len(cols) else None
+                        self._record(entry, t, bound, nodes)
+                        return
+            if line.startswith("Solving Time (sec)"):
+                parts = line.split(":", 1)
+                if len(parts) == 2:
+                    entry["report_time"] = finite(num(parts[1].strip().split()[0]))
+            elif line.startswith("Solving Nodes"):
+                parts = line.split(":", 1)
+                if len(parts) == 2:
+                    n = parse_compact_int(parts[1].strip().split()[0])
+                    if n is not None:
+                        self._record(entry, None, None, n)
+            elif line.startswith("Dual Bound"):
+                parts = line.split(":", 1)
+                if len(parts) == 2:
+                    b = finite(num(parts[1].strip().split()[0]))
+                    if b is not None and entry.get("report_time") is not None:
+                        self._record(entry, entry["report_time"], b)
+
+    def get(self, path, solver):
+        with self.lock:
+            st = path.stat()
+            key = (str(path), solver)
+            entry = self.cache.get(key)
+            if entry is None or st.st_size < entry["offset"] or st.st_ino != entry["ino"]:
+                entry = {"offset": 0, "ino": st.st_ino, "points": [], "last": None, "nodes": None, "rest": b""}
+                self.cache[key] = entry
+            if st.st_size > entry["offset"]:
+                with open(path, "rb") as fh:
+                    fh.seek(entry["offset"])
+                    data = entry["rest"] + fh.read(st.st_size - entry["offset"])
+                entry["offset"] = st.st_size
+                lines = data.split(b"\n")
+                entry["rest"] = lines.pop()
+                for raw in lines:
+                    self.parse_line(entry, solver, raw.decode("utf-8", "replace"))
+            pts = entry["points"]
+            if entry["last"] is not None and (not pts or pts[-1] is not entry["last"]):
+                pts = pts + [entry["last"]]
+            return {"points": pts, "nodes": entry["nodes"]}
+
+
+FEED_SERIES = FeedLogSeries()
+
+
+def feed_series_for(run_dir, log_name):
+    """Per-feed ``[[t, bound], ...]`` series from the feed logs of ``log_name``."""
+    out = {}
+    for solver in FEED_LOGS:
+        fpath = feed_log_path(run_dir, log_name, solver)
+        if fpath is not None:
+            try:
+                fs = FEED_SERIES.get(fpath, solver)
+            except OSError:
+                continue
+            if fs["points"]:
+                out[solver] = fs["points"]
+    return out
+
+
+def feed_nodes_for(run_dir, log_name):
+    """Latest parsed node counts from each feed log of ``log_name``."""
+    if not log_name:
+        return {}
+    out = {}
+    for solver in FEED_LOGS:
+        fpath = feed_log_path(run_dir, log_name, solver)
+        if fpath is not None:
+            try:
+                fs = FEED_SERIES.get(fpath, solver)
+            except OSError:
+                continue
+            if fs["nodes"] is not None:
+                out[solver] = fs["nodes"]
+    return out
+
 
 def log_tail(path, n=120):
     """The last rows of the log, with runs of identical progress rows collapsed to their last."""
@@ -1063,9 +1229,9 @@ def alerts(status, status_age, procs, mach):
     if status:
         phase = status.get("phase")
         if jaddle_alive and status_age is not None and status_age > 30:
-            out.append(("warn", f"status.json is {status_age:.0f} s old while Jaddle runs: the bridge thread may be stuck."))
+            out.append(("warn", f"status.json is {status_age:.0f} s old while Jaddle-GPU runs: the bridge thread may be stuck."))
         if not jaddle_alive and phase not in ("done", None):
-            out.append(("warn", f"No Jaddle process found, but the last status says phase '{phase}'."))
+            out.append(("warn", f"No Jaddle-GPU process found, but the last status says phase '{phase}'."))
         frozen = finite(status.get("bound_unchanged_seconds"))
         holder = status.get("bound_holder") or {}
         if jaddle_alive and frozen and frozen > 900:
@@ -1086,7 +1252,7 @@ def alerts(status, status_age, procs, mach):
             out.append(("warn", "Setting skipped: " + " ".join(map(str, item[1:]))))
     load = mach["load"][0]
     if mach["cores"] and load > mach["cores"]:
-        out.append(("warn", f"Load {load:.1f} is above the {mach['cores']} cores: Jaddle's own threads are starving."))
+        out.append(("warn", f"Load {load:.1f} is above the {mach['cores']} cores: Jaddle-GPU's own threads are starving."))
     return [{"level": a, "text": b} for a, b in out]
 
 
@@ -1107,6 +1273,24 @@ def state(run_dir):
     pool = pool_points(run_dir, minimise)
     count, nodes = open_nodes(run_dir)
     ckpt = run_dir / "checkpoint.npz"
+    logs = log_files(run_dir)
+    if status and isinstance(status.get("solver_bounds"), list):
+        fnodes = feed_nodes_for(run_dir, logs[0] if logs else None)
+        key_for = {"HiGHS": "highs", "SCIP": "scip", "Lean": "lean"}
+        enriched = []
+        for row in status["solver_bounds"]:
+            if isinstance(row, dict):
+                r = dict(row)
+                if r.get("nodes") is None:
+                    sname = r.get("solver")
+                    if sname == "Jaddle":
+                        r["nodes"] = status.get("nodes")
+                    elif sname in key_for and key_for[sname] in fnodes:
+                        r["nodes"] = fnodes[key_for[sname]]
+                enriched.append(r)
+            else:
+                enriched.append(row)
+        status = dict(status, solver_bounds=enriched)
     return {
         "exists": True,
         "dir": str(run_dir),
@@ -1120,7 +1304,7 @@ def state(run_dir):
         "inbox": inbox_summary(run_dir),
         "processes": procs,
         "machine": mach,
-        "logs": log_files(run_dir),
+        "logs": logs,
         "alerts": alerts(status, status_age, procs, mach),
         "seed": (run_dir / "run_jaddle.py").exists(),
         "model_path": shown_model(run_dir),
@@ -1505,8 +1689,11 @@ def jaddle_python():
 
 def jaddle_start(body):
     run_dir = run_dir_from(body.get("dir"))
-    if any(p["role"] == "jaddle" for p in processes(run_dir)):
-        raise ValueError("Jaddle is already running in this folder")
+    procs = processes(run_dir)
+    if any(p["role"] == "jaddle" for p in procs):
+        raise ValueError("Jaddle-GPU is already running in this folder")
+    if any(p["role"] == "presolve" for p in procs):
+        raise ValueError("Presolve is already running in this folder")
     chosen = check_solve_settings(body.get("solve_settings"))
     seed = run_dir / "run_jaddle.py"
     if not seed.exists():
@@ -1553,7 +1740,7 @@ def signal_process(body, roles=None):
     if roles:
         targets = [p for p in procs if p["role"] in roles]
     else:
-        targets = [p for p in procs if p["pid"] == body.get("pid") and p["role"] in ("worker", "jaddle")]
+        targets = [p for p in procs if p["pid"] == body.get("pid") and p["role"] in ("worker", "presolve", "jaddle")]
     if not targets:
         raise ValueError("no matching process of this run")
     for p in targets:
@@ -1634,8 +1821,8 @@ class Handler(BaseHTTPRequestHandler):
                 run_dir = run_dir_from(q.get("dir"))
                 log = pick_log(run_dir, q.get("log"))
                 if log is None:
-                    return self.send_json({"log": None, "points": [], "events": [], "legend": {}})
-                return self.send_json({"log": log.name, **SERIES.get(log)})
+                    return self.send_json({"log": None, "points": [], "events": [], "legend": {}, "feeds": {}})
+                return self.send_json(clean({"log": log.name, **SERIES.get(log), "feeds": feed_series_for(run_dir, log.name)}))
             if url.path == "/api/live":
                 # The headline numbers, all from the newest log (a progress row about once a second).
                 log = pick_log(run_dir_from(q.get("dir")), None)
