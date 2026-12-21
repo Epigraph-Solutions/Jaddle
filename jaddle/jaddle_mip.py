@@ -7329,9 +7329,42 @@ def _native_propagate():
     return _native("propagate")
 
 
+_XLA_CACHE_INITIALIZED = False
+
+
+def _ensure_xla_cache():
+    """Enable JAX's persistent on-disk compilation cache once per process so
+    repeat GPU batched ``tree="jaddle"`` runs avoid 2-3s XLA cold-start JIT
+    stalls. Safely no-ops if a cache dir is already configured or the cache
+    path is not writable."""
+    global _XLA_CACHE_INITIALIZED
+    if _XLA_CACHE_INITIALIZED:
+        return
+    _XLA_CACHE_INITIALIZED = True
+    try:
+        if getattr(jax.config, "jax_compilation_cache_dir", None):
+            return
+        cache_dir = os.environ.get("JADDLE_XLA_CACHE_DIR") or os.path.join(
+            os.path.expanduser("~"), ".cache", "jaddle", "xla_cache"
+        )
+        os.makedirs(cache_dir, exist_ok=True)
+        probe = os.path.join(cache_dir, ".write_test")
+        with open(probe, "wb"):
+            pass
+        os.remove(probe)
+        jax.config.update("jax_compilation_cache_dir", cache_dir)
+    except Exception:
+        pass
+
+
 def _native_bound():
     """``jaddle._native.bound``, or ``None`` without the native kernels."""
     return _native("bound")
+
+
+def _native_batch():
+    """``jaddle._native.batch``, or ``None`` without the native kernels."""
+    return _native("batch")
 
 
 def _native_probe():
@@ -9619,6 +9652,289 @@ class _ScipFeed:
         }
 
 
+class _LeanFeed:
+    """Rust dual-simplex lean tree (``_lean_tree``) running on CPU cores as a
+    cooperative portfolio companion alongside ``tree="jaddle"`` on GPU
+    (``solve(feed_lean=True)``).
+
+    Follows the same contract as ``_HighsFeed`` / ``_ScipFeed``
+    (``offer`` / ``poll`` / ``bound`` in min form without offset), plus
+    bidirectional globally-valid cut sharing (``offer_cuts`` / ``poll_cuts``)
+    so ``tree="lean"``'s fast Rust GMI cuts enrich ``tree="jaddle"``'s cut
+    pool and vice versa. Runs 100% on CPU (zero GPU / JAX usage)."""
+
+    name, source, mark = "Lean", "r", "n"
+
+    def __init__(
+        self, mip, rel_gap, abs_gap, verbose, time_limit=None, options=None, log_file=None
+    ):
+        opts = dict(options or {})
+        self.mip = mip
+        self.rel_gap = float(rel_gap)
+        self.abs_gap = float(abs_gap)
+        self.verbose = bool(verbose)
+        self.time_limit = None if time_limit is None else max(float(time_limit), 0.0)
+        default_threads = max(1, min(4, (os.cpu_count() or 2) // 2))
+        req_threads = opts.pop("threads", None)
+        if req_threads is None or req_threads == "auto":
+            self.threads = default_threads
+        else:
+            self.threads = max(1, int(req_threads))
+        self.lean_cuts = bool(opts.pop("lean_cuts", True))
+        self.tree_cut_every = int(opts.pop("tree_cut_every", 100))
+        self.base_settings = dict(opts.pop("_base_settings", {}) or {})
+        self.extra_options = opts
+        self.lock = threading.Lock()
+        self.inc_in = IncumbentQueue()
+        self.cut_in = CutQueue()
+        self.offered_value = np.inf
+        self.received = []
+        self.received_cuts = []
+        self.dual_bound = -np.inf
+        self.cancelled = False
+        self.solutions_fed = 0
+        self.solutions_received = 0
+        self.cuts_fed = 0
+        self.cuts_received = 0
+        self._sent_cut_keys = set()
+        self.status = None
+        self.contradiction = None
+        self.nodes = 0
+        self.leaves = 0
+        self.lean_stats = {}
+        self.search = None
+        self.thread = None
+
+    def offer(self, x, value):
+        """Pass an improving incumbent ``x`` (min-form ``value``) to the lean
+        tree so it tightens its cutoff and runs reduced-cost fixing."""
+        with self.lock:
+            if value >= self.offered_value:
+                return
+            self.offered_value = float(value)
+            self.solutions_fed += 1
+        self.inc_in.put(np.array(x, np.float64))
+
+    def offer_cuts(self, cuts):
+        """Forward globally valid ``(family, idx, coef, rhs)`` cuts from the
+        main search into the lean tree's cut pool."""
+        if not self.lean_cuts or not cuts or self.cancelled:
+            return
+        added = 0
+        with self.lock:
+            if len(self._sent_cut_keys) > 4096:
+                return
+            for _, idx, coef, rhs in cuts:
+                if idx.size == 0:
+                    continue
+                key = (idx.tobytes(), np.asarray(coef, np.float64).tobytes(), round(float(rhs), 9))
+                if key in self._sent_cut_keys:
+                    continue
+                self._sent_cut_keys.add(key)
+                self.cut_in.put(idx, coef, float(rhs))
+                added += 1
+                if len(self._sent_cut_keys) > 4096:
+                    break
+            self.cuts_fed += added
+
+    def poll(self):
+        """Improving incumbents found by the lean tree since the last poll."""
+        with self.lock:
+            points, self.received = self.received, []
+        self.solutions_received += len(points)
+        return points
+
+    def poll_cuts(self):
+        """Globally valid cuts separated by the lean tree since the last poll."""
+        with self.lock:
+            cuts, self.received_cuts = self.received_cuts, []
+        self.cuts_received += len(cuts)
+        return cuts
+
+    def _on_incumbent(self, x, value):
+        with self.lock:
+            self.received.append(np.array(x, np.float64))
+
+    def _on_cuts(self, cuts):
+        if not cuts:
+            return
+        with self.lock:
+            if len(self.received_cuts) < 2048:
+                self.received_cuts.extend(cuts)
+
+    def _on_tick(self, search):
+        pb = search.proven_bound(feeds=False)
+        if search.unresolved_nodes > 0:
+            pb = min(pb, search.unresolved_floor)
+        with self.lock:
+            if np.isfinite(pb) and pb > self.dual_bound:
+                self.dual_bound = float(pb)
+            self.nodes = int(search.nodes)
+            self.leaves = int(search.lean_stats.get("leaves", 0))
+
+    def bound(self):
+        """Proven dual lower bound so far (min form, without offset);
+        ``-inf`` once distrusted."""
+        with self.lock:
+            return -np.inf if self.contradiction else self.dual_bound
+
+    def start(self):
+        def run():
+            try:
+                cpu = jax.devices("cpu")[0]
+                with jax.default_device(cpu):
+                    now = time.time()
+                    dl = None if self.time_limit is None else now + self.time_limit
+                    kw = dict(self.base_settings)
+                    kw.update(
+                        mip_rel_gap=self.rel_gap,
+                        mip_abs_gap=self.abs_gap,
+                        max_nodes=None,
+                        deadline=dl,
+                        start=now,
+                        tree="lean",
+                        lean_threads=self.threads,
+                        lean_cuts=self.lean_cuts,
+                        tree_cut_every=self.tree_cut_every,
+                        tree_cut_async=True,
+                        incumbent_queue=self.inc_in,
+                        cut_queue=self.cut_in,
+                        cuts=False,
+                        feasibility_jump=False,
+                        round_repair=False,
+                        feasibility_pump=False,
+                        bulk_rounding=False,
+                        parallel_rounding=False,
+                        rins_seconds=0,
+                        rens_seconds=0,
+                        parallel_heuristics=False,
+                        gpu_jump=False,
+                        symmetry=False,
+                        restarts=0,
+                        cutoff_probing=False,
+                        exact_root_candidates=0,
+                        exact_nodes=0,
+                        objective_levels=False,
+                        feed_highs=False,
+                        feed_scip=False,
+                        feed_lean=False,
+                        park_tree=False,
+                        disable_jaddle_lb=False,
+                        lns_library=None,
+                        cut_library=None,
+                        node_policy=None,
+                        near_integral_tolerance=0,
+                        checkpoint=None,
+                        resume_from=None,
+                        status=None,
+                        node_queue=None,
+                        settings_queue=None,
+                        incumbent_callback=None,
+                        interrupt=None,
+                        device=cpu,
+                        verbose=False,
+                    )
+                    kw.update(self.extra_options)
+                    search = _BranchAndBound(self.mip, **kw)
+                    search._lean_feed_bridge = self
+                    self.search = search
+                    if self.cancelled:
+                        search.request_interrupt()
+                        self.status = "Interrupted"
+                        return
+                    search.start = time.time()
+                    search.deadline = (
+                        None
+                        if self.time_limit is None
+                        else search.start + self.time_limit
+                    )
+                    # Pure-CPU root initialization (zero PDHG / zero GPU):
+                    lower = np.array(self.mip.lower, np.float64)
+                    upper = np.array(self.mip.upper, np.float64)
+                    if search.propagator is not None:
+                        lower, upper, inf = search.propagator(
+                            lower, upper, max_passes=20
+                        )
+                        if inf:
+                            self.status = "Infeasible"
+                            return
+                    search.root_lower, search.root_upper = lower, upper
+                    root = _Node(-np.inf, 0, None, None, None, proven=-np.inf)
+                    search.push(root)
+                    search.active_bound = search.active_proven = np.inf
+                    search.tree_started = True
+                    st = search._lean_tree()
+                    self._on_tick(search)
+                    with self.lock:
+                        self.lean_stats = dict(search.lean_stats)
+                        self.nodes = int(search.nodes)
+                        self.leaves = int(search.lean_stats.get("leaves", 0))
+                    if st == "optimal" and search.unresolved_nodes == 0:
+                        if search.incumbent is not None:
+                            pb = search.proven_bound(feeds=False)
+                            with self.lock:
+                                if np.isfinite(pb):
+                                    self.dual_bound = max(self.dual_bound, float(pb))
+                                self.dual_bound = max(
+                                    self.dual_bound, float(search.incumbent[0])
+                                )
+                            self.status = "Optimal"
+                        else:
+                            self.status = "Infeasible"
+                    elif st == "interrupted":
+                        self.status = "Interrupted"
+                    elif st == "time_limit":
+                        self.status = "TimeLimit"
+                    else:
+                        self.status = str(st)
+            except Exception as error:
+                self.status = f"error: {error}"
+
+        self.thread = threading.Thread(
+            target=run, name="jaddle-lean-feed", daemon=True
+        )
+        self.thread.start()
+
+    def done(self):
+        return self.thread is not None and not self.thread.is_alive()
+
+    def infeasible(self):
+        return self.done() and self.status == "Infeasible"
+
+    def optimal(self):
+        return self.done() and self.status == "Optimal"
+
+    def distrust(self, reason):
+        with self.lock:
+            self.contradiction = reason
+            self.dual_bound = -np.inf
+
+    def cancel(self):
+        self.cancelled = True
+        s = self.search
+        if s is not None:
+            s.request_interrupt()
+
+    def join(self, timeout=10.0):
+        if self.thread is not None:
+            self.thread.join(timeout)
+
+    def stats(self):
+        return {
+            "status": self.status,
+            "bound": self.mip.sign * (self.bound() + self.mip.offset),
+            "nodes": self.nodes,
+            "leaves": self.leaves,
+            "threads": self.threads,
+            "solutions_fed": self.solutions_fed,
+            "solutions_received": self.solutions_received,
+            "cuts_fed": self.cuts_fed,
+            "cuts_received": self.cuts_received,
+            "contradiction": self.contradiction,
+            "lean_tree": dict(self.lean_stats) if self.lean_stats else None,
+        }
+
+
 # ``gpu_jump``: the share of the device's free memory the chains may take,
 # and how long the lane's thread sleeps between checks of a running launch.
 _GPU_JUMP_MEMORY_SHARE = 0.25
@@ -10203,6 +10519,7 @@ _LOG_SOURCES = (
     ("Q", "Presolved restart"),
     ("M", "HiGHS MIP feed"),
     ("m", "SCIP MIP feed"),
+    ("r", "Lean tree feed"),
     ("W", "GPU feasibility jump"),
     ("A", "User incumbent"),
     ("1", "1-opt"),
@@ -10224,7 +10541,11 @@ def _log_legend(sources, width=80):
             line = "    "
         line += " " + entry
     lines.append(line)
-    marks = [("M", "h => HiGHS's (feed_highs)"), ("m", "s => SCIP's (feed_scip)")]
+    marks = [
+        ("M", "h => HiGHS's (feed_highs)"),
+        ("m", "s => SCIP's (feed_scip)"),
+        ("r", "n => Lean's (feed_lean)"),
+    ]
     held = [text for mark, text in marks if mark in sources]
     if held:
         lines.append("BestBound: j => Jaddle's; " + "; ".join(held))
@@ -10363,6 +10684,152 @@ class _PackedWarm:
             for leaf in self.leaves
         ]
         return jax.tree.unflatten(self.treedef, leaves), self.opt_state
+
+
+class _WarmSlab:
+    """Contiguous growable host slab of batched PDHG warm starts in
+    ``node_dtype`` (typically float32). Eliminates per-node ``_pack_leaf``
+    allocations and ``jax.tree.map(np.stack, ...)`` overhead on GPU batches.
+    Slots are automatically recycled when the last ``_SlabWarm`` referencing a
+    slot is garbage-collected."""
+
+    __slots__ = ("primal", "dual_ineq", "dual_eq", "opt_k", "opt_eta", "dtype", "used", "cap", "free")
+
+    def __init__(self, n, m_ineq, m_eq, dtype=np.float32, initial=1024):
+        self.dtype = np.dtype(dtype)
+        self.cap = max(int(initial), 64)
+        self.primal = np.empty((self.cap, n), dtype=self.dtype)
+        self.dual_ineq = np.empty((self.cap, m_ineq), dtype=self.dtype)
+        self.dual_eq = np.empty((self.cap, m_eq), dtype=self.dtype)
+        self.opt_k = np.empty(self.cap, dtype=np.float64)
+        self.opt_eta = np.empty(self.cap, dtype=np.float64)
+        self.used = 0
+        self.free = []
+
+    def _grow(self, need):
+        new_cap = self.cap
+        while new_cap < need:
+            new_cap *= 2
+        for attr in ("primal", "dual_ineq", "dual_eq", "opt_k", "opt_eta"):
+            old = getattr(self, attr)
+            new_shape = (new_cap,) + old.shape[1:]
+            arr = np.empty(new_shape, dtype=old.dtype)
+            arr[: self.used] = old[: self.used]
+            setattr(self, attr, arr)
+        self.cap = new_cap
+
+    def alloc_batch(self, count):
+        """Allocate ``count`` slot indices, reusing freed slots first."""
+        n_free = len(self.free)
+        if n_free >= count:
+            ids = self.free[n_free - count :]
+            del self.free[n_free - count :]
+            return np.asarray(ids, dtype=np.intp)
+        take_free = self.free[:]
+        self.free.clear()
+        rem = count - len(take_free)
+        if self.used + rem > self.cap:
+            self._grow(self.used + rem)
+        start = self.used
+        self.used += rem
+        if take_free:
+            return np.concatenate(
+                [np.asarray(take_free, dtype=np.intp), np.arange(start, start + rem, dtype=np.intp)]
+            )
+        return np.arange(start, start + rem, dtype=np.intp)
+
+    def store_batch(self, primal, dual_ineq, dual_eq, opt_k, opt_eta, count):
+        """Copy ``count`` batch warm starts into the slab in one vectorized
+        write and return a list of ``_SlabWarm`` handles."""
+        ids = self.alloc_batch(count)
+        dt = self.dtype
+        p = np.asarray(primal[:count])
+        di = np.asarray(dual_ineq[:count])
+        de = np.asarray(dual_eq[:count])
+        if p.dtype != dt:
+            p = p.astype(dt, copy=False)
+        if di.dtype != dt:
+            di = di.astype(dt, copy=False)
+        if de.dtype != dt:
+            de = de.astype(dt, copy=False)
+        self.primal[ids] = p
+        self.dual_ineq[ids] = di
+        self.dual_eq[ids] = de
+        self.opt_k[ids] = np.asarray(opt_k[:count], dtype=np.float64)
+        self.opt_eta[ids] = np.asarray(opt_eta[:count], dtype=np.float64)
+        return [_SlabWarm(self, int(slot)) for slot in ids.tolist()]
+
+    def gather(self, slots, pad_to, wide_dtype):
+        """Gather ``slots`` (padded to ``pad_to`` with the last slot) as a
+        batched ``SaddleState`` + ``(k, eta)`` tuple ready for ``node_batch``."""
+        if len(slots) < pad_to:
+            slots = list(slots) + [slots[-1]] * (pad_to - len(slots))
+        idx = np.asarray(slots, dtype=np.intp)
+        sol = SaddleState(
+            primal=jnp.asarray(self.primal[idx]),
+            dual_ineq=jnp.asarray(self.dual_ineq[idx]),
+            dual_eq=jnp.asarray(self.dual_eq[idx]),
+        )
+        steps = (
+            jnp.asarray(self.opt_k[idx], wide_dtype),
+            jnp.asarray(self.opt_eta[idx], wide_dtype),
+        )
+        return sol, steps
+
+
+class _SlabWarm(_PackedWarm):
+    """A ``_PackedWarm`` backed by one row of a ``_WarmSlab``. Shared across
+    sibling children with zero copies and zero ``_pack_leaf`` overhead."""
+
+    __slots__ = ("slab", "slot")
+
+    def __init__(self, slab, slot):
+        self.slab = slab
+        self.slot = slot
+
+    def __del__(self):
+        slab = getattr(self, "slab", None)
+        if slab is not None:
+            slab.free.append(self.slot)
+
+    def __reduce__(self):
+        # Pickle as a standard standalone _PackedWarm for checkpoints.
+        return (_PackedWarm, (self.unpack(),))
+
+    def has_solution(self):
+        return True
+
+    def nbytes(self):
+        s = self.slab
+        return (
+            s.primal.shape[1] + s.dual_ineq.shape[1] + s.dual_eq.shape[1]
+        ) * s.dtype.itemsize
+
+    def blank(self):
+        s = self.slab
+        dt = s.dtype
+        out = object.__new__(_PackedWarm)
+        _, opt = self.unpack()
+        out.treedef = jax.tree.structure(
+            SaddleState(primal=0, dual_ineq=0, dual_eq=0)
+        )
+        out.opt_state = opt
+        out.solution = None
+        out.leaves = [
+            _SparseLeaf((s.primal.shape[1],), dt, np.zeros(0, np.int32), np.zeros(0, dt)),
+            _SparseLeaf((s.dual_ineq.shape[1],), dt, np.zeros(0, np.int32), np.zeros(0, dt)),
+            _SparseLeaf((s.dual_eq.shape[1],), dt, np.zeros(0, np.int32), np.zeros(0, dt)),
+        ]
+        return out
+
+    def unpack(self):
+        s, i = self.slab, self.slot
+        sol = SaddleState(
+            primal=s.primal[i],
+            dual_ineq=s.dual_ineq[i],
+            dual_eq=s.dual_eq[i],
+        )
+        return sol, (s.opt_k[i], s.opt_eta[i])
 
 
 # The last warm start packed, as ``(warm, packed)``: a node's two children
@@ -12706,7 +13173,7 @@ _JOB_SOURCES = {"jump": "J", "jumprestart": "J", "fixprop": "P"}
 # variable or row and per nonzero, and children-kernel bytes per padded
 # nonzero.
 _AUTO_BATCH_CPU = 32
-_AUTO_BATCH_ACCELERATOR = 128
+_AUTO_BATCH_ACCELERATOR = 256
 _AUTO_BATCH_MEMORY_SHARE = 0.75
 _AUTO_BATCH_LP_WORDS = (16, 4)
 _AUTO_BATCH_CHILD_BYTES = 64
@@ -13304,6 +13771,10 @@ class _BranchAndBound:
         highs_feed_options=None,
         feed_scip=False,
         scip_feed_options=None,
+        feed_lean=False,
+        feed_lean_threads=None,
+        feed_lean_cuts=True,
+        feed_lean_options=None,
         highs_feed_log=None,
         scip_feed_log=None,
         park_tree=False,
@@ -13347,14 +13818,21 @@ class _BranchAndBound:
         # (``park_tree``, ``disable_jaddle_lb``).
         self.feed_highs = bool(feed_highs) and interrupt is None
         self.feed_scip = bool(feed_scip) and interrupt is None
-        self.outside_feed = self.feed_highs or self.feed_scip
+        self.feed_lean = bool(feed_lean) and interrupt is None and tree != "lean"
+        self.outside_feed = self.feed_highs or self.feed_scip or self.feed_lean
         self.highs_feed_options = highs_feed_options
         self.scip_feed_options = scip_feed_options
+        self.feed_lean_options = dict(feed_lean_options or {})
+        if feed_lean_threads is not None:
+            self.feed_lean_options["threads"] = feed_lean_threads
+        self.feed_lean_options.setdefault("lean_cuts", bool(feed_lean_cuts))
         # Files for the feeds' own logs (COGNITO's HiGHS and SCIP panels).
         self.highs_feed_log = highs_feed_log
         self.scip_feed_log = scip_feed_log
         self.highs_feed = None
         self.scip_feed = None
+        self.lean_feed = None
+        self._lean_feed_bridge = None
         self.highs_closed = False
         # The tree parks while HiGHS's bound leads (``park_tree``,
         # ``tree_parked``); ``park_events`` has ``(seconds, "park" or
@@ -14550,6 +15028,8 @@ class _BranchAndBound:
         # terms and, when launched, its strong branching's ``pending``.
         self.prelaunched = {}
         self.prepolished = {}
+        self._batch_eval = {}
+        self._warm_slab = None
         self.pending_children = None  # its children, on the device
         self.deferred_roundings = []
         self.batched_children = 0
@@ -14905,7 +15385,7 @@ class _BranchAndBound:
         )
 
 
-    def pool_cuts(self, cuts):
+    def pool_cuts(self, cuts, from_lean=False):
         """Put root, tree and node cuts (``(family, idx, coef, rhs)``) into
         the global cut pool (``cut_pool``), so the tree can take them
         back once violated. Each was separated over the root box, which only
@@ -14915,6 +15395,8 @@ class _BranchAndBound:
         if cuts:
             with self._shared_lock:
                 self.cut_pool.add(cuts)
+            if not from_lean and self.lean_feed is not None:
+                self.lean_feed.offer_cuts(cuts)
 
     def archive_cuts(self, cuts):
         """Keep ``cuts`` (``(family, idx, coef, rhs)``) for propagation
@@ -15063,8 +15545,12 @@ class _BranchAndBound:
     @property
     def feeds(self):
         """The outside solvers running alongside (``feed_highs``,
-        ``feed_scip``), HiGHS first."""
-        return [feed for feed in (self.highs_feed, self.scip_feed) if feed is not None]
+        ``feed_scip``, ``feed_lean``), HiGHS first."""
+        return [
+            feed
+            for feed in (self.highs_feed, self.scip_feed, self.lean_feed)
+            if feed is not None
+        ]
 
     def highs_feed_closed(self):
         """Whether an outside solver (``feed_highs``, ``feed_scip``) has
@@ -15096,7 +15582,7 @@ class _BranchAndBound:
 
     def start_highs_feed(self):
         """Start the outside solvers asked for (``feed_highs``,
-        ``feed_scip``) alongside the search."""
+        ``feed_scip``, ``feed_lean``) alongside the search."""
         if self.feed_highs:
             self.highs_feed = self.start_feed(
                 _HighsFeed, self.highs_feed_options, self.highs_feed_log
@@ -15105,6 +15591,10 @@ class _BranchAndBound:
             self.scip_feed = self.start_feed(
                 _ScipFeed, self.scip_feed_options, self.scip_feed_log
             )
+        if self.feed_lean:
+            lean_opts = dict(self.feed_lean_options)
+            lean_opts["_base_settings"] = self.settings
+            self.lean_feed = self.start_feed(_LeanFeed, lean_opts, None)
 
     def start_feed(self, kind, options, log_file=None):
         """A started ``kind`` feed, or None if it could not be built."""
@@ -15202,6 +15692,10 @@ class _BranchAndBound:
         for feed in self.feeds:
             for x in feed.poll():
                 self.try_incumbent(x, feed.source, None)
+        if self.lean_feed is not None:
+            lean_cuts = self.lean_feed.poll_cuts()
+            if lean_cuts:
+                self.pool_cuts(lean_cuts, from_lean=True)
         self.collect_cut_queue()
         queue = self.incumbent_queue
         if queue is None:
@@ -17419,6 +17913,8 @@ class _BranchAndBound:
             if source in TREE_SOURCES:
                 self.node_policy.credit_primal(self.incumbent[0] - value)
         self.incumbent = (value, candidate)
+        if self._lean_feed_bridge is not None and source != "A":
+            self._lean_feed_bridge._on_incumbent(candidate, value)
         for feed in self.feeds:
             if source != feed.source:
                 feed.offer(candidate, value)
@@ -18361,6 +18857,9 @@ class _BranchAndBound:
         terms,
         strong=None,
         precomputed=None,
+        est_rest=None,
+        y_dual=None,
+        warm_packed=None,
     ):
         """Split on ``var``. Each child is bounded by the parent's duals
         (``terms``) over its own propagated box, and closed at once when
@@ -18373,7 +18872,7 @@ class _BranchAndBound:
         if not self.is_int[var]:
             self.implied_branchings += 1  # an implied integer (``branch_implied``)
         children = []
-        rest = self.estimate_rest(x, var)
+        rest = self.estimate_rest(x, var) if est_rest is None else est_rest
         for side, down in enumerate((True, False)):
             # The split alone, to count the bounds propagation tightens
             # beyond it (the child's inferences).
@@ -18437,7 +18936,7 @@ class _BranchAndBound:
             if rigorous and np.isfinite(child_bound):
                 child_proven = max(child_proven, self.round_bound(child_bound))
             child_bound = max(self.round_bound(child_bound), bound)
-            child_warm = warm
+            child_warm = warm if warm_packed is None else warm_packed
             if strong is not None:
                 # Its box is inside the strong child's, so that bound holds.
                 child_bound = max(child_bound, strong[down].bound)
@@ -18641,24 +19140,190 @@ class _BranchAndBound:
         return self.repair_terms(result, terms, raw, rigorous, lower, upper)
 
     def prepolish_batch(self, members, boxes, results, requeued):
-        """Run ``DualPolish`` + fused exact bound recompute in parallel across
-        CPU cores for every eligible member in a batch (the Rust kernels
-        release the GIL). Single-node batches stay inline."""
+        """Run Stage 1 of the batched host pass in parallel across CPU cores
+        via ``jaddle._native.batch.eval_batch`` (Lagrangian terms + widened
+        box bound + optional ``DualPolish`` + local reduced-cost tightening
+        and lazy incremental propagation + single-pass hybrid
+        ``branching_scores`` & ``estimate_rest``). Falls back cleanly to the
+        thread-pool ``DualPolish`` path when native batch kernels are absent
+        or ``DualRepair`` is active."""
         self.prepolished = {}
-        polisher = self.dual_polisher if self.dual_polish_live else None
-        if polisher is None or len(members) < 2:
+        self._batch_eval = {}
+        if len(members) < 2:
             return
-        if not self.polish_pays(
+        polisher = self.dual_polisher if self.dual_polish_live else None
+        polish_ok = polisher is not None and self.polish_pays(
             self.dual_polish_stats["closed"],
             self.dual_polish_stats["seconds"],
             self.dual_polish_stats["tried"],
-        ):
-            return
+        )
         cutoff = self.cutoff()
+        proof_cutoff = self.proof_cutoff()
         target = self.node_bound_target()
         target_f = np.inf if target is None else float(target)
         A_T = self.A_T
         rc_tol = self.reduced_cost_tol
+
+        batch_mod = _native_batch()
+        if batch_mod is not None and self.dual_repairer is None:
+            eligible = []
+            for i, (node, result) in enumerate(zip(members, results)):
+                if (
+                    i in requeued
+                    or node.bound >= cutoff
+                    or result.get("stop_reason") == "exact"
+                ):
+                    continue
+                eligible.append((i, node, result))
+            if len(eligible) >= 2:
+                k_el = len(eligible)
+                n = self.mip.num_variables
+                m_ineq = self.m_ineq
+                n_eq = self.mip.n_eq
+                m_tot = n_eq + m_ineq
+                y_all = np.empty((k_el, m_tot), dtype=np.float64)
+                x_all = np.empty((k_el, n), dtype=np.float64)
+                lo_all = np.empty((k_el, n), dtype=np.float64)
+                up_all = np.empty((k_el, n), dtype=np.float64)
+                node_bounds = np.empty(k_el, dtype=np.float64)
+                el_pol = np.zeros(k_el, dtype=bool)
+                el_br = np.zeros(k_el, dtype=bool)
+                can_br_base = (
+                    self.branching != "most_fractional"
+                    and not self.node_refinement_due()
+                    and not self.node_crossover_due()
+                )
+                for idx_e, (i, node, result) in enumerate(eligible):
+                    sol = result["solution"]
+                    if n_eq:
+                        y_all[idx_e, :n_eq] = np.asarray(sol.dual_eq, np.float64)[:n_eq]
+                    if m_ineq:
+                        y_all[idx_e, n_eq:] = np.asarray(sol.dual_ineq, np.float64)[:m_ineq]
+                    x_all[idx_e] = np.asarray(sol.primal, np.float64)
+                    lo_i, up_i = boxes[i]
+                    lo_all[idx_e] = lo_i
+                    up_all[idx_e] = up_i
+                    node_bounds[idx_e] = node.bound
+                    el_pol[idx_e] = polish_ok
+                    is_root = node.depth == 0 and node.branch is None
+                    el_br[idx_e] = (
+                        can_br_base
+                        and not is_root
+                        and not self.strong_branching_on(node)
+                    )
+
+                prop = self.propagator
+                prop_args = (None,) * 10
+                prop_inc = False
+                prop_tol = self.feas_tol
+                if prop is not None and getattr(prop, "vals", None) is not None and prop.vals.size > 0:
+                    if isinstance(prop, CutoffPropagator):
+                        prop._refresh_cutoff()
+                        seeds = np.array([prop.m - 1], dtype=np.int64)
+                    else:
+                        seeds = np.empty(0, dtype=np.int64)
+                    prop.row_major()
+                    prop_inc = bool(
+                        self.incremental_propagation and self.incremental_base_ok(prop)
+                    )
+                    prop_tol = float(prop.tol)
+                    prop_args = (
+                        prop.rows, prop.vals, prop.positive, prop.col_ptr,
+                        prop._row_ptr, prop._row_cols, prop._row_vals,
+                        prop.row_lower, prop.row_upper, seeds,
+                    )
+
+                pol_args = (None,) * 6
+                pol_sweeps = 0
+                pol_sf = 0
+                if polish_ok and polisher is not None:
+                    pol_args = (
+                        polisher.ptr, polisher.idx, polisher.val,
+                        polisher.cptr, polisher.cidx, polisher.margin,
+                    )
+                    pol_sweeps = int(polisher.sweeps)
+                    pol_sf = int(_SIGN_FIX_SWEEPS)
+
+                obj_step = 0.0 if self.objective_step is None else float(self.objective_step)
+                lean_res = (
+                    self.lean_feed.threads
+                    if (self.lean_feed is not None and not self.lean_feed.done())
+                    else 0
+                )
+                n_threads = max(1, min((os.cpu_count() or 1) - lean_res, 8))
+                started = time.perf_counter()
+                out_b = batch_mod.eval_batch(
+                    _f64(self.mip.c),
+                    A_T.indptr, A_T.indices, _f64(A_T.data),
+                    _f64(self.mip.b), int(n_eq), self.is_int,
+                    y_all.ravel(), x_all.ravel(), lo_all.ravel(), up_all.ravel(),
+                    node_bounds, el_pol, el_br,
+                    *pol_args, pol_sweeps, pol_sf, target_f,
+                    *prop_args, prop_inc, prop_tol, float(_ROUND_SLACK),
+                    np.ascontiguousarray(self.pc_sum[0], np.float64),
+                    np.ascontiguousarray(self.pc_sum[1], np.float64),
+                    np.ascontiguousarray(self.pc_count[0], np.float64),
+                    np.ascontiguousarray(self.pc_count[1], np.float64),
+                    np.ascontiguousarray(self.conflict_score, np.float64),
+                    np.ascontiguousarray(self.branch_cutoffs[0], np.float64),
+                    np.ascontiguousarray(self.branch_cutoffs[1], np.float64),
+                    np.ascontiguousarray(self.branch_children[0], np.float64),
+                    np.ascontiguousarray(self.branch_children[1], np.float64),
+                    np.ascontiguousarray(self.inference_sum[0], np.float64),
+                    np.ascontiguousarray(self.inference_sum[1], np.float64),
+                    np.ascontiguousarray(self.inference_count[0], np.float64),
+                    np.ascontiguousarray(self.inference_count[1], np.float64),
+                    self.branch_implied_cols,
+                    float(cutoff), float(proof_cutoff), obj_step,
+                    float(rc_tol), float(self.int_tol),
+                    True, n_threads,
+                )
+                elapsed = time.perf_counter() - started
+                p_tried, p_imp, p_rig, p_closed, p_gain = out_b["polish_stats"]
+                if p_tried:
+                    stats = self.dual_polish_stats
+                    stats["seconds"] += elapsed
+                    stats["tried"] += int(p_tried)
+                    stats["improved"] += int(p_imp)
+                    stats["made_rigorous"] += int(p_rig)
+                    stats["closed"] += int(p_closed)
+                    stats["gain"] += float(p_gain)
+                else:
+                    self.bound_seconds += elapsed
+                self.incremental_propagations += int(out_b["rc_inc_props"])
+
+                constants = out_b["constants"]
+                r_list = out_b["r_list"]
+                raws = out_b["raws"]
+                rigs = out_b["rigorous"]
+                ay_list = out_b["adopted_y"]
+                rc_boxes = out_b["rc_boxes"]
+                rc_infs = out_b["rc_infeasible"]
+                best_vars = out_b["best_var"]
+                est_rests = out_b["est_rest"]
+
+                for idx_e, (i, node, _) in enumerate(eligible):
+                    terms_i = (float(constants[idx_e]), r_list[idx_e])
+                    raw_i = float(raws[idx_e])
+                    rig_i = bool(rigs[idx_e])
+                    ay_i = ay_list[idx_e]
+                    self.prepolished[id(node)] = (terms_i, raw_i, rig_i, ay_i)
+                    lo_orig, up_orig = boxes[i]
+                    rcb = rc_boxes[idx_e]
+                    self._batch_eval[id(node)] = (
+                        proof_cutoff,
+                        lo_orig,
+                        up_orig,
+                        rcb,
+                        bool(rc_infs[idx_e]),
+                        int(best_vars[idx_e]),
+                        float(est_rests[idx_e]),
+                        ay_i if ay_i is not None else y_all[idx_e],
+                    )
+                return
+
+        if not polish_ok:
+            return
         jobs = []
         for i, (node, result) in enumerate(zip(members, results)):
             if (
@@ -19039,7 +19704,22 @@ class _BranchAndBound:
                 self.close(bound, rigorous, node.proven)
                 return
         node_lower = lower
-        lower, upper, infeasible = self.reduced_cost_fix(terms, lower, upper, propagated=True)
+        be = self._batch_eval.get(id(node))
+        be_valid = (
+            be is not None
+            and be[0] == self.proof_cutoff()
+            and lower is be[1]
+            and upper is be[2]
+        )
+        if be_valid:
+            rcb, infeasible = be[3], be[4]
+            if rcb is not None:
+                lower, upper = rcb
+                self.reduced_cost_tightenings += 1
+        else:
+            lower, upper, infeasible = self.reduced_cost_fix(
+                terms, lower, upper, propagated=True
+            )
         if infeasible:
             self.close(
                 max(bound, self.cutoff_bound()),
@@ -19049,41 +19729,26 @@ class _BranchAndBound:
             return
         # Branch on a variable whose LP value is inside the (fixed) box, so
         # both children are new.
-        branchable = fractional & (x > lower) & (x < upper)
-        if branchable.any():
-            candidates = branchable
-        elif lower is not node_lower:  # the fixing tightened the box
-            # Reduced-cost fixing moved every fractional variable's bounds
-            # past the LP point: solve the node again in its smaller box.
-            self.push(
-                _Node(
-                    bound,
-                    node.depth,
-                    self.compress(lower, upper),
-                    warm,
-                    None,
-                    proven=node.proven,
-                )
-            )
-            return
-        else:
-            candidates = fractional
-        root_children = {}
+        est_rest_pre = None
         if (
-            root
-            and self.root_strong_candidates
+            be_valid
+            and be[5] >= 0
+            and not root
+            and pending is None
             and result.get("exact_strong") is None
+            and result.get("stop_reason") != "exact"
+            and not self.strong_branching_on(node)
         ):
-            swept = self.root_sweep(
-                x, candidates, lower, upper, warm, terms, bound, raw, node
-            )
-            if swept is None:  # the sweep closed the root
-                return
-            lower, upper, bound, root_children = swept
-            self.active_bound = bound
-            inside = candidates & (x > lower) & (x < upper)
-            if not inside.any():
-                # The sweep fixed every candidate: solve the root again.
+            var, strong = be[5], None
+            est_rest_pre = be[6]
+            root_children = {}
+        else:
+            branchable = fractional & (x > lower) & (x < upper)
+            if branchable.any():
+                candidates = branchable
+            elif lower is not node_lower:  # the fixing tightened the box
+                # Reduced-cost fixing moved every fractional variable's bounds
+                # past the LP point: solve the node again in its smaller box.
                 self.push(
                     _Node(
                         bound,
@@ -19095,24 +19760,53 @@ class _BranchAndBound:
                     )
                 )
                 return
-            candidates = inside
-        choice = self.choose_branch(
-            node,
-            x,
-            candidates,
-            lower,
-            upper,
-            warm,
-            terms,
-            bound,
-            pending,
-            raw,
-            exact_strong=result.get("exact_strong"),
-            exact=result.get("stop_reason") == "exact",
-        )
-        if choice is None:  # strong branching closed or requeued the node
-            return
-        var, strong, lower, upper, bound = choice
+            else:
+                candidates = fractional
+            root_children = {}
+            if (
+                root
+                and self.root_strong_candidates
+                and result.get("exact_strong") is None
+            ):
+                swept = self.root_sweep(
+                    x, candidates, lower, upper, warm, terms, bound, raw, node
+                )
+                if swept is None:  # the sweep closed the root
+                    return
+                lower, upper, bound, root_children = swept
+                self.active_bound = bound
+                inside = candidates & (x > lower) & (x < upper)
+                if not inside.any():
+                    # The sweep fixed every candidate: solve the root again.
+                    self.push(
+                        _Node(
+                            bound,
+                            node.depth,
+                            self.compress(lower, upper),
+                            warm,
+                            None,
+                            proven=node.proven,
+                        )
+                    )
+                    return
+                candidates = inside
+            choice = self.choose_branch(
+                node,
+                x,
+                candidates,
+                lower,
+                upper,
+                warm,
+                terms,
+                bound,
+                pending,
+                raw,
+                exact_strong=result.get("exact_strong"),
+                exact=result.get("stop_reason") == "exact",
+            )
+            if choice is None:  # strong branching closed or requeued the node
+                return
+            var, strong, lower, upper, bound = choice
         if strong is None and var in root_children:
             # The sweep's children: their bounds and warm starts.
             strong = root_children[var]
@@ -19139,7 +19833,8 @@ class _BranchAndBound:
             # A start for this batch's GPU dives (``gpu_dives``).
             self.dive_starts.append((bound, x, lower, upper, warm))
         if self.deferring:
-            # Batched on the device: split with the batch's other members.
+            # Batched on the device or in parallel Rust CPU threads: split with
+            # the batch's other members.
             self.deferred_branches.append(
                 dict(
                     node=node,
@@ -19150,12 +19845,18 @@ class _BranchAndBound:
                     bound=bound,
                     value=value,
                     warm=warm,
+                    warm_packed=result.get("slab_warm"),
                     terms=terms,
                     strong=strong,
+                    est_rest=est_rest_pre,
+                    y_dual=be[7] if be is not None else None,
                 )
             )
             return
-        self.branch(node, lower, upper, x, var, bound, value, warm, terms, strong)
+        self.branch(
+            node, lower, upper, x, var, bound, value, warm, terms, strong,
+            est_rest=est_rest_pre,
+        )
 
     def try_near_integral(self, x, xi, warm):
         """A node LP point whose integers ``xi`` are all within
@@ -19232,6 +19933,7 @@ class _BranchAndBound:
             "Z": self.use_trivial,
             "M": self.feed_highs,
             "m": self.feed_scip,
+            "r": self.feed_lean,
             "W": self.gpu_jump,
             "A": self.incumbent_queue is not None,
         }
@@ -19415,10 +20117,16 @@ class _BranchAndBound:
         for bound, kind, node in self._bound_sources():
             if bound < value:
                 value, source, holder = bound, kind, node
+        fh = self.floor_holder()
+        fh_name = (
+            "scip"
+            if fh is self.scip_feed is not None
+            else ("lean" if fh is self.lean_feed is not None else "highs")
+        )
         for floor, kind in (
             (self.proven_floor, "restart_floor"),
             (self.level_floor(), "objective_levels"),
-            (self.highs_floor(), "scip" if self.floor_holder() is self.scip_feed is not None else "highs"),
+            (self.highs_floor(), fh_name),
         ):
             if floor > value:
                 value, source, holder = floor, kind, None
@@ -19868,6 +20576,7 @@ class _BranchAndBound:
             "nodes": self.nodes,
             "highs_feed": None if self.highs_feed is None else self.highs_feed.stats(),
             "scip_feed": None if self.scip_feed is None else self.scip_feed.stats(),
+            "lean_feed": None if self.lean_feed is None else self.lean_feed.stats(),
             "gpu_jump": self.gpu_jump_stats() if self.gpu_jump else None,
             "tree_parked": {
                 "seconds": self.parked_total(),
@@ -24763,6 +25472,7 @@ class _BranchAndBound:
         if max_epochs is None:
             max_epochs = self.node_max_epochs
         if self._node_batch_settings is None:
+            _ensure_xla_cache()
             accepted = _batched_node_lp_keys()
             # Node LPs: ``lp_options`` (what solve_many takes), then the
             # node layer (``node_lp_tolerance``, ``node_lp_options``).
@@ -24775,6 +25485,11 @@ class _BranchAndBound:
         if self.node_bound_stop:
             target = self.node_bound_target()
             target = np.inf if target is None else float(target)
+        extra_done = {}
+        if "batch_done_fraction" not in self._node_batch_settings:
+            extra_done["batch_done_fraction"] = (
+                0.85 if (self.batch_size >= 32 and self.batch_epochs > 1) else 1.0
+            )
         with self.node_settings():
             out = jl.solve_many(
                 self.node_mip_lp if lp is None else lp,
@@ -24784,6 +25499,7 @@ class _BranchAndBound:
                 initial_opt_states=steps,
                 max_epochs=max_epochs,
                 bound_target=target,
+                **extra_done,
                 **self._node_batch_settings,
             )
         core = jl.SolveCoreResult(
@@ -24798,7 +25514,7 @@ class _BranchAndBound:
             self.launch_batch(boxes, solutions, opt_states, max_epochs, size)
         )
 
-    def launch_batch(self, boxes, solutions, opt_states, max_epochs, size):
+    def launch_batch(self, boxes, solutions, opt_states, max_epochs, size, slab_slots=None):
         """Dispatch the node LPs of ``boxes`` to the device without waiting
         (``read_batch`` reads them back): one vmapped call, each warm-started
         from its solution, padded to ``size`` members with copies of the
@@ -24808,41 +25524,45 @@ class _BranchAndBound:
         ``(k, eta)`` of its ``opt_states`` entry (a member without one takes
         another's: they share the LP), so a child does not re-learn its
         parent's. Returns a handle for ``read_batch``."""
-        count = len(opt_states)
-        pad = size - len(boxes)
+        count = len(boxes)
+        pad = size - count
         boxes = list(boxes) + [boxes[-1]] * pad
-        solutions = list(solutions) + [solutions[-1]] * pad
-        steps = [_step_sizes(state) for state in opt_states]
-        known = [step for step in steps if step is not None]
-        if known:
-            steps = [known[0] if step is None else step for step in steps]
-            steps += [steps[-1]] * pad
         lp_lower = np.stack([self.lp_lower(lo) for lo, _ in boxes])
         lp_upper = np.stack([self.lp_upper(up) for _, up in boxes])
         with self.node_settings():
-            # Root and node points may differ in precision (``node_precision``).
-            # The members' points are host arrays (each batch is read back
-            # whole), so they are stacked and cast on the host and sent in one
-            # transfer per leaf: casting and sending them member by member
-            # took half of ``solve_batch`` with batches of 128 (ns1830653).
-            node_dtype = np.dtype(self.node_dtype)
-
-            def stack(*leaves):
-                block = np.stack([np.asarray(leaf) for leaf in leaves])
-                if np.issubdtype(block.dtype, np.floating) and block.dtype != node_dtype:
-                    block = block.astype(node_dtype)
-                return jnp.asarray(block)
-
-            warm_starts = jax.tree.map(stack, *solutions)
             dtype = _wide(self.node_dtype)
-            steps = (
-                tuple(
-                    jnp.asarray(np.array([step[j] for step in steps]), dtype)
-                    for j in (0, 1)
+            if slab_slots is not None:
+                slab, slots = slab_slots
+                warm_starts, steps = slab.gather(slots, size, dtype)
+            else:
+                solutions = list(solutions) + [solutions[-1]] * pad
+                steps = [_step_sizes(state) for state in opt_states]
+                known = [step for step in steps if step is not None]
+                if known:
+                    steps = [known[0] if step is None else step for step in steps]
+                    steps += [steps[-1]] * pad
+                # Root and node points may differ in precision (``node_precision``).
+                # The members' points are host arrays (each batch is read back
+                # whole), so they are stacked and cast on the host and sent in one
+                # transfer per leaf: casting and sending them member by member
+                # took half of ``solve_batch`` with batches of 128 (ns1830653).
+                node_dtype = np.dtype(self.node_dtype)
+
+                def stack(*leaves):
+                    block = np.stack([np.asarray(leaf) for leaf in leaves])
+                    if np.issubdtype(block.dtype, np.floating) and block.dtype != node_dtype:
+                        block = block.astype(node_dtype)
+                    return jnp.asarray(block)
+
+                warm_starts = jax.tree.map(stack, *solutions)
+                steps = (
+                    tuple(
+                        jnp.asarray(np.array([step[j] for step in steps]), dtype)
+                        for j in (0, 1)
+                    )
+                    if known
+                    else None
                 )
-                if known
-                else None
-            )
         if self.pipeline_batches:
             # XLA drives a data-dependent while loop (the epochs) from the
             # host on a GPU, so the call only returns once the LPs are done:
@@ -24944,20 +25664,52 @@ class _BranchAndBound:
         converged = np.asarray(out.converged)
         stop_code = np.asarray(out.stop_code)
         epochs = np.asarray(out.epochs)
-        return [
-            {
-                "solution": jax.tree.map(lambda leaf: leaf[i], out.solution),
-                "converged": bool(converged[i]),
-                "stop_reason": {
-                    1: "certificate",
-                    2: "primal_stall",
-                    4: "bound_target",
-                }.get(int(stop_code[i]), "max_epochs"),
-                "epochs": int(epochs[i]),
-                "opt_state": (steps[0][i], steps[1][i]),
-            }
-            for i in range(count)
-        ]
+        # Store batch warm starts into a contiguous _WarmSlab in one vectorized
+        # copy so children share slab rows with zero _pack_leaf overhead.
+        sol = out.solution
+        p_arr = np.asarray(sol.primal)
+        di_arr = np.asarray(sol.dual_ineq)
+        de_arr = np.asarray(sol.dual_eq)
+        slab_warms = None
+        if count > 0 and p_arr.ndim == 2 and di_arr.ndim == 2 and de_arr.ndim == 2:
+            slab = self._warm_slab
+            want_dt = np.dtype(self.node_dtype)
+            if (
+                slab is None
+                or slab.primal.shape[1] != p_arr.shape[1]
+                or slab.dual_ineq.shape[1] != di_arr.shape[1]
+                or slab.dual_eq.shape[1] != de_arr.shape[1]
+                or slab.dtype != want_dt
+            ):
+                slab = self._warm_slab = _WarmSlab(
+                    p_arr.shape[1], di_arr.shape[1], de_arr.shape[1], dtype=want_dt
+                )
+            slab_warms = slab.store_batch(
+                p_arr, di_arr, de_arr, steps[0], steps[1], count
+            )
+        out_list = []
+        for i in range(count):
+            sw = None if slab_warms is None else slab_warms[i]
+            if sw is not None:
+                s_obj, opt_obj = sw.unpack()
+            else:
+                s_obj = jax.tree.map(lambda leaf: leaf[i], sol)
+                opt_obj = (steps[0][i], steps[1][i])
+            out_list.append(
+                {
+                    "solution": s_obj,
+                    "converged": bool(converged[i]),
+                    "stop_reason": {
+                        1: "certificate",
+                        2: "primal_stall",
+                        4: "bound_target",
+                    }.get(int(stop_code[i]), "max_epochs"),
+                    "epochs": int(epochs[i]),
+                    "opt_state": opt_obj,
+                    "slab_warm": sw,
+                }
+            )
+        return out_list
 
     def batch_step(self):
         """Solve up to ``batch_size`` open nodes in one batched device call,
@@ -25851,14 +26603,52 @@ class _BranchAndBound:
             self.return_estimate()
         if not members:
             return None
-        warms = [self.fit_warm(node) for node in members]
-        handle = self.launch_batch(
-            boxes,
-            [warm[0] for warm in warms],
-            [warm[1] for warm in warms],
-            min(self.batch_epochs, self.node_max_epochs),
-            self.batch_size,
+        # 2-bucket batch sizing: avoid padding small early batches up to
+        # 128/256/512 while keeping at most 2 compiled XLA shapes.
+        pad_size = (
+            32
+            if self.batch_size >= 64 and len(members) <= 32
+            else self.batch_size
         )
+        # Fast contiguous _WarmSlab gather when every member sits in the
+        # active slab with up-to-date cut slots (zero unpack/stack overhead).
+        slab = self._warm_slab
+        slab_slots = None
+        if slab is not None and len(members) > 0:
+            cv = self.cut_version
+            slots = []
+            all_ok = True
+            for node in members:
+                pw = node._warm
+                if (
+                    isinstance(pw, _SlabWarm)
+                    and pw.slab is slab
+                    and (node.cut_version is None or node.cut_version >= cv)
+                ):
+                    slots.append(pw.slot)
+                else:
+                    all_ok = False
+                    break
+            if all_ok:
+                slab_slots = (slab, slots)
+        if slab_slots is not None:
+            handle = self.launch_batch(
+                boxes,
+                None,
+                None,
+                min(self.batch_epochs, self.node_max_epochs),
+                pad_size,
+                slab_slots=slab_slots,
+            )
+        else:
+            warms = [self.fit_warm(node) for node in members]
+            handle = self.launch_batch(
+                boxes,
+                [warm[0] for warm in warms],
+                [warm[1] for warm in warms],
+                min(self.batch_epochs, self.node_max_epochs),
+                pad_size,
+            )
         self.batches += 1
         return dict(
             members=members,
@@ -25904,9 +26694,10 @@ class _BranchAndBound:
                     proven=max(node.proven, self.cutoff_bound()),
                 )
                 continue
-            box = self.prune_by_conflicts(node, *box)
-            if box is None:
-                continue
+            if self.conflicts is not None and len(self.conflicts):
+                box = self.prune_by_conflicts(node, *box)
+                if box is None:
+                    continue
             if node.exact_known and self.exact_lane is not None:
                 # Solved already by the lane's strong branching.
                 self.evaluate_known(node, box)
@@ -25951,7 +26742,7 @@ class _BranchAndBound:
         results, requeued = self.after_node_solves(members, boxes, results)
         self.prepolish_batch(members, boxes, results, requeued)
         self.prelaunch_strong(members, boxes, results, requeued)
-        self.deferring = self.batch_on_device()
+        self.deferring = self.batch_children_native() or self.batch_on_device()
         self.eval_band = batch.get("band")
         try:
             for i, (node, result) in enumerate(zip(members, results)):
@@ -25987,6 +26778,7 @@ class _BranchAndBound:
         finally:
             self.prelaunched = {}
             self.prepolished = {}
+            self._batch_eval = {}
             self.deferring = False
             self.eval_band = None
             self.batch_waiting = []
@@ -26041,6 +26833,16 @@ class _BranchAndBound:
 
         return auto_batch_size(
             n, m + cut_rows, nnz + cut_nnz, free, itemsize, kernel_nnz, children
+        )
+
+    def batch_children_native(self):
+        """Whether batched search splits and propagates its members in parallel
+        across CPU cores via ``jaddle._native.batch.process_children_batch``
+        (leaving the GPU 100% dedicated to batched PDHG LPs)."""
+        return (
+            self.batch_size >= 2
+            and self.children_backend != "jax"
+            and _native_batch() is not None
         )
 
     def batch_on_device(self):
@@ -26116,10 +26918,16 @@ class _BranchAndBound:
 
     def launch_branches(self):
         """Dispatch the children of the batch's deferred nodes
-        (``deferred_branches``) to the device without waiting. Returns the
-        handle for ``finish_branches`` (``None`` with nothing deferred)."""
+        (``deferred_branches``). When ``batch_children_native()`` is on,
+        processes all ``2K`` children immediately in parallel across CPU cores
+        via ``jaddle._native.batch.process_children_batch`` (overlapping with
+        the next GPU PDHG batch without touching the GPU thread) and returns
+        ``None``. Otherwise dispatches ``_ChildKernels`` to the device."""
         pending, self.deferred_branches = self.deferred_branches, []
         if not pending:
+            return None
+        if self.batch_children_native():
+            self.finish_branches_native(pending)
             return None
         kernels = self.child_kernels()
         size, n = kernels.size, self.mip.num_variables
@@ -26150,6 +26958,275 @@ class _BranchAndBound:
         else:
             out = kernels.launch(lower, upper, var, xv, r, constant)
         return {"items": pending, "out": out}
+
+    def finish_branches_native(self, pending):
+        """Parallel CPU Rust child stage (``process_children_batch``): splits,
+        propagates rows and conflicts, computes widened child bounds, runs
+        optional parallel ``DualPolish``, and compresses boxes for all ``2K``
+        children of ``pending`` in one GIL-released Rust call."""
+        started = time.perf_counter()
+        batch_mod = _native_batch()
+        k = len(pending)
+        n = self.mip.num_variables
+        n_eq = self.mip.n_eq
+        m_ineq = self.m_ineq
+        m_tot = n_eq + m_ineq
+        A_T = self.A_T
+
+        lo_all = np.empty((k, n), dtype=np.float64)
+        up_all = np.empty((k, n), dtype=np.float64)
+        vars_arr = np.empty(k, dtype=np.int64)
+        xv_arr = np.empty(k, dtype=np.float64)
+        pb_arr = np.empty(k, dtype=np.float64)
+        const_arr = np.empty(k, dtype=np.float64)
+        r_all = np.empty((k, n), dtype=np.float64)
+
+        do_cpol = self.child_polish_due(-np.inf, -np.inf)
+        y_all = np.empty((k, m_tot), dtype=np.float64) if do_cpol else None
+        for i, item in enumerate(pending):
+            lo_all[i] = item["lower"]
+            up_all[i] = item["upper"]
+            v = int(item["var"])
+            vars_arr[i] = v
+            xv_arr[i] = float(item["x"][v])
+            pb_arr[i] = float(item["bound"])
+            const_arr[i] = float(item["terms"][0])
+            r_all[i] = item["terms"][1]
+            if y_all is not None:
+                yd = item.get("y_dual")
+                if yd is not None and yd.size == m_tot:
+                    y_all[i] = yd
+                elif item["warm"] is not None and item["warm"][0] is not None:
+                    y_all[i] = self.duals(item["warm"][0], m_ineq)
+                else:
+                    y_all[i] = 0.0
+
+        prop = self.propagator
+        prop_args = (None,) * 10
+        prop_inc = False
+        prop_tol = float(self.feas_tol)
+        if prop is not None and getattr(prop, "vals", None) is not None and prop.vals.size > 0:
+            if isinstance(prop, CutoffPropagator):
+                prop._refresh_cutoff()
+                seeds = np.array([prop.m - 1], dtype=np.int64)
+            else:
+                seeds = np.empty(0, dtype=np.int64)
+            prop.row_major()
+            prop_inc = bool(
+                self.incremental_propagation and self.incremental_base_ok(prop)
+            )
+            prop_tol = float(prop.tol)
+            prop_args = (
+                prop.rows, prop.vals, prop.positive, prop.col_ptr,
+                prop._row_ptr, prop._row_cols, prop._row_vals,
+                prop.row_lower, prop.row_upper, seeds,
+            )
+
+        conf_args = (None,) * 6
+        conf_tol = float(self.feas_tol)
+        if self.conflicts is not None:
+            self.collect_nogoods()
+            if len(self.conflicts):
+                self.conflicts.set_cutoff(self.proof_cutoff())
+                cprop, _ = self.conflicts.propagator_snapshot()
+                if cprop is not None and cprop.vals.size > 0:
+                    conf_tol = float(cprop.tol)
+                    conf_args = (
+                        cprop.rows, cprop.vals, cprop.positive, cprop.col_ptr,
+                        cprop.row_lower, cprop.row_upper,
+                    )
+
+        pol_args = (None,) * 6
+        cpol_sweeps = 0
+        cpol_sf = 0
+        target = self.node_bound_target()
+        target_f = np.inf if target is None else float(target)
+        polisher = self.dual_polisher if do_cpol else None
+        if polisher is not None:
+            pol_args = (
+                polisher.ptr, polisher.idx, polisher.val,
+                polisher.cptr, polisher.cidx, polisher.margin,
+            )
+            cpol_sweeps = int(self.child_polish_sweeps)
+            cpol_sf = int(_SIGN_FIX_SWEEPS)
+
+        cutoff = float(self.cutoff())
+        obj_step = 0.0 if self.objective_step is None else float(self.objective_step)
+        lean_res = (
+            self.lean_feed.threads
+            if (self.lean_feed is not None and not self.lean_feed.done())
+            else 0
+        )
+        n_threads = max(1, min((os.cpu_count() or 1) - lean_res, 8))
+        t_cpol = time.perf_counter()
+        out = batch_mod.process_children_batch(
+            _f64(self.mip.c),
+            A_T.indptr, A_T.indices, _f64(A_T.data),
+            _f64(self.mip.b), int(n_eq), self.is_int,
+            self.root_lower, self.root_upper,
+            lo_all.ravel(), up_all.ravel(), vars_arr, xv_arr, pb_arr, const_arr,
+            r_all.ravel(), None if y_all is None else y_all.ravel(),
+            *prop_args, prop_inc, prop_tol, float(_ROUND_SLACK),
+            *conf_args, conf_tol,
+            *pol_args, cpol_sweeps, cpol_sf, target_f, bool(do_cpol),
+            cutoff, obj_step, float(self.reduced_cost_tol),
+            self.conflicts is not None, n_threads,
+        )
+        rust_dt = time.perf_counter() - t_cpol
+
+        self.conflict_tightenings += int(out["conflict_tightenings"])
+        self.incremental_propagations += int(out["inc_props"])
+        p_tried, p_imp, p_closed, p_gain = out["polish_stats"]
+        if p_tried:
+            pstats = self.dual_polish_stats
+            pstats["child_tried"] += int(p_tried)
+            pstats["child_improved"] += int(p_imp)
+            pstats["child_closed"] += int(p_closed)
+            pstats["child_gain"] += float(p_gain)
+            pstats["child_seconds"] += rust_dt
+        else:
+            self.child_propagate_seconds += rust_dt
+
+        statuses = out["status"]
+        infs = out["inferences"]
+        cbounds = out["bound"]
+        crigs = out["rigorous"]
+        diffs = out["diffs"]
+        extras = out["extras"]
+        stamp = self.conflict_stamp()
+        cutoff_bound = self.cutoff_bound()
+
+        for i, item in enumerate(pending):
+            node = item["node"]
+            x = item["x"]
+            var = int(item["var"])
+            xv = float(x[var])
+            bound = float(item["bound"])
+            value = item["value"]
+            warm = item["warm"]
+            warm_packed = item.get("warm_packed")
+            terms = item["terms"]
+            strong = item["strong"]
+            rest = item.get("est_rest")
+            if rest is None:
+                rest = self.estimate_rest(x, var)
+
+            self.branched_nodes += 1
+            if not self.is_int[var]:
+                self.implied_branchings += 1
+            children = []
+            for side, down in enumerate((True, False)):
+                ci = 2 * i + side
+                st = int(statuses[ci])
+                if st == 1:  # crossed
+                    continue
+                self.branch_children[side, var] += 1
+                if st == 2:  # prop infeasible
+                    self.infeasible_nodes += 1
+                    self.branch_cutoffs[side, var] += 1
+                    ex = extras[ci]
+                    if ex is not None:
+                        self.learn_nogood(ex[0], ex[1])
+                    continue
+                if st == 3:  # conflict infeasible
+                    self.conflict_pruned += 1
+                    self.branch_cutoffs[side, var] += 1
+                    ex = extras[ci]
+                    if ex is not None:
+                        self.bump_conflict(ex[0], ex[1])
+                    self.close(
+                        max(bound, cutoff_bound),
+                        proven=max(node.proven, cutoff_bound),
+                    )
+                    continue
+                inferences = int(infs[ci])
+                self.inference_sum[side, var] += inferences
+                self.inference_count[side, var] += 1
+                raw_cb = float(cbounds[ci])
+                rig = bool(crigs[ci])
+                child_proven = node.proven
+                if rig and np.isfinite(raw_cb):
+                    child_proven = max(child_proven, self.round_bound(raw_cb))
+                child_bound = max(self.round_bound(raw_cb), bound)
+                child_warm = warm if warm_packed is None else warm_packed
+                if strong is not None:
+                    child_bound = max(child_bound, strong[down].bound)
+                    child_proven = max(child_proven, strong[down].proven)
+                    sol_s = strong[down].solution
+                    if sol_s is not None:
+                        child_warm = (
+                            sol_s() if callable(sol_s) else sol_s,
+                            warm[1],
+                        )
+                if st == 4 or child_bound >= self.cutoff():
+                    self.children_pruned += 1
+                    self.branch_cutoffs[side, var] += 1
+                    self.close(child_bound, rig, child_proven)
+                    ex = extras[ci]
+                    if rig and ex is not None:
+                        cterms = terms if ex[2] is None else ex[2]
+                        self.learn(cterms, ex[0], ex[1])
+                    continue
+                d_idx, d_lo, d_up = diffs[ci]
+                changes = (d_idx, _narrow(d_lo), _narrow(d_up))
+                distance = xv - math.floor(xv) if down else math.ceil(xv) - xv
+                child = _Node(
+                    child_bound,
+                    node.depth + 1,
+                    changes,
+                    child_warm,
+                    (var, down, distance, value),
+                    inferences=inferences,
+                    proven=child_proven,
+                )
+                child.exact_known = strong is not None and strong[down].exact
+                child.learns_exact = node.exact_lp and strong is None
+                child.exact_basis = (node.exact_sides or {}).get(
+                    (var, down), node.exact_basis
+                )
+                self.hold_basis(child.exact_basis)
+                child.estimate = max(
+                    self._child_estimate(child, xv, var) + rest, child_bound
+                )
+                child.conflict_stamp = stamp
+                children.append(child)
+            self.release_bases(node)
+
+            prefer_up = xv - math.floor(xv) >= 0.5
+            children.sort(key=lambda child: (not child.branch[1]) == prefer_up)
+            if len(children) == 2 and self.plunge_child != "rounding":
+                score_first = score_last = 0.0
+                if self.plunge_child == "score":
+                    score_first, score_last = (
+                        self._child_score(c, xv, var, bound) for c in children
+                    )
+                tol = 1e-9 * (1.0 + abs(score_first) + abs(score_last))
+                if score_first > score_last + tol:
+                    children.reverse()
+                elif abs(score_first - score_last) <= tol:
+                    est_first, est_last = (
+                        self._child_estimate(c, xv, var) for c in children
+                    )
+                    if est_first < est_last - 1e-9 * (
+                        1.0 + abs(est_first) + abs(est_last)
+                    ):
+                        children.reverse()
+            if (
+                children
+                and (self.plunging() or self.exact_plunge_active)
+                and self.plunge_left > 0
+                and self.plunge_node is None
+            ):
+                if self.plunge_reaches(children[-1], bound):
+                    self.plunge_node = children.pop()
+                    self.plunge_node.cut_version = self.cut_version
+                    self.plunge_left -= 1
+                else:
+                    self.plunges_stopped += 1
+            for child in children:
+                if not self.send_to_lane(child):
+                    self.push(child)
+        self.branch_seconds += time.perf_counter() - started
 
     def finish_branches(self, pending):
         """Read back a ``launch_branches`` and ``branch`` each node on the
@@ -27350,6 +28427,8 @@ class _BranchAndBound:
             while not stop.is_set():
                 with lock:
                     self.collect_heuristics()
+                    if self._lean_feed_bridge is not None:
+                        self._lean_feed_bridge._on_tick(self)
                     if self.conflicts is not None:
                         self.collect_nogoods()
                     self.collect_submip()
@@ -27658,6 +28737,8 @@ class _BranchAndBound:
                 cuts = [cut for _, cut in found]
                 self.pool_cuts(cuts)
                 self.archive_cuts(cuts)
+                if self._lean_feed_bridge is not None:
+                    self._lean_feed_bridge._on_cuts(cuts)
                 cur_round = self.lean_cut_round_id
                 gmi_added = 0
                 for key, (family, idx, coef, rhs) in found:
@@ -28893,6 +29974,10 @@ def solve(
     highs_feed_options=None,
     feed_scip=False,
     scip_feed_options=None,
+    feed_lean=False,
+    feed_lean_threads=None,
+    feed_lean_cuts=True,
+    feed_lean_options=None,
     highs_feed_log=None,
     scip_feed_log=None,
     park_tree=False,
@@ -30752,6 +31837,10 @@ def solve(
         highs_feed_options=highs_feed_options,
         feed_scip=feed_scip,
         scip_feed_options=scip_feed_options,
+        feed_lean=feed_lean,
+        feed_lean_threads=feed_lean_threads,
+        feed_lean_cuts=feed_lean_cuts,
+        feed_lean_options=feed_lean_options,
         highs_feed_log=highs_feed_log,
         scip_feed_log=scip_feed_log,
         park_tree=park_tree,

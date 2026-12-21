@@ -18,18 +18,18 @@ const INF: f64 = f64::INFINITY;
 
 /// The CSC matrix, row bounds and integrality a propagation reads.
 #[derive(Clone, Copy)]
-struct Csc<'a> {
-    rows: Ix<'a>,
-    vals: &'a [f64],
-    positive: &'a [bool],
-    col_ptr: Ix<'a>,
-    row_lower: &'a [f64],
-    row_upper: &'a [f64],
-    is_int: &'a [bool],
+pub(crate) struct Csc<'a> {
+    pub(crate) rows: Ix<'a>,
+    pub(crate) vals: &'a [f64],
+    pub(crate) positive: &'a [bool],
+    pub(crate) col_ptr: Ix<'a>,
+    pub(crate) row_lower: &'a [f64],
+    pub(crate) row_upper: &'a [f64],
+    pub(crate) is_int: &'a [bool],
 }
 
 #[inline(always)]
-fn contributions(a: f64, positive: bool, lo: f64, up: f64) -> (f64, f64) {
+pub(crate) fn contributions(a: f64, positive: bool, lo: f64, up: f64) -> (f64, f64) {
     if positive {
         (a * lo, a * up)
     } else {
@@ -101,7 +101,7 @@ fn rows_missed(s: &Activities, row_lower: &[f64], row_upper: &[f64], tol: f64) -
 /// contributions).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn implied(
+pub(crate) fn implied(
     a: f64,
     positive: bool,
     min_c: f64,
@@ -151,7 +151,7 @@ fn implied(
     }
 }
 
-fn propagate_k(
+pub(crate) fn propagate_k(
     p: Csc,
     lower: &[f64],
     upper: &[f64],
@@ -265,48 +265,43 @@ impl Queue {
     }
 }
 
-/// Set variable `j`'s box to `[new_lo, new_up]`, updating its rows'
-/// activities and queueing them.
+/// Compute row `i`'s activity lazily from its CSR slice.
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn move_bounds(
-    p: Csc,
-    j: usize,
-    new_lo: f64,
-    new_up: f64,
-    lower: &mut [f64],
-    upper: &mut [f64],
+fn compute_row_act_lazy(
+    i: usize,
+    row_ptr: Ix,
+    row_cols: Ix,
+    row_vals: &[f64],
+    lower: &[f64],
+    upper: &[f64],
     s: &mut Activities,
-    queue: &mut Queue,
+    act_valid: &mut [bool],
 ) {
-    let (old_lo, old_up) = (lower[j], upper[j]);
-    lower[j] = new_lo;
-    upper[j] = new_up;
-    for k in p.col_ptr.at(j)..p.col_ptr.at(j + 1) {
-        let i = p.rows.at(k);
-        let (o_min, o_max) = contributions(p.vals[k], p.positive[k], old_lo, old_up);
-        let (c_min, c_max) = contributions(p.vals[k], p.positive[k], new_lo, new_up);
-        if o_min.is_finite() {
-            s.min_act[i] -= o_min;
+    let mut mn = 0.0_f64;
+    let mut mx = 0.0_f64;
+    let mut nmn = 0i64;
+    let mut nmx = 0i64;
+    for q in row_ptr.at(i)..row_ptr.at(i + 1) {
+        let a = row_vals[q];
+        let j = row_cols.at(q);
+        let (cmin, cmax) = contributions(a, a > 0.0, lower[j], upper[j]);
+        if cmin.is_finite() {
+            mn += cmin;
         } else {
-            s.n_min_inf[i] -= 1;
+            nmn += 1;
         }
-        if c_min.is_finite() {
-            s.min_act[i] += c_min;
+        if cmax.is_finite() {
+            mx += cmax;
         } else {
-            s.n_min_inf[i] += 1;
+            nmx += 1;
         }
-        if o_max.is_finite() {
-            s.max_act[i] -= o_max;
-        } else {
-            s.n_max_inf[i] -= 1;
-        }
-        if c_max.is_finite() {
-            s.max_act[i] += c_max;
-        } else {
-            s.n_max_inf[i] += 1;
-        }
-        queue.push(i);
     }
+    s.min_act[i] = mn;
+    s.max_act[i] = mx;
+    s.n_min_inf[i] = nmn;
+    s.n_max_inf[i] = nmx;
+    act_valid[i] = true;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -331,7 +326,13 @@ fn propagate_changed_k(
             return (lower, upper, true);
         }
     }
-    let mut s = activities(p, &lower, &upper);
+    let mut s = Activities {
+        min_act: vec![0.0; m],
+        max_act: vec![0.0; m],
+        n_min_inf: vec![0; m],
+        n_max_inf: vec![0; m],
+    };
+    let mut act_valid = vec![false; m];
     let mut queue = Queue {
         queued: vec![false; m],
         ring: vec![0; m.max(1)],
@@ -352,6 +353,9 @@ fn propagate_changed_k(
         let i = queue.ring[queue.head % queue.ring.len()];
         queue.head += 1;
         queue.queued[i] = false;
+        if !act_valid[i] {
+            compute_row_act_lazy(i, row_ptr, row_cols, row_vals, &lower, &upper, &mut s, &mut act_valid);
+        }
         let (ru, rl) = (p.row_upper[i], p.row_lower[i]);
         if s.n_min_inf[i] == 0 && s.min_act[i] > ru + tol * (1.0 + ru.abs()) {
             return (lower, upper, true);
@@ -397,7 +401,36 @@ fn propagate_changed_k(
                 new_lo = mid;
                 new_up = mid;
             }
-            move_bounds(p, j, new_lo, new_up, &mut lower, &mut upper, &mut s, &mut queue);
+            lower[j] = new_lo;
+            upper[j] = new_up;
+            for k in p.col_ptr.at(j)..p.col_ptr.at(j + 1) {
+                let r_i = p.rows.at(k);
+                if act_valid[r_i] {
+                    let (o_min, o_max) = contributions(p.vals[k], p.positive[k], lo, up);
+                    let (c_min, c_max) = contributions(p.vals[k], p.positive[k], new_lo, new_up);
+                    if o_min.is_finite() {
+                        s.min_act[r_i] -= o_min;
+                    } else {
+                        s.n_min_inf[r_i] -= 1;
+                    }
+                    if c_min.is_finite() {
+                        s.min_act[r_i] += c_min;
+                    } else {
+                        s.n_min_inf[r_i] += 1;
+                    }
+                    if o_max.is_finite() {
+                        s.max_act[r_i] -= o_max;
+                    } else {
+                        s.n_max_inf[r_i] -= 1;
+                    }
+                    if c_max.is_finite() {
+                        s.max_act[r_i] += c_max;
+                    } else {
+                        s.n_max_inf[r_i] += 1;
+                    }
+                }
+                queue.push(r_i);
+            }
         }
     }
     // Every row whose activity changed was queued, and checked when taken.

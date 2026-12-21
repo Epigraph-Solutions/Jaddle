@@ -6,6 +6,7 @@
 
 use pyo3::prelude::*;
 
+mod batch;
 mod bound;
 mod common;
 mod jump;
@@ -19,7 +20,8 @@ mod simplex;
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     for (name, init) in [
-        ("bound", bound::init as fn(&Bound<'_, PyModule>) -> PyResult<()>),
+        ("batch", batch::init as fn(&Bound<'_, PyModule>) -> PyResult<()>),
+        ("bound", bound::init),
         ("jump", jump::init),
         ("local_search", local_search::init),
         ("probe", probe::init),

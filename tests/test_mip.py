@@ -6522,10 +6522,10 @@ def test_stale_cut_duals_are_zeroed_for_a_batch_solved_before_a_refresh(monkeypa
 
 
 def test_auto_batch_size_follows_the_device(monkeypatch):
-    # The tests run on the CPU: 32 a batch; a GPU or TPU would take 128.
+    # The tests run on the CPU: 32 a batch; a GPU or TPU would take 256.
     search = search_for(general_integer(), monkeypatch, batch_size="auto")
     assert search.batch_size == jm._AUTO_BATCH_CPU == 32
-    assert jm._AUTO_BATCH_ACCELERATOR == 128
+    assert jm._AUTO_BATCH_ACCELERATOR == 256
     with pytest.raises(ValueError, match="batch_size"):
         solve(general_integer(), batch_size="big")
 

@@ -1436,7 +1436,7 @@ def _device_solver(
             return max(1, ipe // 10)
         return restart_check_every
 
-    def _build_chunk(ipe):
+    def _build_chunk(ipe, single_step=False):
         check_every = _check_every_for(ipe)
         run_epoch = _make_epoch_fn(
             lp,
@@ -1856,6 +1856,17 @@ def _device_solver(
                 lambda n, o: jnp.asarray(n).astype(jnp.asarray(o).dtype), new, c
             )
 
+        if single_step:
+
+            def step_one(c):
+                go = (~c["done"]) & (c["ipe"] == ipe)
+                nxt = epoch(c)
+                return jax.tree.map(
+                    lambda n, o: jnp.where(go, n, o), nxt, c
+                )
+
+            return step_one
+
         @jax.jit
         def run_chunk(c, n_epochs):
             end = c["count"] + n_epochs
@@ -2032,6 +2043,16 @@ class _SolvePrograms:
             return build_chunk(ipe)(carry, n_epochs)
 
         return run
+
+    def _step_fn(self, ipe):
+        """One epoch step (no inner while_loop), for ``_batched_program``'s
+        outer batched while_loop with majority-exit support."""
+
+        def step(problem, carry):
+            build_chunk = self._device(problem)[0]
+            return build_chunk(ipe, single_step=True)(carry)
+
+        return step
 
     def chunk(self, ipe):
         if ipe not in self._chunks:
@@ -2951,12 +2972,29 @@ def _batched_program(programs, ipe=None):
 
             jitted = jax.jit(jax.vmap(fn, in_axes=(None, 0)))
         else:
-            run = programs._chunk_fn(ipe)
+            step_fn = programs._step_fn(ipe)
+            step_batch = jax.vmap(
+                lambda shared, member, carry: step_fn(
+                    _merge_member(shared, member), carry
+                ),
+                in_axes=(None, 0, 0),
+            )
 
-            def fn(shared, member, carry, n_epochs):
-                return run(_merge_member(shared, member), carry, n_epochs)
+            @jax.jit
+            def jitted(shared, member, carry, n_epochs, done_fraction):
+                def cond(loop_state):
+                    step, c = loop_state
+                    done_share = jnp.mean(c["done"].astype(jnp.float32))
+                    return (step < n_epochs) & (done_share < done_fraction)
 
-            jitted = jax.jit(jax.vmap(fn, in_axes=(None, 0, 0, None)))
+                def body(loop_state):
+                    step, c = loop_state
+                    return (step + 1, step_batch(shared, member, c))
+
+                _, final_c = jax.lax.while_loop(
+                    cond, body, (jnp.asarray(0, jnp.int32), carry)
+                )
+                return final_c
         if len(_BATCHED_PROGRAMS) > 64:
             _BATCHED_PROGRAMS.clear()
         cached = (programs, jitted)
@@ -3025,6 +3063,7 @@ def solve_many(
     bound_target=None,
     device=None,
     precision=None,
+    batch_done_fraction=1.0,
 ):
     """
     Solve a batch of LPs that share ``lp``'s rows, costs and right-hand
@@ -3263,7 +3302,7 @@ def solve_many(
     # host synchronisation: the results stay on the device until read.
     n_epochs = int(max_epochs) if max_epochs else _UNBOUNDED_EPOCHS
     carry = _batched_program(programs, int(iterations_per_epoch))(
-        shared, member, carry, n_epochs
+        shared, member, carry, n_epochs, jnp.asarray(float(batch_done_fraction), jnp.float32)
     )
 
     state, average_state = carry["state"], carry["avg"]

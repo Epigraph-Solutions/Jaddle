@@ -409,3 +409,98 @@ def test_lean_tree_plunging_propagation_and_conflicts():
     c = res["conflicts"]
     assert c["objective"] + c["farkas"] + c["nogood"] > 0
 
+
+def test_feed_lean_cooperative_portfolio_solves():
+    # Run tree="jaddle" alongside tree="lean" (feed_lean=True) on GAP and
+    # facility location: verify optimality, lean_feed diagnostics, and clean exit.
+    import threading
+
+    for make in (generalised_assignment, facility_location):
+        mip = make()
+        ref = reference(mip)
+        res = solve(
+            mip,
+            tree="jaddle",
+            batch_size=32,
+            cuts=False,
+            tree_cuts=True,
+            feed_lean=True,
+            feed_lean_threads=2,
+            feed_lean_cuts=True,
+            feasibility_jump=False,
+            round_repair=False,
+            feasibility_pump=False,
+            bulk_rounding=False,
+            parallel_rounding=False,
+            rins_seconds=0,
+            rens_seconds=0,
+            max_seconds=20.0,
+        )
+        assert_solved(res, mip, ref)
+        lf = res["lean_feed"]
+        assert lf is not None
+        assert lf["contradiction"] is None
+        assert lf["status"] in ("Optimal", "Interrupted", "TimeLimit")
+    alive = [t.name for t in threading.enumerate() if t.name == "jaddle-lean-feed"]
+    assert not alive
+
+
+def test_feed_lean_infeasible_and_parallel_sharing():
+    # 1. Infeasible MIP detected cleanly with feed_lean=True.
+    c = np.array([1.0, 1.0])
+    A_ineq = sp.csc_matrix([[1.0, 1.0], [-1.0, -1.0]])
+    b_ineq = np.array([0.5, -1.5])
+    inf_mip = jm.MIP(
+        LP(c, sp.csc_matrix((0, 2)), np.empty(0), A_ineq, b_ineq, np.zeros(2), np.ones(2)),
+        np.ones(2, dtype=bool),
+    )
+    res_inf = solve(
+        inf_mip,
+        tree="jaddle",
+        batch_size=4,
+        cuts=False,
+        feed_lean=True,
+        feed_lean_threads=1,
+        max_seconds=10.0,
+    )
+    assert res_inf["status"] == "infeasible"
+
+    # 2. Multi-knapsack MIP: both GPU/batched jaddle tree and Rust lean feed
+    # make progress and exchange incumbents/cuts without contradiction.
+    rng = np.random.default_rng(42)
+    A = rng.integers(1, 20, size=(15, 120)).astype(float)
+    b = 0.45 * A.sum(axis=1)
+    c_k = -rng.integers(5, 40, size=120).astype(float)
+    kmip = jm.MIP(
+        LP(c_k, sp.csc_matrix((0, 120)), np.empty(0), sp.csc_matrix(A), b, np.zeros(120), np.ones(120)),
+        np.ones(120, dtype=bool),
+    )
+    res = solve(
+        kmip,
+        tree="jaddle",
+        batch_size=32,
+        cuts=False,
+        tree_cuts=True,
+        feed_lean=True,
+        feed_lean_threads=2,
+        feed_lean_cuts=True,
+        feed_lean_options={"tree_cut_every": 20},
+        feasibility_jump=False,
+        round_repair=False,
+        feasibility_pump=False,
+        bulk_rounding=False,
+        parallel_rounding=False,
+        rins_seconds=0,
+        rens_seconds=0,
+        max_seconds=2.5,
+    )
+    lf = res["lean_feed"]
+    assert lf is not None
+    assert lf["contradiction"] is None
+    assert lf["nodes"] > 0
+    assert lf["solutions_fed"] + lf["solutions_received"] >= 1
+    assert np.isfinite(res["bound"])
+    if res["objective"] is not None:
+        assert res["bound"] <= res["objective"] + 1e-6
+
+

@@ -59,7 +59,7 @@ fn box_bound_k(constant: f64, r: &[f64], lower: &[f64], upper: &[f64], tol: f64)
     (constant + total, rigorous)
 }
 
-fn widened_box_bound_k(
+pub(crate) fn widened_box_bound_k(
     constant: f64,
     r: &[f64],
     lower: &[f64],
@@ -87,7 +87,7 @@ fn widened_box_bound_k(
 
 /// `cⱼ + (Aᵀy)ⱼ` from the CSR rows of `Aᵀ`, in scipy's order.
 #[inline(always)]
-fn reduced_cost(c: &[f64], ptr: Ix, idx: Ix, val: &[f64], y: &[f64], j: usize) -> f64 {
+pub(crate) fn reduced_cost(c: &[f64], ptr: Ix, idx: Ix, val: &[f64], y: &[f64], j: usize) -> f64 {
     let mut s = 0.0;
     for k in ptr.at(j)..ptr.at(j + 1) {
         s += val[k] * y[idx.at(k)];
@@ -97,7 +97,7 @@ fn reduced_cost(c: &[f64], ptr: Ix, idx: Ix, val: &[f64], y: &[f64], j: usize) -
 
 /// The inequality duals clipped to `y >= 0`, in place.
 #[inline(always)]
-fn clip_duals(y: &mut [f64], n_eq: usize) {
+pub(crate) fn clip_duals(y: &mut [f64], n_eq: usize) {
     for v in y.iter_mut().skip(n_eq) {
         if *v < 0.0 {
             *v = 0.0;
@@ -107,7 +107,7 @@ fn clip_duals(y: &mut [f64], n_eq: usize) {
 
 /// `−bᵀy`.
 #[inline(always)]
-fn constant_of(b: &[f64], y: &[f64]) -> f64 {
+pub(crate) fn constant_of(b: &[f64], y: &[f64]) -> f64 {
     let mut s = 0.0;
     for i in 0..y.len() {
         s += b[i] * y[i];
@@ -297,7 +297,7 @@ fn row_step(
 /// Coordinate ascent on the Lagrangian bound (see the Python docstring of
 /// `jaddle_mip.DualPolish`). Returns `(y, moves)`.
 #[allow(clippy::too_many_arguments)]
-fn dual_ascent_k(
+pub(crate) fn dual_ascent_k(
     c: &[f64],
     ptr: Ix,
     idx: Ix,
@@ -794,7 +794,7 @@ fn sign_fix_square(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dual_sign_fix_k(
+pub(crate) fn dual_sign_fix_k(
     c: &[f64],
     ptr: Ix,
     idx: Ix,
