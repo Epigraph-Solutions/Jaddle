@@ -290,6 +290,49 @@ impl PySimplexSession {
         ))
     }
 
+    /// Solve a root/node LP cold (without an initial basis) using triangular
+    /// equality crash + Dual Phase I/II.
+    ///
+    /// Returns `(status, x, y_eq, y_ineq, basis, pivots, obj)`.
+    #[pyo3(signature = (lower, upper, is_int, max_iters=50_000, seconds=5.0))]
+    #[allow(clippy::type_complexity)]
+    fn solve_cold<'py>(
+        &mut self,
+        py: Python<'py>,
+        lower: &Bound<'py, PyAny>,
+        upper: &Bound<'py, PyAny>,
+        is_int: &Bound<'py, PyAny>,
+        max_iters: usize,
+        seconds: f64,
+    ) -> PyResult<(
+        &'static str,
+        Option<Bound<'py, PyArray1<f64>>>,
+        Option<Bound<'py, PyArray1<f64>>>,
+        Option<Bound<'py, PyArray1<f64>>>,
+        Option<Py<PyBasis>>,
+        usize,
+        f64,
+    )> {
+        let (lo, up, ii) = (f64s(lower)?, f64s(upper)?, bools(is_int)?);
+        let (lo_s, up_s, ii_s) = (slice(&lo), slice(&up), slice(&ii));
+        let res = py.detach(|| {
+            tree::solve_cold(&mut self.solver, lo_s, up_s, ii_s, max_iters, seconds)
+        });
+        let py_basis = match res.basis {
+            Some(b) => Some(Py::new(py, PyBasis { inner: b })?),
+            None => None,
+        };
+        Ok((
+            res.status,
+            res.x.map(|v| out(py, v)),
+            res.y_eq.map(|v| out(py, v)),
+            res.y_ineq.map(|v| out(py, v)),
+            py_basis,
+            res.pivots,
+            res.obj,
+        ))
+    }
+
     /// Strong branching on `chosen` variables from this session's current
     /// optimal node (or from `basis` when provided), using O(1) snapshot/rollback.
     ///

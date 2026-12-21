@@ -154,6 +154,77 @@ pub fn solve_node(
     }
 }
 
+/// Solve a root/node LP cold (no initial basis) via triangular equality crash
+/// + Dual Phase I (if needed for unbounded/free variables) + Dual Phase II.
+pub fn solve_cold(
+    solver: &mut SimplexSolver,
+    lower: &[f64],
+    upper: &[f64],
+    is_int: &[bool],
+    max_iters: usize,
+    seconds: f64,
+) -> NodeSolveResult {
+    let deadline = if seconds.is_finite() && seconds >= 0.0 {
+        Some(Instant::now() + Duration::from_secs_f64(seconds))
+    } else {
+        None
+    };
+
+    let opts = SolveOptions {
+        max_iters,
+        deadline,
+        obj_cutoff: None,
+        exact_cutoff: None,
+        allow_refactor: true,
+        strict_optimal: true,
+    };
+
+    let out = solver.solve_cold(lower, upper, is_int, &opts);
+    match out.status {
+        SolveStatus::Optimal => {
+            let x = solver.get_primal();
+            let (y_eq, y_ineq) = solver.get_jaddle_duals();
+            let b = solver.get_basis();
+            NodeSolveResult {
+                status: "optimal",
+                x: Some(x),
+                y_eq: Some(y_eq),
+                y_ineq: Some(y_ineq),
+                basis: Some(b),
+                pivots: out.pivots,
+                obj: out.obj,
+            }
+        }
+        SolveStatus::Infeasible => NodeSolveResult {
+            status: "infeasible",
+            x: None,
+            y_eq: None,
+            y_ineq: None,
+            basis: None,
+            pivots: out.pivots,
+            obj: INF,
+        },
+        SolveStatus::TimeLimit => NodeSolveResult {
+            status: "time_limit",
+            x: None,
+            y_eq: None,
+            y_ineq: None,
+            basis: None,
+            pivots: out.pivots,
+            obj: out.obj,
+        },
+        _ => NodeSolveResult {
+            status: "failed",
+            x: None,
+            y_eq: None,
+            y_ineq: None,
+            basis: None,
+            pivots: out.pivots,
+            obj: out.obj,
+        },
+    }
+}
+
 /// Strong branching from the solver's CURRENT optimal node state (or loaded
 /// from `basis` if provided). Uses O(1) snapshot/rollback so `B` is factored
 /// at most once across all candidates!

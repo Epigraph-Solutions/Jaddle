@@ -1081,6 +1081,146 @@ def test_forrest_tomlin_long_chain_and_strong_branch_rollback():
     assert total_pivs > 100
 
 
+def test_cold_root_simplex_all_lp_classes_and_zero_highs_lean_tree(monkeypatch):
+    """Verify Rust ``solve_cold`` (triangular equality crash + Dual Phase I/II)
+    on bounded, equality, half-bounded, upper-only, free-variable, infeasible,
+    and unbounded LPs against HiGHS, and verify ``tree='lean'`` solves an
+    entire MIP from root to optimum without ever invoking HiGHS."""
+    import scipy.sparse as sp
+    import jaddle.jaddle_linear as jl
+    from jaddle._native import simplex as spx
+
+    def check_against_highs(mip, expect_status="optimal"):
+        h = jm._highs_rows(mip)
+        h.setOptionValue("output_flag", False)
+        h.run()
+        sess = spx.SimplexSession(jm._tree_lp(mip))
+        st, x_s, _, _, basis_out, pivs, _ = sess.solve_cold(
+            mip.lower, mip.upper, mip.integrality, 50_000, 10.0
+        )
+        assert st == expect_status, f"expected {expect_status}, got {st}"
+        if expect_status == "optimal":
+            assert basis_out is not None
+            assert float(mip.c @ x_s) == pytest.approx(
+                h.getObjectiveValue(), rel=1e-8, abs=1e-6
+            )
+            # Warm-start a child directly from the cold-solved basis.
+            lo2 = mip.lower.copy()
+            up2 = mip.upper.copy()
+            lo2[0] = up2[0] = float(np.clip(np.round(x_s[0]), lo2[0], up2[0]))
+            st2, _, _, _, _, _, _ = sess.solve_node(
+                lo2, up2, mip.integrality, None, 10_000, 5.0
+            )
+            assert st2 in ("optimal", "infeasible")
+        elif expect_status == "infeasible":
+            assert "kInfeasible" in str(h.getModelStatus())
+            assert sess.take_farkas_terms() is not None
+
+    # 1. Bounded + equality MIP (GAP)
+    check_against_highs(generalised_assignment(seed=5, agents=6, jobs=18), "optimal")
+
+    # 2. Half-bounded [0, inf) with negative costs + equalities + free variables (Dual Phase I)
+    rng = np.random.default_rng(9)
+    n, m_eq, m_in = 120, 20, 60
+    A_in = sp.random(m_in, n, density=0.08, format="csc", random_state=9)
+    A_in.data = np.abs(A_in.data) + 0.5
+    # Guarantee every column appears with positive coeff in at least one row
+    ri = rng.integers(0, m_in, size=n)
+    A_in = (A_in + sp.csc_matrix((np.ones(n), (ri, np.arange(n))), shape=(m_in, n))).tocsc()
+    A_eq = sp.random(m_eq, n, density=0.06, format="csc", random_state=10)
+    x0 = rng.uniform(0.2, 0.8, size=n)
+    b_eq = A_eq @ x0
+    b_in = (A_in @ x0) + rng.uniform(0.5, 3.0, size=m_in)
+    c = -rng.uniform(1.0, 10.0, size=n)
+    lo = np.zeros(n)
+    up = np.full(n, np.inf)
+    # First 10 vars free, bounded by explicit rows
+    lo[:10] = -np.inf
+    up[:10] = np.inf
+    A_box = sp.csc_matrix(
+        ([1.0] * 10 + [-1.0] * 10, (list(range(20)), list(range(10)) * 2)),
+        shape=(20, n),
+    )
+    A_in2 = sp.vstack([A_in, A_box], format="csc")
+    b_in2 = np.concatenate([b_in, np.full(20, 2.0)])
+    mip_p1 = jm.MIP(jl.LP(c, A_eq, b_eq, A_in2, b_in2, lo, up), np.ones(n, dtype=bool))
+    check_against_highs(mip_p1, "optimal")
+
+    # 3. Upper-bounded-only (-inf, 5] with positive costs (Dual Phase I)
+    A_u = -sp.eye(40, 60, format="csc") - sp.csc_matrix(
+        (np.ones(20), (np.arange(20), np.arange(40, 60))), shape=(40, 60)
+    )
+    mip_up = jm.MIP(
+        jl.LP(
+            np.linspace(1.0, 4.0, 60),
+            sp.csc_matrix((0, 60)),
+            np.empty(0),
+            A_u,
+            np.full(40, 5.0),
+            np.full(60, -np.inf),
+            np.full(60, 5.0),
+        ),
+        np.ones(60, dtype=bool),
+    )
+    check_against_highs(mip_up, "optimal")
+
+    # 4. Infeasible LP -> rigorous Farkas certificate
+    A_inf = sp.csc_matrix([[1.0, 1.0], [-1.0, -1.0]])
+    mip_inf = jm.MIP(
+        jl.LP(
+            np.array([-1.0, -2.0]),
+            sp.csc_matrix((0, 2)),
+            np.empty(0),
+            A_inf,
+            np.array([1.0, -3.0]),
+            np.zeros(2),
+            np.full(2, 10.0),
+        ),
+        np.ones(2, dtype=bool),
+    )
+    check_against_highs(mip_inf, "infeasible")
+
+    # 5. Unbounded LP -> Dual Phase I rejects cleanly with "failed"
+    mip_unb = jm.MIP(
+        jl.LP(
+            np.array([-1.0, -1.0]),
+            sp.csc_matrix((0, 2)),
+            np.empty(0),
+            sp.csc_matrix([[1.0, -1.0]]),
+            np.array([1.0]),
+            np.zeros(2),
+            np.full(2, np.inf),
+        ),
+        np.ones(2, dtype=bool),
+    )
+    check_against_highs(mip_unb, "failed")
+
+    # 6. End-to-end tree="lean" (as used by feed_lean) solves a GAP MIP
+    #    from root to optimum without EVER invoking HiGHS!
+    mip_gap = generalised_assignment(seed=3, agents=4, jobs=8)
+    ref = reference(mip_gap)
+
+    highs_calls = []
+    orig_highs_rows = jm._highs_rows
+
+    def track_highs(*args, **kwargs):
+        highs_calls.append(1)
+        return orig_highs_rows(*args, **kwargs)
+
+    monkeypatch.setattr(jm, "_highs_rows", track_highs)
+    res = solve(
+        mip_gap,
+        **LEAN_ONLY,
+        cuts=False,
+        tree_cuts=False,
+        lean_threads=1,
+        max_seconds=10.0,
+    )
+    assert_solved(res, mip_gap, ref)
+    assert highs_calls == [], f"Expected zero HiGHS calls, got {len(highs_calls)}"
+
+
+
 
 
 

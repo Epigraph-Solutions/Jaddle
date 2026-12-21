@@ -29267,9 +29267,11 @@ class _BranchAndBound:
         if left is not None:
             limit = min(left, limit)
 
-        # Try the native Rust dual simplex whenever we have a warm basis
-        # (either hot LU from a plunge parent, the node's own at matching epoch,
-        # or this thread's last basis).
+        # Try the native Rust dual simplex: warm-start when we have a basis
+        # (hot LU from a plunge parent, the node's own at matching epoch, or
+        # this thread's last basis), or cold-start (triangular equality crash
+        # + Dual Phase I/II) on the root / cold node, falling back lazily to
+        # HiGHS only if Rust simplex fails or hits its cold-start cap.
         solved_native = False
         status_str = None
         x = value = basis = y_eq = y_ineq = None
@@ -29281,36 +29283,53 @@ class _BranchAndBound:
             else None
         )
         use_hot = hot_start and worker_state["has_basis"]
-        if session is not None and (use_hot or node_basis is not None or worker_state["has_basis"]):
-            nb = None
-            if not use_hot and node_basis is not None:
-                nb = _to_native_basis(node_basis)
-                if nb is not None and node.lean_rows is not None and node.lean_rows < m:
-                    nb = nb.widened(m)
-            if use_hot or nb is not None or worker_state["has_basis"]:
+        if session is not None:
+            has_warm = use_hot or node_basis is not None or worker_state["has_basis"]
+            if has_warm:
+                nb = None
+                if not use_hot and node_basis is not None:
+                    nb = _to_native_basis(node_basis)
+                    if nb is not None and node.lean_rows is not None and node.lean_rows < m:
+                        nb = nb.widened(m)
+                if use_hot or nb is not None or worker_state["has_basis"]:
+                    started = time.perf_counter()
+                    nst, nx, nye, nyi, nb_out, npivs, nobj = session.solve_node(
+                        lower, upper, self.is_int, nb, 100_000, max(limit, 1e-3)
+                    )
+                    seconds = time.perf_counter() - started
+                else:
+                    nst = "failed"
+            else:
+                # Cold root/node solve in Rust (bounded time/iter cap so very
+                # hard/degenerate roots fall back seamlessly to HiGHS).
+                cold_limit = min(max(limit, 1e-3), 5.0)
                 started = time.perf_counter()
-                nst, nx, nye, nyi, nb_out, npivs, nobj = session.solve_node(
-                    lower, upper, self.is_int, nb, 100_000, max(limit, 1e-3)
+                nst, nx, nye, nyi, nb_out, npivs, nobj = session.solve_cold(
+                    lower, upper, self.is_int, 25_000, cold_limit
                 )
                 seconds = time.perf_counter() - started
-                if nst in ("optimal", "infeasible", "time_limit"):
-                    with lock:
-                        stats["lps"] += 1
-                        stats["lp_seconds"] += seconds
-                        stats["pivots"] += int(npivs)
-                if nst == "optimal":
-                    worker_state["has_basis"] = True
-                    solved_native = True
-                    status_str = "optimal"
-                    x, value, basis, y_eq, y_ineq = nx, float(nobj), nb_out, nye, nyi
-                elif nst == "infeasible":
-                    solved_native = True
-                    status_str = "infeasible"
-                    farkas_terms = session.take_farkas_terms()
-                elif nst == "time_limit" and (self.out_of_time() or seconds >= 0.95 * limit):
-                    solved_native = True
-                    status_str = "time_limit"
-                    basis = nb_out
+            if nst in ("optimal", "infeasible") or (
+                nst == "time_limit" and has_warm
+            ):
+                with lock:
+                    stats["lps"] += 1
+                    stats["lp_seconds"] += seconds
+                    stats["pivots"] += int(npivs)
+            if nst == "optimal":
+                worker_state["has_basis"] = True
+                solved_native = True
+                status_str = "optimal"
+                x, value, basis, y_eq, y_ineq = nx, float(nobj), nb_out, nye, nyi
+            elif nst == "infeasible":
+                solved_native = True
+                status_str = "infeasible"
+                farkas_terms = session.take_farkas_terms()
+            elif nst == "time_limit" and (
+                self.out_of_time() or (has_warm and seconds >= 0.95 * limit)
+            ):
+                solved_native = True
+                status_str = "time_limit"
+                basis = nb_out
 
         def get_highs():
             h = worker_state["highs"]

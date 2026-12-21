@@ -224,6 +224,7 @@ pub struct SimplexSolver {
     mutated_lu: bool,
     has_basis: bool,
     primal_verified: bool,
+    phase1_zero_rhs: bool,
     rng: Rng,
 
     // Reusable pivot scratch buffers (zero allocations during pivots!).
@@ -272,6 +273,7 @@ impl SimplexSolver {
             mutated_lu: false,
             has_basis: false,
             primal_verified: false,
+            phase1_zero_rhs: false,
             rng: Rng::new(0x51A9_1E05_CAFE_BABE),
             rho: SparseVec::new(m),
             alpha_q: SparseVec::new(m),
@@ -323,6 +325,7 @@ impl SimplexSolver {
         self.x_buf.resize(n, 0.0);
         self.has_basis = false;
         self.primal_verified = false;
+        self.phase1_zero_rhs = false;
     }
 
     /// Export current basis in HiGHS integer status codes.
@@ -444,6 +447,7 @@ impl SimplexSolver {
         self.work_cost[..n].copy_from_slice(&self.lp.sc_c);
         self.work_cost[n..total].fill(0.0);
         self.perturbed = false;
+        self.phase1_zero_rhs = false;
 
         // Decode basis status into basic_var / var_pos / status.
         self.var_pos.fill(NONE);
@@ -1045,7 +1049,11 @@ impl SimplexSolver {
     fn recompute_primal_and_obj(&mut self) {
         let m = self.lp.m;
         let n = self.lp.n;
-        self.dense_tmp.copy_from_slice(&self.lp.sc_b);
+        if self.phase1_zero_rhs {
+            self.dense_tmp.fill(0.0);
+        } else {
+            self.dense_tmp.copy_from_slice(&self.lp.sc_b);
+        }
         let mut obj = 0.0_f64;
         for j in 0..n {
             let xj = match self.status[j] {
@@ -1060,7 +1068,20 @@ impl SimplexSolver {
                 }
             }
         }
-        // Nonbasic slacks are always at 0.0 (lo = 0.0), so they contribute 0.
+        // In Phase II nonbasic slacks sit at 0.0; in Phase I inequality slacks
+        // have bounds [0, 1] and may sit at AtUpper (1.0).
+        if self.phase1_zero_rhs {
+            for i in self.lp.n_eq..m {
+                let s = n + i;
+                if self.status[s] == VarStatus::AtUpper {
+                    let xs = self.sc_up[s];
+                    if xs != 0.0 {
+                        obj += self.work_cost[s] * xs;
+                        self.dense_tmp[i] -= xs;
+                    }
+                }
+            }
+        }
         self.lu.ftran_dense(&self.dense_tmp, &mut self.xb, &mut self.ws);
         for p in 0..m {
             obj += self.work_cost[self.basic_var[p]] * self.xb[p];
@@ -1102,6 +1123,337 @@ impl SimplexSolver {
         self.work_cost[..n].copy_from_slice(&self.lp.sc_c);
         self.work_cost[n..].fill(0.0);
         self.perturbed = false;
+    }
+
+    /// Cold-start Dual Revised Simplex (triangular equality crash + Dual Phase I
+    /// for unbounded/free variables + Dual Phase II) requiring NO initial basis.
+    pub fn solve_cold(
+        &mut self,
+        lower: &[f64],
+        upper: &[f64],
+        is_int: &[bool],
+        opts: &SolveOptions,
+    ) -> SolveOutcome {
+        let n = self.lp.n;
+        let m = self.lp.m;
+        let total = n + m;
+        if lower.len() != n || upper.len() != n {
+            return SolveOutcome {
+                status: SolveStatus::Failed,
+                pivots: 0,
+                obj: 0.0,
+                rigorous_bound: None,
+            };
+        }
+
+        // 1. Load bounds and check trivial empty box.
+        self.has_basis = false;
+        self.primal_verified = false;
+        self.phase1_zero_rhs = false;
+        self.last_farkas = None;
+        for j in 0..n {
+            let (lo, up) = (lower[j], upper[j]);
+            if lo > up + 1e-12 {
+                return SolveOutcome {
+                    status: SolveStatus::Infeasible,
+                    pivots: 0,
+                    obj: INF,
+                    rigorous_bound: Some((INF, true)),
+                };
+            }
+            let (lo, up) = if lo > up { (lo, lo) } else { (lo, up) };
+            self.orig_lo[j] = lo;
+            self.orig_up[j] = up;
+            let inv_cs = self.lp.inv_col_scale[j];
+            self.sc_lo[j] = if lo.is_finite() { lo * inv_cs } else { -INF };
+            self.sc_up[j] = if up.is_finite() { up * inv_cs } else { INF };
+        }
+        for i in 0..m {
+            self.sc_lo[n + i] = 0.0;
+            self.sc_up[n + i] = if i < self.lp.n_eq { 0.0 } else { INF };
+        }
+
+        // Reset costs (unperturbed).
+        self.work_cost[..n].copy_from_slice(&self.lp.sc_c);
+        self.work_cost[n..total].fill(0.0);
+        self.perturbed = false;
+
+        // 2. Build all-slack basis + strictly lower-triangular equality crash.
+        self.var_pos.fill(NONE);
+        for j in 0..n {
+            self.status[j] = VarStatus::AtLower;
+        }
+        for i in 0..m {
+            let s = n + i;
+            self.basic_var[i] = s;
+            self.var_pos[s] = i;
+            self.status[s] = VarStatus::Basic;
+        }
+
+        if self.lp.n_eq > 0 {
+            let mut eq_rows: Vec<(usize, usize)> = Vec::with_capacity(self.lp.n_eq);
+            for i in 0..self.lp.n_eq {
+                let deg = self.lp.csr_ptr[i + 1] - self.lp.csr_ptr[i];
+                if deg > 0 {
+                    eq_rows.push((deg, i));
+                }
+            }
+            eq_rows.sort_unstable();
+            let mut col_blocked = vec![false; n];
+            for &(_, i) in &eq_rows {
+                let start = self.lp.csr_ptr[i];
+                let end = self.lp.csr_ptr[i + 1];
+                let mut row_max = 0.0_f64;
+                for k in start..end {
+                    let j = self.lp.csr_idx[k];
+                    if !col_blocked[j] && self.sc_lo[j] < self.sc_up[j] {
+                        let av = self.lp.sc_csr_val[k].abs();
+                        if av > row_max {
+                            row_max = av;
+                        }
+                    }
+                }
+                if row_max < 1e-9 {
+                    continue;
+                }
+                let thresh = 0.1 * row_max;
+                let mut best_j = NONE;
+                let mut best_key = (u8::MAX, usize::MAX);
+                for k in start..end {
+                    let j = self.lp.csr_idx[k];
+                    if col_blocked[j] || self.sc_lo[j] >= self.sc_up[j] {
+                        continue;
+                    }
+                    if self.lp.sc_csr_val[k].abs() < thresh {
+                        continue;
+                    }
+                    let lo_fin = self.sc_lo[j].is_finite();
+                    let up_fin = self.sc_up[j].is_finite();
+                    // Prefer free vars, then half-bounded, then double-bounded; tie-break by col nnz.
+                    let tier = match (lo_fin, up_fin) {
+                        (false, false) => 0u8,
+                        (true, false) | (false, true) => 1u8,
+                        (true, true) => 2u8,
+                    };
+                    let col_nnz = self.lp.csc_ptr[j + 1] - self.lp.csc_ptr[j];
+                    let key = (tier, col_nnz);
+                    if key < best_key {
+                        best_key = key;
+                        best_j = j;
+                    }
+                }
+                if best_j != NONE {
+                    let s = n + i;
+                    self.status[s] = VarStatus::Fixed;
+                    self.var_pos[s] = NONE;
+                    self.basic_var[i] = best_j;
+                    self.var_pos[best_j] = i;
+                    self.status[best_j] = VarStatus::Basic;
+                    for k in start..end {
+                        col_blocked[self.lp.csr_idx[k]] = true;
+                    }
+                }
+            }
+        }
+
+        // Factorize initial basis (fallback to pure all-slack if crash ever fails).
+        if self.lu.factorize(&self.lp, &self.basic_var).is_err() {
+            self.var_pos.fill(NONE);
+            for j in 0..n {
+                self.status[j] = VarStatus::AtLower;
+            }
+            for i in 0..m {
+                let s = n + i;
+                self.basic_var[i] = s;
+                self.var_pos[s] = i;
+                self.status[s] = VarStatus::Basic;
+            }
+            if self.lu.factorize(&self.lp, &self.basic_var).is_err() {
+                return SolveOutcome {
+                    status: SolveStatus::Failed,
+                    pivots: 0,
+                    obj: 0.0,
+                    rigorous_bound: None,
+                };
+            }
+        }
+        self.mutated_lu = false;
+        self.recompute_duals_and_rc();
+
+        // 3. Assign nonbasic statuses and count dual infeasibilities.
+        let mut dual_infeas = 0usize;
+        for j in 0..total {
+            if self.status[j] == VarStatus::Basic {
+                continue;
+            }
+            let lo = self.sc_lo[j];
+            let up = self.sc_up[j];
+            let rc = self.rc[j];
+            if lo == up && lo.is_finite() {
+                self.status[j] = VarStatus::Fixed;
+            } else if lo.is_finite() && up.is_finite() {
+                self.status[j] = if rc >= 0.0 {
+                    VarStatus::AtLower
+                } else {
+                    VarStatus::AtUpper
+                };
+            } else if lo.is_finite() {
+                self.status[j] = VarStatus::AtLower;
+                if rc < -DUAL_TOL {
+                    dual_infeas += 1;
+                }
+            } else if up.is_finite() {
+                self.status[j] = VarStatus::AtUpper;
+                if rc > DUAL_TOL {
+                    dual_infeas += 1;
+                }
+            } else {
+                self.status[j] = VarStatus::Free;
+                if rc.abs() > DUAL_TOL {
+                    dual_infeas += 1;
+                }
+            }
+        }
+
+        self.dse.fill(1.0);
+        let mut phase1_pivots = 0usize;
+
+        // 4. Dual Phase I (auxiliary primal bounds in [-1, 1] with zero RHS) if needed.
+        if dual_infeas > 0 {
+            let saved_lo = self.sc_lo.clone();
+            let saved_up = self.sc_up.clone();
+            for j in 0..total {
+                let lo_fin = saved_lo[j].is_finite();
+                let up_fin = saved_up[j].is_finite();
+                let (p1_lo, p1_up) = match (lo_fin, up_fin) {
+                    (true, true) => (0.0, 0.0),
+                    (true, false) => (0.0, 1.0),
+                    (false, true) => (-1.0, 0.0),
+                    (false, false) => (-1.0, 1.0),
+                };
+                self.sc_lo[j] = p1_lo;
+                self.sc_up[j] = p1_up;
+                if self.status[j] != VarStatus::Basic {
+                    if p1_lo == p1_up {
+                        self.status[j] = VarStatus::Fixed;
+                    } else if self.rc[j] >= 0.0 {
+                        self.status[j] = VarStatus::AtLower;
+                    } else {
+                        self.status[j] = VarStatus::AtUpper;
+                    }
+                }
+            }
+            self.phase1_zero_rhs = true;
+            self.recompute_primal_and_obj();
+
+            let p1_opts = SolveOptions {
+                max_iters: (opts.max_iters / 2).max(1),
+                deadline: opts.deadline,
+                obj_cutoff: None,
+                exact_cutoff: None,
+                allow_refactor: opts.allow_refactor,
+                strict_optimal: false,
+            };
+            let p1_out = self.solve(&p1_opts, is_int);
+            phase1_pivots = p1_out.pivots;
+
+            // Always restore original bounds & RHS mode before proceeding or returning.
+            self.phase1_zero_rhs = false;
+            self.sc_lo.copy_from_slice(&saved_lo);
+            self.sc_up.copy_from_slice(&saved_up);
+            if self.perturbed {
+                self.unperturb_costs();
+            }
+
+            if p1_out.status != SolveStatus::Optimal {
+                return SolveOutcome {
+                    status: if p1_out.status == SolveStatus::TimeLimit {
+                        SolveStatus::TimeLimit
+                    } else {
+                        SolveStatus::Failed
+                    },
+                    pivots: phase1_pivots,
+                    obj: 0.0,
+                    rigorous_bound: None,
+                };
+            }
+
+            // Refresh LU & reduced costs cleanly at the end of Phase I.
+            if self.lu.eta_count() > 0 {
+                if self.lu.factorize(&self.lp, &self.basic_var).is_err() {
+                    return SolveOutcome {
+                        status: SolveStatus::Failed,
+                        pivots: phase1_pivots,
+                        obj: 0.0,
+                        rigorous_bound: None,
+                    };
+                }
+            }
+            self.recompute_duals_and_rc();
+
+            // Re-assign nonbasic statuses on original bounds & verify dual feasibility.
+            let dual_check_tol = 1e-5 * (1.0 + self.lp.c_max_abs);
+            for j in 0..total {
+                if self.status[j] == VarStatus::Basic {
+                    continue;
+                }
+                let lo = self.sc_lo[j];
+                let up = self.sc_up[j];
+                let rc = self.rc[j];
+                if lo == up && lo.is_finite() {
+                    self.status[j] = VarStatus::Fixed;
+                } else if lo.is_finite() && up.is_finite() {
+                    self.status[j] = if rc >= 0.0 {
+                        VarStatus::AtLower
+                    } else {
+                        VarStatus::AtUpper
+                    };
+                } else if lo.is_finite() {
+                    self.status[j] = VarStatus::AtLower;
+                    if rc < -dual_check_tol {
+                        return SolveOutcome {
+                            status: SolveStatus::Failed,
+                            pivots: phase1_pivots,
+                            obj: 0.0,
+                            rigorous_bound: None,
+                        };
+                    }
+                } else if up.is_finite() {
+                    self.status[j] = VarStatus::AtUpper;
+                    if rc > dual_check_tol {
+                        return SolveOutcome {
+                            status: SolveStatus::Failed,
+                            pivots: phase1_pivots,
+                            obj: 0.0,
+                            rigorous_bound: None,
+                        };
+                    }
+                } else {
+                    self.status[j] = VarStatus::Free;
+                    if rc.abs() > dual_check_tol {
+                        return SolveOutcome {
+                            status: SolveStatus::Failed,
+                            pivots: phase1_pivots,
+                            obj: 0.0,
+                            rigorous_bound: None,
+                        };
+                    }
+                }
+            }
+            self.dse.fill(1.0);
+        }
+
+        // 5. Dual Phase II on original bounds and RHS.
+        self.recompute_primal_and_obj();
+        self.has_basis = true;
+        let mut p2_opts = *opts;
+        p2_opts.max_iters = opts.max_iters.saturating_sub(phase1_pivots);
+        let mut out = self.solve(&p2_opts, is_int);
+        out.pivots += phase1_pivots;
+        if out.status != SolveStatus::Optimal {
+            self.has_basis = false;
+        }
+        out
     }
 
     /// Run Dual Revised Simplex (Phase II) from the currently loaded dual-feasible
@@ -2112,6 +2464,7 @@ impl SimplexSolver {
 
         // General multi-breakpoint BFRT + Harris pass 2 in O(k) via partial
         // selection (only sorts the tiny final window containing bp_idx).
+        let stop_tol = 1e-11 * (1.0 + viol);
         let mut lo = 0usize;
         let mut hi = self.cands.len();
         let mut slope = viol;
@@ -2129,7 +2482,7 @@ impl SimplexSolver {
                     break;
                 }
             }
-            if has_inf || slope - sum_drop <= 0.0 {
+            if has_inf || slope - sum_drop <= stop_tol {
                 hi = mid + 1;
                 step = ((hi - lo) / 2).max(16);
             } else {
@@ -2150,15 +2503,15 @@ impl SimplexSolver {
             } else {
                 INF
             };
-            if slope - drop <= 0.0 {
+            if slope - drop <= stop_tol {
                 bp_idx = idx;
                 break;
             }
             slope -= drop;
         }
 
-        if bp_idx == self.cands.len() && hi < self.cands.len() {
-            // Floating-point non-associativity between block sum and sequential subtraction.
+        if bp_idx == self.cands.len() && (hi < self.cands.len() || slope <= 0.5 * PRIMAL_TOL) {
+            // Exact-zero cancellation / floating-point non-associativity on last breakpoint.
             bp_idx = hi - 1;
         }
         if bp_idx == self.cands.len() {
