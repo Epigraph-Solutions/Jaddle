@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::common::Rng;
-use crate::simplex::lu::{LuFactor, LuWorkspace, SparseVec};
+use crate::simplex::lu::{FtranKind, LuFactor, LuWorkspace, SparseVec};
 use crate::simplex::matrix::TreeLp;
 
 const INF: f64 = f64::INFINITY;
@@ -805,7 +805,7 @@ impl SimplexSolver {
                         .add(self.lp.csc_idx[k], self.lp.sc_csc_val[k] * dx);
                 }
             }
-            self.lu.ftran(&self.rhs_sparse, &mut self.alpha_q, &mut self.ws);
+            self.lu.ftran(&self.rhs_sparse, FtranKind::Flips, &mut self.alpha_q, &mut self.ws);
             for &i in &self.alpha_q.indices {
                 self.xb[i] -= self.alpha_q.values[i];
             }
@@ -998,7 +998,7 @@ impl SimplexSolver {
                 self.rhs_sparse.set(self.lp.csc_idx[k], v);
             }
         }
-        self.lu.ftran(&self.rhs_sparse, &mut self.alpha_q, &mut self.ws);
+        self.lu.ftran(&self.rhs_sparse, FtranKind::Column, &mut self.alpha_q, &mut self.ws);
         for &i in &self.alpha_q.indices {
             self.xb[i] -= self.alpha_q.values[i] * dx;
         }
@@ -1811,7 +1811,7 @@ impl SimplexSolver {
                         }
                     }
                 }
-                self.lu.ftran(&self.rhs_sparse, &mut self.tau, &mut self.ws);
+                self.lu.ftran(&self.rhs_sparse, FtranKind::Flips, &mut self.tau, &mut self.ws);
                 for &i in &self.tau.indices {
                     self.xb[i] -= self.tau.values[i];
                 }
@@ -1822,7 +1822,7 @@ impl SimplexSolver {
             }
 
             // 8. Compute FTRAN tau = B^{-1} rho for exact Forrest–Goldfarb DSE update.
-            self.lu.ftran(&self.rho, &mut self.tau, &mut self.ws);
+            self.lu.ftran(&self.rho, FtranKind::Dse, &mut self.tau, &mut self.ws);
 
             // 9. Primal update.
             let leave_v = self.basic_var[best_p];
