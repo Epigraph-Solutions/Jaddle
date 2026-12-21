@@ -146,6 +146,53 @@ impl Default for SolveOptions {
     }
 }
 
+/// Why a solve returned `SolveStatus::Failed` (the caller then falls back to HiGHS).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FailReason {
+    BadInput,
+    SingularBasis,
+    SingularRefactor,
+    Phase1NotOptimal,
+    Phase1DualInfeasible,
+    CleanupDualInfeasible,
+    CleanupRounds,
+    Residual,
+    BadRho,
+    FarkasUnverified,
+    RatioNumerical,
+    PivotMismatch,
+}
+
+impl FailReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailReason::BadInput => "bad_input",
+            FailReason::SingularBasis => "singular_basis",
+            FailReason::SingularRefactor => "singular_refactor",
+            FailReason::Phase1NotOptimal => "phase1_not_optimal",
+            FailReason::Phase1DualInfeasible => "phase1_dual_infeasible",
+            FailReason::CleanupDualInfeasible => "cleanup_dual_infeasible",
+            FailReason::CleanupRounds => "cleanup_rounds",
+            FailReason::Residual => "residual",
+            FailReason::BadRho => "bad_rho",
+            FailReason::FarkasUnverified => "farkas_unverified",
+            FailReason::RatioNumerical => "ratio_numerical",
+            FailReason::PivotMismatch => "pivot_mismatch",
+        }
+    }
+}
+
+/// Work counters accumulated over a session's lifetime.
+#[derive(Clone, Copy, Default)]
+pub struct SolveStats {
+    pub pivots: u64,
+    pub degenerate: u64,
+    pub flips: u64,
+    pub refactors: u64,
+    pub perturbations: u64,
+    pub last_fail: Option<FailReason>,
+}
+
 pub struct SolveOutcome {
     pub status: SolveStatus,
     pub pivots: usize,
@@ -222,6 +269,7 @@ pub struct SimplexSolver {
 
     /// Set to true if `lu.factorize` was called after a snapshot was taken.
     mutated_lu: bool,
+    pub stats: SolveStats,
     has_basis: bool,
     primal_verified: bool,
     phase1_zero_rhs: bool,
@@ -271,6 +319,7 @@ impl SimplexSolver {
             infeas_pos: vec![NONE_U32; m],
             last_farkas: None,
             mutated_lu: false,
+            stats: SolveStats::default(),
             has_basis: false,
             primal_verified: false,
             phase1_zero_rhs: false,
@@ -1113,6 +1162,7 @@ impl SimplexSolver {
             }
         }
         self.perturbed = true;
+        self.stats.perturbations += 1;
     }
 
     fn unperturb_costs(&mut self) {
@@ -1138,12 +1188,7 @@ impl SimplexSolver {
         let m = self.lp.m;
         let total = n + m;
         if lower.len() != n || upper.len() != n {
-            return SolveOutcome {
-                status: SolveStatus::Failed,
-                pivots: 0,
-                obj: 0.0,
-                rigorous_bound: None,
-            };
+            return self.fail(FailReason::BadInput, 0);
         }
 
         // 1. Load bounds and check trivial empty box.
@@ -1269,12 +1314,7 @@ impl SimplexSolver {
                 self.status[s] = VarStatus::Basic;
             }
             if self.lu.factorize(&self.lp, &self.basic_var).is_err() {
-                return SolveOutcome {
-                    status: SolveStatus::Failed,
-                    pivots: 0,
-                    obj: 0.0,
-                    rigorous_bound: None,
-                };
+                return self.fail(FailReason::SingularBasis, 0);
             }
         }
         self.mutated_lu = false;
@@ -1366,27 +1406,26 @@ impl SimplexSolver {
             }
 
             if p1_out.status != SolveStatus::Optimal {
-                return SolveOutcome {
-                    status: if p1_out.status == SolveStatus::TimeLimit {
-                        SolveStatus::TimeLimit
-                    } else {
-                        SolveStatus::Failed
-                    },
-                    pivots: phase1_pivots,
-                    obj: 0.0,
-                    rigorous_bound: None,
+                if p1_out.status == SolveStatus::TimeLimit {
+                    return SolveOutcome {
+                        status: SolveStatus::TimeLimit,
+                        pivots: phase1_pivots,
+                        obj: 0.0,
+                        rigorous_bound: None,
+                    };
+                }
+                // Keep the specific reason when Phase I itself failed.
+                let reason = match p1_out.status {
+                    SolveStatus::Failed => self.stats.last_fail.unwrap_or(FailReason::Phase1NotOptimal),
+                    _ => FailReason::Phase1NotOptimal,
                 };
+                return self.fail(reason, phase1_pivots);
             }
 
             // Refresh LU & reduced costs cleanly at the end of Phase I.
             if self.lu.eta_count() > 0 {
                 if self.lu.factorize(&self.lp, &self.basic_var).is_err() {
-                    return SolveOutcome {
-                        status: SolveStatus::Failed,
-                        pivots: phase1_pivots,
-                        obj: 0.0,
-                        rigorous_bound: None,
-                    };
+                    return self.fail(FailReason::SingularBasis, phase1_pivots);
                 }
             }
             self.recompute_duals_and_rc();
@@ -1411,32 +1450,17 @@ impl SimplexSolver {
                 } else if lo.is_finite() {
                     self.status[j] = VarStatus::AtLower;
                     if rc < -dual_check_tol {
-                        return SolveOutcome {
-                            status: SolveStatus::Failed,
-                            pivots: phase1_pivots,
-                            obj: 0.0,
-                            rigorous_bound: None,
-                        };
+                        return self.fail(FailReason::Phase1DualInfeasible, phase1_pivots);
                     }
                 } else if up.is_finite() {
                     self.status[j] = VarStatus::AtUpper;
                     if rc > dual_check_tol {
-                        return SolveOutcome {
-                            status: SolveStatus::Failed,
-                            pivots: phase1_pivots,
-                            obj: 0.0,
-                            rigorous_bound: None,
-                        };
+                        return self.fail(FailReason::Phase1DualInfeasible, phase1_pivots);
                     }
                 } else {
                     self.status[j] = VarStatus::Free;
                     if rc.abs() > dual_check_tol {
-                        return SolveOutcome {
-                            status: SolveStatus::Failed,
-                            pivots: phase1_pivots,
-                            obj: 0.0,
-                            rigorous_bound: None,
-                        };
+                        return self.fail(FailReason::Phase1DualInfeasible, phase1_pivots);
                     }
                 }
             }
@@ -1473,6 +1497,7 @@ impl SimplexSolver {
         let mut consecutive_refactors = 0usize;
         let mut cleanup_rounds = 0usize;
         self.last_farkas = None;
+        self.stats.last_fail = None;
 
         // Quick pre-pivot cutoff check (nonbasic shift may already exceed cutoff!).
         if let Some(cut) = opts.obj_cutoff {
@@ -1570,12 +1595,7 @@ impl SimplexSolver {
                                     self.status[j] = VarStatus::AtUpper;
                                     flipped_any = true;
                                 } else if self.rc[j] < -1e-5 {
-                                    return SolveOutcome {
-                                        status: SolveStatus::Failed,
-                                        pivots,
-                                        obj: self.obj,
-                                        rigorous_bound: None,
-                                    };
+                                    return self.fail(FailReason::CleanupDualInfeasible, pivots);
                                 }
                             }
                             VarStatus::AtUpper if self.rc[j] > DUAL_TOL => {
@@ -1583,12 +1603,7 @@ impl SimplexSolver {
                                     self.status[j] = VarStatus::AtLower;
                                     flipped_any = true;
                                 } else if self.rc[j] > 1e-5 {
-                                    return SolveOutcome {
-                                        status: SolveStatus::Failed,
-                                        pivots,
-                                        obj: self.obj,
-                                        rigorous_bound: None,
-                                    };
+                                    return self.fail(FailReason::CleanupDualInfeasible, pivots);
                                 }
                             }
                             _ => {}
@@ -1600,12 +1615,7 @@ impl SimplexSolver {
                         if cleanup_rounds <= 4 {
                             continue;
                         }
-                        return SolveOutcome {
-                            status: SolveStatus::Failed,
-                            pivots,
-                            obj: self.obj,
-                            rigorous_bound: None,
-                        };
+                        return self.fail(FailReason::CleanupRounds, pivots);
                     }
                     self.recompute_primal_and_obj();
                 }
@@ -1625,12 +1635,7 @@ impl SimplexSolver {
                             self.recompute_primal_and_obj();
                             continue;
                         }
-                        return SolveOutcome {
-                            status: SolveStatus::Failed,
-                            pivots,
-                            obj: self.obj,
-                            rigorous_bound: None,
-                        };
+                        return self.fail(FailReason::Residual, pivots);
                     }
                     self.primal_verified = true;
                 }
@@ -1658,12 +1663,7 @@ impl SimplexSolver {
                         continue;
                     }
                 }
-                return SolveOutcome {
-                    status: SolveStatus::Failed,
-                    pivots,
-                    obj: self.obj,
-                    rigorous_bound: None,
-                };
+                return self.fail(FailReason::BadRho, pivots);
             }
             self.dse[best_p] = rho_norm2.max(MIN_DSE);
 
@@ -1750,12 +1750,7 @@ impl SimplexSolver {
                         }
                     }
                     // Could not certify infeasibility rigorously -> fall back to HiGHS!
-                    return SolveOutcome {
-                        status: SolveStatus::Failed,
-                        pivots,
-                        obj: self.obj,
-                        rigorous_bound: None,
-                    };
+                    return self.fail(FailReason::FarkasUnverified, pivots);
                 }
                 RatioOutcome::Numerical => {
                     if opts.allow_refactor && self.lu.eta_count() > 0 && consecutive_refactors < 2 {
@@ -1764,12 +1759,7 @@ impl SimplexSolver {
                             continue;
                         }
                     }
-                    return SolveOutcome {
-                        status: SolveStatus::Failed,
-                        pivots,
-                        obj: self.obj,
-                        rigorous_bound: None,
-                    };
+                    return self.fail(FailReason::RatioNumerical, pivots);
                 }
             };
 
@@ -1798,12 +1788,7 @@ impl SimplexSolver {
                         continue;
                     }
                 }
-                return SolveOutcome {
-                    status: SolveStatus::Failed,
-                    pivots,
-                    obj: self.obj,
-                    rigorous_bound: None,
-                };
+                return self.fail(FailReason::PivotMismatch, pivots);
             }
             consecutive_refactors = 0;
 
@@ -1928,16 +1913,14 @@ impl SimplexSolver {
                 if opts.allow_refactor && self.refactorize_and_recompute().is_ok() {
                     // recovered
                 } else {
-                    return SolveOutcome {
-                        status: SolveStatus::Failed,
-                        pivots,
-                        obj: self.obj,
-                        rigorous_bound: None,
-                    };
+                    return self.fail(FailReason::SingularRefactor, pivots);
                 }
             }
 
             pivots += 1;
+            self.stats.pivots += 1;
+            self.stats.flips += bp_flips_len as u64;
+            self.stats.degenerate += u64::from(theta <= 0.0);
 
             // 14. Adaptive anti-cycling cost perturbation.
             if !self.perturbed && degenerate_streak >= PERTURB_TRIGGER_STALL {
@@ -1949,12 +1932,7 @@ impl SimplexSolver {
             {
                 if opts.allow_refactor {
                     if self.refactorize_and_recompute().is_err() {
-                        return SolveOutcome {
-                            status: SolveStatus::Failed,
-                            pivots,
-                            obj: self.obj,
-                            rigorous_bound: None,
-                        };
+                        return self.fail(FailReason::SingularRefactor, pivots);
                     }
                 }
             }
@@ -1993,7 +1971,20 @@ impl SimplexSolver {
         }
     }
 
+    /// `Failed` outcome with its reason recorded in `stats.last_fail`.
+    #[cold]
+    fn fail(&mut self, reason: FailReason, pivots: usize) -> SolveOutcome {
+        self.stats.last_fail = Some(reason);
+        SolveOutcome {
+            status: SolveStatus::Failed,
+            pivots,
+            obj: self.obj,
+            rigorous_bound: None,
+        }
+    }
+
     fn refactorize_and_recompute(&mut self) -> Result<(), &'static str> {
+        self.stats.refactors += 1;
         self.lu
             .factorize(&self.lp, &self.basic_var)
             .map_err(|_| "singular on refactor")?;

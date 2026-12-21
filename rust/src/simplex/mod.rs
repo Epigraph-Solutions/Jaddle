@@ -215,6 +215,20 @@ impl PySimplexSession {
         self.last_strong_farkas.clear();
     }
 
+    /// Work counters since the session was created, and the reason for the
+    /// last `"failed"` solve (`None` if the last solve did not fail).
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let st = &self.solver.stats;
+        let d = PyDict::new(py);
+        d.set_item("pivots", st.pivots)?;
+        d.set_item("degenerate", st.degenerate)?;
+        d.set_item("flips", st.flips)?;
+        d.set_item("refactors", st.refactors)?;
+        d.set_item("perturbations", st.perturbations)?;
+        d.set_item("last_fail", st.last_fail.map(|r| r.as_str()))?;
+        Ok(d)
+    }
+
     /// Take verified normalized Farkas terms `(constant, r)` from the last
     /// `solve_node` infeasible result (if any).
     fn take_farkas_terms<'py>(&mut self, py: Python<'py>) -> Option<(f64, Bound<'py, PyArray1<f64>>)> {

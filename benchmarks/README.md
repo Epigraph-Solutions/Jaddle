@@ -49,6 +49,7 @@ comment lists the remaining fairness choices.
 |---|---|---|---|
 | `benchmark.py` | HiGHS | Yes. A HiGHS solve (`simplex` by default) is used as a ground-truth objective oracle, and the relative gap to it is reported. | `benchmark_results.csv` |
 | `benchmark_mpax.py` | HiGHS, or none | Off by default: both solvers are judged by the shared certificate re-check. `--highs-solver` adds a HiGHS solve and reports each solver's relative gap to it. | `benchmark_mpax_results.csv` |
+| `benchmark_simplex.py` | None | Yes. Jaddle's native dual simplex and HiGHS's simplex solve the same cold, child and strong-branching LPs on one thread, and every optimum is compared. | None (`--json FILE` writes one) |
 
 CSVs are written to the repo root. `benchmark.py` rewrites its CSV after every
 instance, so a crash partway through a sweep keeps the results so far. It also
