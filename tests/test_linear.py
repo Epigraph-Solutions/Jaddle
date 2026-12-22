@@ -1902,3 +1902,75 @@ def test_solve_many_reuses_its_compile_across_sparsity_patterns(monkeypatch):
         assert np.all(np.asarray(out["converged"]))
         if k:
             assert len(traces) == before  # compiled once, for the first
+
+
+def test_scale_problem_jaddle_lp_matches_scipy_lp():
+    lp_scipy = random_lp(seed=11)
+    lp_jaddle = jl.to_jaddle_sparse(lp_scipy)
+    for cost_col_floor in (0.0, 1e-2):
+        s1, dr1, dc1, cm1 = jl.scale_problem(lp_scipy, cost_col_floor=cost_col_floor)
+        s2, dr2, dc2, cm2 = jl.scale_problem(lp_jaddle, cost_col_floor=cost_col_floor)
+        np.testing.assert_allclose(np.asarray(dr2), np.asarray(dr1), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(dc2), np.asarray(dc1), rtol=1e-12, atol=1e-12)
+        assert cm2 == pytest.approx(cm1, rel=1e-12, abs=1e-12)
+        np.testing.assert_allclose(np.asarray(s2.c), np.asarray(s1.c), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(s2.b), np.asarray(s1.b), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            np.asarray(s2.A.data), np.asarray(s1.A.data), rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            np.asarray(s2.A_T.data), np.asarray(s1.A_T.data), rtol=1e-12, atol=1e-12
+        )
+
+
+def test_solve_csr_matches_bcoo(monkeypatch):
+    lp = jl.to_jaddle_sparse(random_lp(seed=13))
+    r_bcoo = jl.solve(lp, **TIGHT)
+    assert r_bcoo["converged"]
+
+    # Force the CSR SpMV path regardless of nnz / backend.
+    monkeypatch.setattr(
+        jl,
+        "_maybe_gpu_csr",
+        lambda m, force_batched=False: (
+            jl._bcoo_to_csr_arrays(m.A.data, m.A.indices, m.A.shape[0]),
+            jl._bcoo_to_csr_arrays(m.A_T.data, m.A_T.indices, m.A_T.shape[0]),
+        ),
+    )
+    r_csr = jl.solve(lp, **TIGHT)
+    assert r_csr["converged"]
+    np.testing.assert_allclose(
+        np.asarray(r_csr["solution"].primal),
+        np.asarray(r_bcoo["solution"].primal),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    # Also exercise CSR under vmap (solve_many), including report_best=False.
+    lower, upper = _boxes(lp, 3, seed=5)
+    for report_best in (True, False):
+        out = jl.solve_many(lp, lower, upper, max_epochs=20, report_best=report_best)
+        assert np.all(np.isfinite(np.asarray(out["solution"].primal)))
+
+
+def test_reflected_halpern_returns_feasible_iterate():
+    # Reflected Halpern keeps the dynamic iterate z_{k+1} unprojected, so
+    # verify that the reported/returned solution (taken from T(z_k)) strictly
+    # satisfies primal bounds and dual non-negativity, even without averaging
+    # and with per-epoch re-anchoring.
+    lp = random_lp(seed=17)
+    ref = reference_objective(lp)
+    for extra in (
+        {"average": False, "report_best": False},
+        {"halpern_reanchor_per_epoch": True},
+    ):
+        r = solve(lp, update_mode="halpern", **extra)
+        assert_certified(lp, r, ref)
+        x = np.asarray(r["solution"].primal)
+        y_ineq = np.asarray(r["solution"].dual_ineq)
+        assert np.all(x >= lp.lower_bounds - 1e-12)
+        assert np.all(x <= lp.upper_bounds + 1e-12)
+        assert np.all(y_ineq >= -1e-12)
+
+
+

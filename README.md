@@ -236,7 +236,7 @@ some refinements of our own.
 |---|---|
 | `"alternating"` (default) | Gauss–Seidel primal–dual iteration: a primal step, then a dual step evaluated at the new primal iterate. |
 | `"pdhg"` | Chambolle–Pock PDHG: the dual step is taken at the extrapolated point `2x⁽ᵏ⁺¹⁾ − x⁽ᵏ⁾`. |
-| `"halpern"` | Restarted Halpern-anchored PDHG. Each step blends the PDHG update back towards an anchor point, which accelerates convergence of the last iterate. Best used with restarts. |
+| `"halpern"` | Restarted reflected Halpern PDHG (`rHPDHG`). Each step blends the reflected PDHG update `2T(z) − z` back towards an anchor point, accelerating convergence of the last iterate. Best used with restarts. |
 
 **Adaptive step size.** All modes use a cuPDLP-style adaptive step. At every
 iteration the step `η` is checked against a local estimate of the interaction
