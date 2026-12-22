@@ -62,12 +62,12 @@ pub struct TreeLp {
 
     // CSC of A (n columns; explicit zeros dropped, row indices sorted).
     pub csc_ptr: Vec<usize>,
-    pub csc_idx: Vec<usize>,
+    pub csc_idx: Vec<u32>,
     pub csc_val: Vec<f64>,
 
     // CSR of A (m rows; built from CSC, col indices sorted).
     pub csr_ptr: Vec<usize>,
-    pub csr_idx: Vec<usize>,
+    pub csr_idx: Vec<u32>,
     pub csr_val: Vec<f64>,
 
     // Power-of-2 Ruiz equilibration: A_sc = diag(row_scale) * A * diag(col_scale).
@@ -141,7 +141,7 @@ impl TreeLp {
             }
             for &(r, v) in &col_buf {
                 if v != 0.0 {
-                    csc_idx.push(r);
+                    csc_idx.push(r as u32);
                     csc_val.push(v);
                 }
             }
@@ -153,19 +153,19 @@ impl TreeLp {
         let nnz = csc_val.len();
         let mut csr_ptr = vec![0usize; m + 1];
         for &r in &csc_idx {
-            csr_ptr[r + 1] += 1;
+            csr_ptr[r as usize + 1] += 1;
         }
         for i in 0..m {
             csr_ptr[i + 1] += csr_ptr[i];
         }
-        let mut csr_idx = vec![0usize; nnz];
+        let mut csr_idx = vec![0u32; nnz];
         let mut csr_val = vec![0.0_f64; nnz];
         let mut cursor = csr_ptr[..m].to_vec();
         for j in 0..n {
             for k in csc_ptr[j]..csc_ptr[j + 1] {
-                let r = csc_idx[k];
+                let r = csc_idx[k] as usize;
                 let pos = cursor[r];
-                csr_idx[pos] = j;
+                csr_idx[pos] = j as u32;
                 csr_val[pos] = csc_val[k];
                 cursor[r] = pos + 1;
             }
@@ -199,7 +199,7 @@ impl TreeLp {
                 for j in 0..n {
                     let cs = col_scale[j];
                     for k in csc_ptr[j]..csc_ptr[j + 1] {
-                        let r = csc_idx[k];
+                        let r = csc_idx[k] as usize;
                         let av = (row_scale[r] * csc_val[k] * cs).abs();
                         if av > r_norm[r] {
                             r_norm[r] = av;
@@ -216,7 +216,7 @@ impl TreeLp {
                     let cs = col_scale[j];
                     let mut mx = 0.0_f64;
                     for k in csc_ptr[j]..csc_ptr[j + 1] {
-                        let av = (row_scale[csc_idx[k]] * csc_val[k] * cs).abs();
+                        let av = (row_scale[csc_idx[k] as usize] * csc_val[k] * cs).abs();
                         if av > mx {
                             mx = av;
                         }
@@ -241,14 +241,14 @@ impl TreeLp {
             for j in 0..n {
                 let cs = col_scale[j];
                 for k in csc_ptr[j]..csc_ptr[j + 1] {
-                    sc_csc_val[k] = row_scale[csc_idx[k]] * csc_val[k] * cs;
+                    sc_csc_val[k] = row_scale[csc_idx[k] as usize] * csc_val[k] * cs;
                 }
             }
             let mut sc_csr_val = vec![0.0; nnz];
             for i in 0..m {
                 let rs = row_scale[i];
                 for k in csr_ptr[i]..csr_ptr[i + 1] {
-                    sc_csr_val[k] = rs * csr_val[k] * col_scale[csr_idx[k]];
+                    sc_csr_val[k] = rs * csr_val[k] * col_scale[csr_idx[k] as usize];
                 }
             }
             (sc_c, sc_b, sc_csc_val, sc_csr_val)
@@ -338,7 +338,7 @@ impl TreeLp {
             }
             row_buf.sort_unstable_by_key(|&(j, _)| j);
             for &(j, v) in &row_buf {
-                csr_idx.push(j);
+                csr_idx.push(j as u32);
                 csr_val.push(v);
             }
             csr_ptr.push(csr_idx.len());
@@ -348,19 +348,19 @@ impl TreeLp {
         let nnz = csr_val.len();
         let mut csc_ptr = vec![0usize; self.n + 1];
         for &j in &csr_idx {
-            csc_ptr[j + 1] += 1;
+            csc_ptr[j as usize + 1] += 1;
         }
         for j in 0..self.n {
             csc_ptr[j + 1] += csc_ptr[j];
         }
-        let mut csc_idx = vec![0usize; nnz];
+        let mut csc_idx = vec![0u32; nnz];
         let mut csc_val = vec![0.0_f64; nnz];
         let mut cursor = csc_ptr[..self.n].to_vec();
         for i in 0..new_m {
             for k in csr_ptr[i]..csr_ptr[i + 1] {
-                let j = csr_idx[k];
+                let j = csr_idx[k] as usize;
                 let pos = cursor[j];
-                csc_idx[pos] = i;
+                csc_idx[pos] = i as u32;
                 csc_val[pos] = csr_val[k];
                 cursor[j] = pos + 1;
             }
@@ -373,7 +373,7 @@ impl TreeLp {
         for i in self.m..new_m {
             let mut mx = 0.0_f64;
             for k in csr_ptr[i]..csr_ptr[i + 1] {
-                let av = (csr_val[k] * self.col_scale[csr_idx[k]]).abs();
+                let av = (csr_val[k] * self.col_scale[csr_idx[k] as usize]).abs();
                 if av > mx {
                     mx = av;
                 }
@@ -397,14 +397,14 @@ impl TreeLp {
             for j in 0..self.n {
                 let cs = col_scale[j];
                 for k in csc_ptr[j]..csc_ptr[j + 1] {
-                    sc_csc_val[k] = row_scale[csc_idx[k]] * csc_val[k] * cs;
+                    sc_csc_val[k] = row_scale[csc_idx[k] as usize] * csc_val[k] * cs;
                 }
             }
             let mut sc_csr_val = vec![0.0; nnz];
             for i in 0..new_m {
                 let rs = row_scale[i];
                 for k in csr_ptr[i]..csr_ptr[i + 1] {
-                    sc_csr_val[k] = rs * csr_val[k] * col_scale[csr_idx[k]];
+                    sc_csr_val[k] = rs * csr_val[k] * col_scale[csr_idx[k] as usize];
                 }
             }
             (sc_c, sc_b, sc_csc_val, sc_csr_val)
@@ -460,7 +460,7 @@ impl TreeLp {
         for j in 0..self.n {
             let mut s = 0.0_f64;
             for k in self.csc_ptr[j]..self.csc_ptr[j + 1] {
-                let i = self.csc_idx[k];
+                let i = self.csc_idx[k] as usize;
                 let yi = if i >= self.n_eq && y[i] < 0.0 { 0.0 } else { y[i] };
                 s += self.csc_val[k] * yi;
             }
@@ -519,7 +519,7 @@ impl TreeLp {
         for j in 0..self.n {
             let mut s = 0.0_f64;
             for k in self.csc_ptr[j]..self.csc_ptr[j + 1] {
-                let i = self.csc_idx[k];
+                let i = self.csc_idx[k] as usize;
                 let yi = if i >= self.n_eq && y[i] < 0.0 { 0.0 } else { y[i] };
                 s += self.csc_val[k] * yi;
             }
@@ -618,7 +618,7 @@ impl TreeLp {
         for j in 0..self.n {
             let mut rj = 0.0_f64;
             for k in self.csc_ptr[j]..self.csc_ptr[j + 1] {
-                let i = self.csc_idx[k];
+                let i = self.csc_idx[k] as usize;
                 let yi = if i >= self.n_eq && ray[i] < 0.0 {
                     0.0
                 } else {
@@ -675,7 +675,7 @@ impl TreeLp {
         for j in 0..self.n {
             let mut rj = 0.0_f64;
             for k in self.csc_ptr[j]..self.csc_ptr[j + 1] {
-                let i = self.csc_idx[k];
+                let i = self.csc_idx[k] as usize;
                 let yi = if i >= self.n_eq && ray[i] < 0.0 {
                     0.0
                 } else {

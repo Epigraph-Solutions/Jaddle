@@ -89,6 +89,16 @@ def run_model(path, args):
     if res[0] == "optimal" and status == "optimal":
         cold["agrees"] = agrees(float(mip.c @ res[1]), float(mip.c @ highs.getSolution().col_value))
     out["cold"] = cold
+    if args.seeds:
+        # One pivot path says little about a degenerate LP: repeat with other
+        # perturbations.
+        cold["seeds"] = []
+        for seed in range(1, args.seeds + 1):
+            session = spx.SimplexSession(lp, seed)
+            start = time.perf_counter()
+            res = session.solve_cold(lo, up, ints, 1_000_000, float(args.seconds))
+            seconds = time.perf_counter() - start
+            cold["seeds"].append((res[0], res[5], 1e3 * seconds))
     if args.cold_only or status != "optimal":
         return out
 
@@ -155,6 +165,14 @@ def show(r):
             f"          degenerate={s['degenerate']} flips={s['flips']} "
             f"refactors={s['refactors']} perturbations={s['perturbations']}"
         )
+    if c.get("seeds"):
+        runs = sorted(c["seeds"], key=lambda t: t[2])
+        mid = runs[len(runs) // 2]
+        print(
+            f"          {len(runs)} seeds: median {mid[1]} piv {mid[2]:.0f} ms, "
+            f"range {runs[0][2]:.0f}-{runs[-1][2]:.0f} ms, "
+            f"{sum(t[0] == 'optimal' for t in runs)} optimal"
+        )
     if "child" in r:
         c, h, k = r["child"], r["highs_child"], r["children"]
         print(
@@ -176,6 +194,9 @@ def main():
     parser.add_argument("--jobs", type=int, default=2, help="models run at once (default 2)")
     parser.add_argument("--seconds", type=float, default=20.0, help="limit for each cold solve")
     parser.add_argument("--children", type=int, default=8, help="child LPs per model")
+    parser.add_argument(
+        "--seeds", type=int, default=0, help="also solve cold with this many perturbation seeds"
+    )
     parser.add_argument("--cold-only", action="store_true")
     parser.add_argument("--native", help="extension binary to load instead of the installed one")
     parser.add_argument("--json", help="also write the results to this file")
@@ -196,6 +217,7 @@ def main():
     names = [os.path.basename(p) for p in models]
     command = [sys.executable, os.path.abspath(__file__), "--worker"]
     command += ["--seconds", str(args.seconds), "--children", str(args.children)]
+    command += ["--seeds", str(args.seeds)]
     command += ["--cold-only"] if args.cold_only else []
     command += ["--native", os.path.abspath(args.native)] if args.native else []
 

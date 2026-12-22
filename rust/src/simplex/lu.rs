@@ -334,6 +334,32 @@ pub struct LuFactor {
     ft_s_val: Vec<f64>,
 
     pub max_growth: f64,
+    /// Buffers kept between factorizations.
+    peel: PeelBuffers,
+}
+
+/// Scratch for `LuFactor::factorize`: the basis matrix by row, active entry
+/// counts, and the adjacency lists of the block left after peeling.
+#[derive(Default)]
+struct PeelBuffers {
+    row_ptr: Vec<usize>,
+    row_col: Vec<u32>,
+    row_val: Vec<f64>,
+    fill: Vec<usize>,
+    row_cnt: Vec<u32>,
+    col_cnt: Vec<u32>,
+    row_queue: Vec<u32>,
+    col_queue: Vec<u32>,
+    row_done: Vec<bool>,
+    col_done: Vec<bool>,
+    rows: Vec<Vec<(usize, f64)>>,
+    cols: Vec<Vec<usize>>,
+}
+
+/// `v` emptied and refilled with `len` copies of `x`, keeping its allocation.
+fn reset<T: Clone>(v: &mut Vec<T>, len: usize, x: T) {
+    v.clear();
+    v.resize(len, x);
 }
 
 impl LuFactor {
@@ -374,6 +400,7 @@ impl LuFactor {
             ft_s_idx: Vec::new(),
             ft_s_val: Vec::new(),
             max_growth: 1.0,
+            peel: PeelBuffers::default(),
         }
     }
 
@@ -469,7 +496,6 @@ impl LuFactor {
         u_thresh: f64,
     ) -> Result<(), LuError> {
         let m = lp.m;
-        let n = lp.n;
         debug_assert_eq!(basic_var.len(), m);
         self.m = m;
         self.ver.clear();
@@ -514,103 +540,243 @@ impl LuFactor {
             return Ok(());
         }
 
-        // Assemble active basis submatrix in row + col adjacency form.
-        let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
-        let mut cols: Vec<Vec<usize>> = vec![Vec::new(); m];
-        let mut orig_max = 0.0_f64;
+        // Basis matrix by row (its columns are the LP's own CSC columns).
+        let mut peel = std::mem::take(&mut self.peel);
+        let result = self.factorize_inner(lp, basic_var, u_thresh, &mut peel);
+        self.peel = peel;
+        result
+    }
 
+    fn factorize_inner(
+        &mut self,
+        lp: &TreeLp,
+        basic_var: &[usize],
+        u_thresh: f64,
+        peel: &mut PeelBuffers,
+    ) -> Result<(), LuError> {
+        let (m, n) = (lp.m, lp.n);
+        let column = |p: usize| {
+            let v = basic_var[p];
+            if v < n { lp.csc_ptr[v]..lp.csc_ptr[v + 1] } else { 0..0 }
+        };
+        reset(&mut peel.row_ptr, m + 1, 0);
+        reset(&mut peel.col_cnt, m, 0);
         for p in 0..m {
-            let var = basic_var[p];
-            if var >= n {
-                let r = var - n;
-                rows[r].push((p, 1.0));
-                cols[p].push(r);
-                if 1.0 > orig_max {
-                    orig_max = 1.0;
+            if basic_var[p] >= n {
+                peel.row_ptr[basic_var[p] - n + 1] += 1;
+                peel.col_cnt[p] = 1;
+            } else {
+                let range = column(p);
+                peel.col_cnt[p] = range.len() as u32;
+                for &r in &lp.csc_idx[range] {
+                    peel.row_ptr[r as usize + 1] += 1;
+                }
+            }
+        }
+        peel.row_cnt.clear();
+        peel.row_cnt.extend(peel.row_ptr[1..].iter().map(|&c| c as u32));
+        if peel.row_cnt.contains(&0) || peel.col_cnt.contains(&0) {
+            return Err(LuError::Singular);
+        }
+        for r in 0..m {
+            peel.row_ptr[r + 1] += peel.row_ptr[r];
+        }
+        let nnz = peel.row_ptr[m];
+        reset(&mut peel.row_col, nnz, 0);
+        reset(&mut peel.row_val, nnz, 0.0);
+        peel.fill.clear();
+        peel.fill.extend_from_slice(&peel.row_ptr[..m]);
+        let mut orig_max = 0.0_f64;
+        for p in 0..m {
+            let mut put = |r: usize, v: f64| {
+                let at = peel.fill[r];
+                peel.row_col[at] = p as u32;
+                peel.row_val[at] = v;
+                peel.fill[r] = at + 1;
+                orig_max = orig_max.max(v.abs());
+            };
+            if basic_var[p] >= n {
+                put(basic_var[p] - n, 1.0);
+            } else {
+                for k in column(p) {
+                    put(lp.csc_idx[k] as usize, lp.sc_csc_val[k]);
+                }
+            }
+        }
+
+        let mut row_perm = std::mem::take(&mut self.row_perm);
+        let mut row_inv = std::mem::take(&mut self.row_inv);
+        let mut col_perm = std::mem::take(&mut self.col_perm);
+        let mut col_inv = std::mem::take(&mut self.col_inv);
+        let mut u_diag = std::mem::take(&mut self.u_diag);
+        let mut inv_u_diag = std::mem::take(&mut self.inv_u_diag);
+        for v in [&mut row_perm, &mut row_inv, &mut col_perm, &mut col_inv] {
+            reset(v, m, 0);
+        }
+        reset(&mut u_diag, m, 0.0);
+        reset(&mut inv_u_diag, m, 0.0);
+        let mut l_raw_ptr = std::mem::take(&mut self.l_col_ptr);
+        let mut l_raw_idx = std::mem::take(&mut self.l_col_idx);
+        let mut l_raw_val = std::mem::take(&mut self.l_col_val);
+        let mut u_raw_ptr = std::mem::take(&mut self.u_row_ptr);
+        let mut u_raw_idx = std::mem::take(&mut self.u_row_idx);
+        let mut u_raw_val = std::mem::take(&mut self.u_row_val);
+        for v in [&mut l_raw_ptr, &mut u_raw_ptr] {
+            v.clear();
+            v.push(0);
+        }
+        for v in [&mut l_raw_idx, &mut u_raw_idx] {
+            v.clear();
+        }
+        for v in [&mut l_raw_val, &mut u_raw_val] {
+            v.clear();
+        }
+
+        // Peel singletons, columns first: they need no elimination, and they
+        // are nearly all of a typical basis. A column singleton's row goes to
+        // U as it is; a row singleton's column goes to L, divided by the pivot.
+        reset(&mut peel.row_done, m, false);
+        reset(&mut peel.col_done, m, false);
+        peel.col_queue.clear();
+        peel.col_queue.extend((0..m as u32).filter(|&p| peel.col_cnt[p as usize] == 1));
+        peel.row_queue.clear();
+        peel.row_queue.extend((0..m as u32).filter(|&r| peel.row_cnt[r as usize] == 1));
+        let mut off = 0usize;
+        let (mut next_col, mut next_row) = (0usize, 0usize);
+        loop {
+            let (r, c) = if next_col < peel.col_queue.len() {
+                let c = peel.col_queue[next_col] as usize;
+                next_col += 1;
+                if peel.col_done[c] {
+                    continue;
+                }
+                let r = if basic_var[c] >= n {
+                    basic_var[c] - n
+                } else {
+                    match lp.csc_idx[column(c)].iter().find(|&&r| !peel.row_done[r as usize]) {
+                        Some(&r) => r as usize,
+                        None => return Err(LuError::Singular),
+                    }
+                };
+                (r, c)
+            } else if next_row < peel.row_queue.len() {
+                let r = peel.row_queue[next_row] as usize;
+                next_row += 1;
+                if peel.row_done[r] {
+                    continue;
+                }
+                let row = &peel.row_col[peel.row_ptr[r]..peel.row_ptr[r + 1]];
+                match row.iter().find(|&&c| !peel.col_done[c as usize]) {
+                    Some(&c) => (r, c as usize),
+                    None => return Err(LuError::Singular),
                 }
             } else {
-                let start = lp.csc_ptr[var];
-                let end = lp.csc_ptr[var + 1];
-                cols[p].reserve(end - start);
-                for k in start..end {
-                    let r = lp.csc_idx[k];
-                    let v = lp.sc_csc_val[k];
-                    if v != 0.0 {
-                        rows[r].push((p, v));
-                        cols[p].push(r);
-                        let av = v.abs();
-                        if av > orig_max {
-                            orig_max = av;
-                        }
+                break;
+            };
+            if peel.row_done[r] {
+                return Err(LuError::Singular);
+            }
+            peel.row_done[r] = true;
+            peel.col_done[c] = true;
+            let mut piv = 0.0_f64;
+            for k in peel.row_ptr[r]..peel.row_ptr[r + 1] {
+                let j = peel.row_col[k] as usize;
+                if j == c {
+                    piv = peel.row_val[k];
+                } else if !peel.col_done[j] {
+                    u_raw_idx.push(j as u32);
+                    u_raw_val.push(peel.row_val[k]);
+                    peel.col_cnt[j] -= 1;
+                    match peel.col_cnt[j] {
+                        0 => return Err(LuError::Singular),
+                        1 => peel.col_queue.push(j as u32),
+                        _ => {}
                     }
                 }
             }
-        }
-        if orig_max == 0.0 {
-            return Err(LuError::Singular);
-        }
-
-        let mut row_buckets = DegreeBuckets::new(m);
-        let mut col_buckets = DegreeBuckets::new(m);
-        let mut row_max = vec![0.0_f64; m];
-        let mut row_active = vec![true; m];
-        let mut col_active = vec![true; m];
-
-        let mut active_nnz = 0usize;
-        for r in 0..m {
-            let d = rows[r].len();
-            if d == 0 {
+            if piv.abs() < PIVOT_ABS_TOL {
                 return Err(LuError::Singular);
             }
-            active_nnz += d;
-            let mut mx = 0.0_f64;
-            for &(_, v) in &rows[r] {
-                let av = v.abs();
-                if av > mx {
-                    mx = av;
+            for k in column(c) {
+                let i = lp.csc_idx[k] as usize;
+                if !peel.row_done[i] {
+                    let mult = lp.sc_csc_val[k] / piv;
+                    if mult.abs() > DROP_TOL {
+                        l_raw_idx.push(i as u32);
+                        l_raw_val.push(mult);
+                    }
+                    peel.row_cnt[i] -= 1;
+                    match peel.row_cnt[i] {
+                        0 => return Err(LuError::Singular),
+                        1 => peel.row_queue.push(i as u32),
+                        _ => {}
+                    }
                 }
             }
-            row_max[r] = mx;
-            row_buckets.insert(r, d);
+            l_raw_ptr.push(l_raw_idx.len());
+            u_raw_ptr.push(u_raw_idx.len());
+            row_perm[off] = r as u32;
+            row_inv[r] = off as u32;
+            col_perm[off] = c as u32;
+            col_inv[c] = off as u32;
+            u_diag[off] = piv;
+            inv_u_diag[off] = 1.0 / piv;
+            off += 1;
         }
-        for c in 0..m {
-            let d = cols[c].len();
-            if d == 0 {
-                return Err(LuError::Singular);
+
+        // The block that is left, numbered 0..nk, in row + col adjacency form.
+        let nk = m - off;
+        let row_ids: Vec<u32> = (0..m as u32).filter(|&r| !peel.row_done[r as usize]).collect();
+        let col_ids: Vec<u32> = (0..m as u32).filter(|&c| !peel.col_done[c as usize]).collect();
+        debug_assert!(row_ids.len() == nk && col_ids.len() == nk);
+        for (i, &c) in col_ids.iter().enumerate() {
+            col_inv[c as usize] = i as u32; // local number until pivoted
+        }
+        let (rows, cols) = (&mut peel.rows, &mut peel.cols);
+        if rows.len() < nk {
+            rows.resize_with(nk, Vec::new);
+            cols.resize_with(nk, Vec::new);
+        }
+        rows[..nk].iter_mut().for_each(Vec::clear);
+        cols[..nk].iter_mut().for_each(Vec::clear);
+        let mut row_buckets = DegreeBuckets::new(nk);
+        let mut col_buckets = DegreeBuckets::new(nk);
+        let mut row_max = vec![0.0_f64; nk];
+        let mut row_active = vec![true; nk];
+        let mut col_active = vec![true; nk];
+        let mut active_nnz = 0usize;
+        for (i, &r) in row_ids.iter().enumerate() {
+            let r = r as usize;
+            for k in peel.row_ptr[r]..peel.row_ptr[r + 1] {
+                let c = peel.row_col[k] as usize;
+                if !peel.col_done[c] {
+                    let j = col_inv[c] as usize;
+                    rows[i].push((j, peel.row_val[k]));
+                    cols[j].push(i);
+                    row_max[i] = row_max[i].max(peel.row_val[k].abs());
+                }
             }
-            col_buckets.insert(c, d);
+            active_nnz += rows[i].len();
+            row_buckets.insert(i, rows[i].len());
+        }
+        for (j, col) in cols[..nk].iter().enumerate() {
+            col_buckets.insert(j, col.len());
         }
 
-        let mut row_perm = vec![0u32; m];
-        let mut row_inv = vec![0u32; m];
-        let mut col_perm = vec![0u32; m];
-        let mut col_inv = vec![0u32; m];
-        let mut u_diag = vec![0.0_f64; m];
-        let mut inv_u_diag = vec![0.0_f64; m];
-
-        let mut l_raw_ptr = Vec::with_capacity(m + 1);
-        let mut l_raw_idx: Vec<u32> = Vec::with_capacity(2 * m);
-        let mut l_raw_val = Vec::with_capacity(2 * m);
-        l_raw_ptr.push(0);
-
-        let mut u_raw_ptr = Vec::with_capacity(m + 1);
-        let mut u_raw_idx: Vec<u32> = Vec::with_capacity(2 * m);
-        let mut u_raw_val = Vec::with_capacity(2 * m);
-        u_raw_ptr.push(0);
-
-        let mut work_u = vec![0.0_f64; m];
-        let mut work_mark = vec![0u32; m];
+        let mut work_u = vec![0.0_f64; nk];
+        let mut work_mark = vec![0u32; nk];
         let mut work_stamp = 0u32;
-        let mut hit_mark = vec![0u32; m];
+        let mut hit_mark = vec![0u32; nk];
         let mut hit_stamp = 0u32;
         let mut piv_row_cols: Vec<usize> = Vec::with_capacity(64);
         let mut max_elem = orig_max;
 
-        for k in 0..m {
+        for step in 0..nk {
+            let k = off + step;
             // Switch to a cache-friendly contiguous dense Schur-complement LU
             // once the remaining active block is sufficiently dense (no
             // singletons left, >= 20% density, up to 1024x1024).
-            let rem = m - k;
+            let rem = nk - step;
             if col_buckets.head[1] == NONE
                 && row_buckets.head[1] == NONE
                 && rem >= 2
@@ -619,14 +785,15 @@ impl LuFactor {
             {
                 let mut d_rperm: Vec<usize> = Vec::with_capacity(rem);
                 let mut d_cperm: Vec<usize> = Vec::with_capacity(rem);
-                for r in 0..m {
+                let mut d_slot = vec![0usize; nk];
+                for r in 0..nk {
                     if row_active[r] {
                         d_rperm.push(r);
                     }
                 }
-                for c in 0..m {
+                for c in 0..nk {
                     if col_active[c] {
-                        col_inv[c] = d_cperm.len() as u32;
+                        d_slot[c] = d_cperm.len();
                         d_cperm.push(c);
                     }
                 }
@@ -637,7 +804,7 @@ impl LuFactor {
                 for (li, &r) in d_rperm.iter().enumerate() {
                     let row_off = li * rem;
                     for &(c, v) in &rows[r] {
-                        dense[row_off + col_inv[c] as usize] = v;
+                        dense[row_off + d_slot[c]] = v;
                     }
                 }
 
@@ -716,8 +883,8 @@ impl LuFactor {
                 }
                 for s in 0..rem {
                     let gk = (k + s) as u32;
-                    let r = d_rperm[s];
-                    let c = d_cperm[s];
+                    let r = row_ids[d_rperm[s]] as usize;
+                    let c = col_ids[d_cperm[s]] as usize;
                     row_perm[k + s] = r as u32;
                     row_inv[r] = gk;
                     col_perm[k + s] = c as u32;
@@ -727,7 +894,7 @@ impl LuFactor {
                     for i in (s + 1)..rem {
                         let mv = dense[i * rem + s];
                         if mv.abs() > DROP_TOL {
-                            l_raw_idx.push(d_rperm[i] as u32);
+                            l_raw_idx.push(row_ids[d_rperm[i]]);
                             l_raw_val.push(mv);
                         }
                     }
@@ -736,7 +903,7 @@ impl LuFactor {
                     for j in (s + 1)..rem {
                         let uv = dense[row_off + j];
                         if uv.abs() > DROP_TOL {
-                            u_raw_idx.push(d_cperm[j] as u32);
+                            u_raw_idx.push(col_ids[d_cperm[j]]);
                             u_raw_val.push(uv);
                         }
                     }
@@ -769,14 +936,14 @@ impl LuFactor {
                 (r, c, val)
             } else {
                 // Markowitz search over minimum-degree rows and columns.
-                while row_buckets.min_deg <= m && row_buckets.head[row_buckets.min_deg] == NONE {
+                while row_buckets.min_deg <= nk && row_buckets.head[row_buckets.min_deg] == NONE {
                     row_buckets.min_deg += 1;
                 }
-                while col_buckets.min_deg <= m && col_buckets.head[col_buckets.min_deg] == NONE {
+                while col_buckets.min_deg <= nk && col_buckets.head[col_buckets.min_deg] == NONE {
                     col_buckets.min_deg += 1;
                 }
                 let start_deg = row_buckets.min_deg.min(col_buckets.min_deg);
-                if start_deg > m {
+                if start_deg > nk {
                     return Err(LuError::Singular);
                 }
 
@@ -787,7 +954,7 @@ impl LuFactor {
                 let mut best_rel = 0.0_f64;
                 let mut searched = 0usize;
 
-                'search: for deg in start_deg..=m {
+                'search: for deg in start_deg..=nk {
                     // Check rows of degree `deg`.
                     let mut r = row_buckets.head[deg];
                     while r != NONE {
@@ -861,10 +1028,10 @@ impl LuFactor {
             };
 
             // 2. Record pivot and deactivate pr, pc.
-            row_perm[k] = pr as u32;
-            row_inv[pr] = k as u32;
-            col_perm[k] = pc as u32;
-            col_inv[pc] = k as u32;
+            row_perm[k] = row_ids[pr];
+            row_inv[row_ids[pr] as usize] = k as u32;
+            col_perm[k] = col_ids[pc];
+            col_inv[col_ids[pc] as usize] = k as u32;
             u_diag[k] = piv;
             inv_u_diag[k] = 1.0 / piv;
             row_buckets.remove(pr);
@@ -872,8 +1039,8 @@ impl LuFactor {
             row_active[pr] = false;
             col_active[pc] = false;
 
-            let piv_row = std::mem::take(&mut rows[pr]);
-            let piv_col = std::mem::take(&mut cols[pc]);
+            let mut piv_row = std::mem::take(&mut rows[pr]);
+            let mut piv_col = std::mem::take(&mut cols[pc]);
             active_nnz -= piv_row.len();
 
             // 3. Store U row k and scatter into work_u.
@@ -887,7 +1054,7 @@ impl LuFactor {
                 if j == pc {
                     continue;
                 }
-                u_raw_idx.push(j as u32);
+                u_raw_idx.push(col_ids[j]);
                 u_raw_val.push(val);
                 // Remove pr from cols[j].
                 let cj = &mut cols[j];
@@ -917,7 +1084,7 @@ impl LuFactor {
                 active_nnz -= 1;
                 let mult = a_rc * inv_piv;
                 if mult.abs() > DROP_TOL {
-                    l_raw_idx.push(r as u32);
+                    l_raw_idx.push(row_ids[r]);
                     l_raw_val.push(mult);
                 }
 
@@ -985,6 +1152,11 @@ impl LuFactor {
                 row_buckets.move_to(r, rr.len());
             }
             l_raw_ptr.push(l_raw_idx.len());
+            // Hand the allocations back for the next factorization.
+            piv_row.clear();
+            piv_col.clear();
+            rows[pr] = piv_row;
+            cols[pc] = piv_col;
             if col_buckets.head[0] != NONE {
                 return Err(LuError::Singular);
             }
@@ -999,8 +1171,18 @@ impl LuFactor {
         }
 
         // Build L_row (transpose of L_col) and U_col (transpose of U_row).
-        let (l_row_ptr, l_row_idx, l_row_val) = transpose_sparse(m, &l_raw_ptr, &l_raw_idx, &l_raw_val);
-        let (u_col_ptr, u_col_idx, u_col_val) = transpose_sparse(m, &u_raw_ptr, &u_raw_idx, &u_raw_val);
+        transpose_sparse(
+            m,
+            (&l_raw_ptr, &l_raw_idx, &l_raw_val),
+            (&mut self.l_row_ptr, &mut self.l_row_idx, &mut self.l_row_val),
+            &mut peel.fill,
+        );
+        transpose_sparse(
+            m,
+            (&u_raw_ptr, &u_raw_idx, &u_raw_val),
+            (&mut self.u_col_ptr, &mut self.u_col_idx, &mut self.u_col_val),
+            &mut peel.fill,
+        );
 
         self.row_perm = row_perm;
         self.row_inv = row_inv;
@@ -1011,15 +1193,9 @@ impl LuFactor {
         self.l_col_ptr = l_raw_ptr;
         self.l_col_idx = l_raw_idx;
         self.l_col_val = l_raw_val;
-        self.l_row_ptr = l_row_ptr;
-        self.l_row_idx = l_row_idx;
-        self.l_row_val = l_row_val;
         self.u_row_ptr = u_raw_ptr;
         self.u_row_idx = u_raw_idx;
         self.u_row_val = u_raw_val;
-        self.u_col_ptr = u_col_ptr;
-        self.u_col_idx = u_col_idx;
-        self.u_col_val = u_col_val;
         fill_sweep(&mut self.l_col_sweep, &self.l_col_ptr, None);
         fill_sweep(&mut self.l_row_sweep, &self.l_row_ptr, None);
         fill_sweep(&mut self.u_col_sweep, &self.u_col_ptr, Some(&self.u_diag));
@@ -1507,35 +1683,33 @@ impl LuFactor {
     }
 }
 
-/// Linear-time counting-sort transpose of an `m x m` sparse matrix with `u32` indices.
-fn transpose_sparse(
-    m: usize,
-    ptr: &[usize],
-    idx: &[u32],
-    val: &[f64],
-) -> (Vec<usize>, Vec<u32>, Vec<f64>) {
-    let nnz = val.len();
-    let mut t_ptr = vec![0usize; m + 1];
+type SparseRef<'a> = (&'a [usize], &'a [u32], &'a [f64]);
+type SparseMut<'a> = (&'a mut Vec<usize>, &'a mut Vec<u32>, &'a mut Vec<f64>);
+
+/// Linear-time counting-sort transpose of an `m x m` sparse matrix with `u32`
+/// indices, into reused storage.
+fn transpose_sparse(m: usize, from: SparseRef, to: SparseMut, cursor: &mut Vec<usize>) {
+    let (ptr, idx, val) = from;
+    let (t_ptr, t_idx, t_val) = to;
+    reset(t_ptr, m + 1, 0);
     for &j in idx {
         t_ptr[j as usize + 1] += 1;
     }
     for i in 0..m {
         t_ptr[i + 1] += t_ptr[i];
     }
-    let mut t_idx = vec![0u32; nnz];
-    let mut t_val = vec![0.0_f64; nnz];
-    let mut cursor = t_ptr[..m].to_vec();
+    reset(t_idx, val.len(), 0);
+    reset(t_val, val.len(), 0.0);
+    cursor.clear();
+    cursor.extend_from_slice(&t_ptr[..m]);
     for i in 0..m {
-        let i32v = i as u32;
         for k in ptr[i]..ptr[i + 1] {
-            let j = idx[k] as usize;
-            let pos = cursor[j];
-            t_idx[pos] = i32v;
-            t_val[pos] = val[k];
-            cursor[j] = pos + 1;
+            let pos = &mut cursor[idx[k] as usize];
+            t_idx[*pos] = i as u32;
+            t_val[*pos] = val[k];
+            *pos += 1;
         }
     }
-    (t_ptr, t_idx, t_val)
 }
 
 /// List the positions with off-diagonal entries (or a diagonal other than 1).
@@ -1575,20 +1749,24 @@ impl LuWorkspace {
     }
 
     /// Move `perm_vec` into the empty `out`, entry `k` going to `perm[k]`, and
-    /// leave `perm_vec` cleared.
+    /// leave `perm_vec` cleared. Solve results are only read and then cleared,
+    /// so `out`'s membership marks are left unset: do not `add` to it.
     fn unpermute(&mut self, perm: &[u32], out: &mut SparseVec) {
         if self.idx_valid {
             for &k in &self.perm_vec.indices {
                 let v = self.perm_vec.values[k];
                 if v.abs() > ZERO_PRUNE {
-                    out.set(perm[k] as usize, v);
+                    let p = perm[k] as usize;
+                    out.values[p] = v;
+                    out.indices.push(p);
                 }
             }
         } else {
             for (v, &p) in self.perm_vec.values.iter_mut().zip(perm) {
                 if *v != 0.0 {
                     if v.abs() > ZERO_PRUNE {
-                        out.set(p as usize, *v);
+                        out.values[p as usize] = *v;
+                        out.indices.push(p as usize);
                     }
                     *v = 0.0;
                 }

@@ -4,6 +4,20 @@
 
 ### Changed
 
+- Faster native dual simplex (`jaddle._native.simplex`), most of all on LPs
+  with many more rows than columns. Dense triangular solves visit only the
+  positions with work to do, factorization peels singletons directly and
+  reuses its buffers, and pivot rows use 32-bit indices. Costs are
+  perturbed before cold solves and when warm ones turn degenerate, and
+  primal simplex pivots then restore the true costs; such solves used to
+  end `"failed"` when a one-sided column was left dual infeasible. A
+  42,620-row model that did not solve cold in 40 s now takes about 2.5 s
+  with most perturbation seeds. newman1's lean tree (2 threads, no cuts,
+  45 s) ends at a gap of 0.01% instead of 0.46%.
+- `SimplexSession` takes a `seed` for the perturbation, and has `stats()`
+  (work counters and why the last solve failed) and `dse_weights()`.
+  `benchmarks/benchmark_simplex.py` compares the native simplex with
+  HiGHS's.
 - `solve(presolve="auto")` is the new default: HiGHS presolve runs unless
   the search must stay in the model's own columns (incumbent, cut or node
   queues, `incumbent_callback`, resuming a checkpoint written without

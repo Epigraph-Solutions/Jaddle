@@ -91,7 +91,7 @@ impl PropEngine {
         let mut nmx = 0i32;
         for k in lp.csr_ptr[i]..lp.csr_ptr[i + 1] {
             let a = lp.csr_val[k];
-            let j = lp.csr_idx[k];
+            let j = lp.csr_idx[k] as usize;
             let (cmin, cmax) = contributions(a, lower[j], upper[j]);
             if cmin.is_finite() {
                 mn += cmin;
@@ -160,7 +160,7 @@ impl PropEngine {
         let rlen = self.ring.len();
         for &j in changed {
             for k in lp.csc_ptr[j]..lp.csc_ptr[j + 1] {
-                let i = lp.csc_idx[k];
+                let i = lp.csc_idx[k] as usize;
                 if self.queued[i] != self.q_stamp {
                     self.queued[i] = self.q_stamp;
                     self.ring[tail % rlen] = i;
@@ -192,7 +192,7 @@ impl PropEngine {
 
             for q in lp.csr_ptr[i]..lp.csr_ptr[i + 1] {
                 work += 1;
-                let j = lp.csr_idx[q];
+                let j = lp.csr_idx[q] as usize;
                 let a = lp.csr_val[q];
                 if a == 0.0 {
                     continue;
@@ -260,7 +260,7 @@ impl PropEngine {
                 lower[j] = new_lo;
                 upper[j] = new_up;
                 for ck in lp.csc_ptr[j]..lp.csc_ptr[j + 1] {
-                    let ri = lp.csc_idx[ck];
+                    let ri = lp.csc_idx[ck] as usize;
                     if self.act_stamp[ri] == self.cur_stamp {
                         let ca = lp.csc_val[ck];
                         let (o_min, o_max) = contributions(ca, lo, up);

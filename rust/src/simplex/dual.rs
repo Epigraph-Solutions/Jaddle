@@ -28,7 +28,14 @@ const PRIMAL_TOL: f64 = 1e-7;
 const DUAL_TOL: f64 = 1e-7;
 const MIN_PIVOT_TOL: f64 = 1e-9;
 const MIN_DSE: f64 = 1e-4;
-const PERTURB_SCALE: f64 = 5e-7;
+/// Relative size of cost perturbations. Much smaller ones leave very degenerate
+/// LPs stalling; the primal cleanup repairs what this size leaves behind.
+const PERTURB_SCALE: f64 = 2.5e-5;
+/// Once perturbed, perturb again this much more strongly while more than half
+/// of recent pivots are still degenerate, up to `MAX_PERTURB_LEVEL`.
+const PERTURB_AGAIN_SHARE: f64 = 0.5;
+const PERTURB_GROWTH: f64 = 4.0;
+const MAX_PERTURB_LEVEL: f64 = 64.0;
 const PERTURB_TRIGGER_STALL: usize = 16;
 /// Perturb once this share of recent pivots was degenerate, even if none of
 /// them came in long runs.
@@ -233,6 +240,9 @@ pub struct NodeSnapshot {
     rc: Vec<f64>,
     dse: Vec<f64>,
     infeas_rows: Vec<u32>,
+    basic_lo: Vec<f64>,
+    basic_up: Vec<f64>,
+    infeas_sq: Vec<f64>,
     eta_snap: (usize, usize, usize),
     obj: f64,
 }
@@ -287,6 +297,10 @@ pub struct SimplexSolver {
     // Sparse list of currently primal-infeasible basic rows for O(|infeas|) DSE pricing.
     infeas_rows: Vec<u32>,
     infeas_pos: Vec<u32>,
+    // By basis position: the basic variable's bounds and squared violation.
+    basic_lo: Vec<f64>,
+    basic_up: Vec<f64>,
+    infeas_sq: Vec<f64>,
 
     /// Verified normalized Farkas terms `(constant, r)` from the most recent
     /// `SolveStatus::Infeasible` result, ready for `ConflictPool.add(..., "farkas")`.
@@ -345,6 +359,9 @@ impl SimplexSolver {
             obj: 0.0,
             infeas_rows: Vec::with_capacity(64),
             infeas_pos: vec![NONE_U32; m],
+            basic_lo: vec![0.0; m],
+            basic_up: vec![0.0; m],
+            infeas_sq: vec![0.0; m],
             last_farkas: None,
             mutated_lu: false,
             stats: SolveStats::default(),
@@ -364,6 +381,10 @@ impl SimplexSolver {
             y_buf: vec![0.0; m],
             x_buf: vec![0.0; n],
         }
+    }
+
+    pub fn reseed(&mut self, seed: u64) {
+        self.rng = Rng::new(seed);
     }
 
     /// Update the solver's LP (e.g., when tree cuts are appended), resizing
@@ -393,6 +414,9 @@ impl SimplexSolver {
         self.infeas_rows.clear();
         self.infeas_pos.clear();
         self.infeas_pos.resize(m, NONE_U32);
+        self.basic_lo.resize(m, 0.0);
+        self.basic_up.resize(m, 0.0);
+        self.infeas_sq.resize(m, 0.0);
         self.rho.resize(m);
         self.alpha_q.resize(m);
         self.tau.resize(m);
@@ -496,6 +520,8 @@ impl SimplexSolver {
         let n = self.lp.n;
         let m = self.lp.m;
         let total = n + m;
+        // Until this succeeds there is no usable basis or factorization.
+        self.has_basis = false;
         if basis.col_status.len() != n || basis.row_status.len() > m {
             return Err("basis size mismatch");
         }
@@ -736,7 +762,7 @@ impl SimplexSolver {
             if st == VarStatus::Basic {
                 if !force_dense_primal {
                     let p = self.var_pos[j];
-                    self.update_infeas(p);
+                    self.refresh_basic(p);
                 }
             } else {
                 let old_val = match st {
@@ -751,7 +777,7 @@ impl SimplexSolver {
                     // refresh rc[j] from pi in O(nnz(A_j)) before unfixing or shifting.
                     let mut dot = 0.0_f64;
                     for k in self.lp.csc_ptr[j]..self.lp.csc_ptr[j + 1] {
-                        dot += self.lp.sc_csc_val[k] * self.pi[self.lp.csc_idx[k]];
+                        dot += self.lp.sc_csc_val[k] * self.pi[self.lp.csc_idx[k] as usize];
                     }
                     self.rc[j] = self.work_cost[j] - dot;
                 }
@@ -832,7 +858,7 @@ impl SimplexSolver {
                 self.obj += self.rc[j] * dx;
                 for k in self.lp.csc_ptr[j]..self.lp.csc_ptr[j + 1] {
                     self.rhs_sparse
-                        .add(self.lp.csc_idx[k], self.lp.sc_csc_val[k] * dx);
+                        .add(self.lp.csc_idx[k] as usize, self.lp.sc_csc_val[k] * dx);
                 }
             }
             self.lu.ftran(&self.rhs_sparse, FtranKind::Flips, &mut self.alpha_q, &mut self.ws);
@@ -856,9 +882,11 @@ impl SimplexSolver {
             self.recompute_duals_and_rc();
         }
         if self.lu.eta_count() > 0 {
+            self.has_basis = false;
             self.lu
                 .factorize(&self.lp, &self.basic_var)
                 .map_err(|_| "singular basis on snapshot")?;
+            self.has_basis = true;
             self.recompute_duals_and_rc();
             self.recompute_primal_and_obj();
         }
@@ -879,6 +907,9 @@ impl SimplexSolver {
             rc: self.rc.clone(),
             dse: self.dse.clone(),
             infeas_rows: self.infeas_rows.clone(),
+            basic_lo: self.basic_lo.clone(),
+            basic_up: self.basic_up.clone(),
+            infeas_sq: self.infeas_sq.clone(),
             eta_snap: self.lu.snapshot_etas(),
             obj: self.obj,
         })
@@ -898,6 +929,9 @@ impl SimplexSolver {
         self.pi.copy_from_slice(&snap.pi);
         self.rc.copy_from_slice(&snap.rc);
         self.dse.copy_from_slice(&snap.dse);
+        self.basic_lo.copy_from_slice(&snap.basic_lo);
+        self.basic_up.copy_from_slice(&snap.basic_up);
+        self.infeas_sq.copy_from_slice(&snap.infeas_sq);
         for &p32 in &self.infeas_rows {
             self.infeas_pos[p32 as usize] = NONE_U32;
         }
@@ -911,10 +945,13 @@ impl SimplexSolver {
         if self.perturbed {
             self.unperturb_costs();
         }
+        self.has_basis = true;
         if self.mutated_lu {
+            self.has_basis = false;
             self.lu
                 .factorize(&self.lp, &self.basic_var)
                 .map_err(|_| "singular on restore")?;
+            self.has_basis = true;
             self.mutated_lu = false;
         } else {
             self.lu.rollback_etas(snap.eta_snap);
@@ -947,7 +984,7 @@ impl SimplexSolver {
                 self.sc_lo[col] = sc_new_lo;
                 self.sc_up[col] = sc_new_up;
                 let p = self.var_pos[col];
-                self.update_infeas(p);
+                self.refresh_basic(p);
                 true
             }
             VarStatus::Fixed => {
@@ -958,7 +995,7 @@ impl SimplexSolver {
                 if dx != 0.0 {
                     let mut dot = 0.0_f64;
                     for k in self.lp.csc_ptr[col]..self.lp.csc_ptr[col + 1] {
-                        dot += self.lp.sc_csc_val[k] * self.pi[self.lp.csc_idx[k]];
+                        dot += self.lp.sc_csc_val[k] * self.pi[self.lp.csc_idx[k] as usize];
                     }
                     self.rc[col] = self.work_cost[col] - dot;
                     self.shift_nonbasic_col(col, dx);
@@ -1025,7 +1062,7 @@ impl SimplexSolver {
         for k in self.lp.csc_ptr[col]..self.lp.csc_ptr[col + 1] {
             let v = self.lp.sc_csc_val[k];
             if v != 0.0 {
-                self.rhs_sparse.set(self.lp.csc_idx[k], v);
+                self.rhs_sparse.set(self.lp.csc_idx[k] as usize, v);
             }
         }
         self.lu.ftran(&self.rhs_sparse, FtranKind::Column, &mut self.alpha_q, &mut self.ws);
@@ -1041,11 +1078,12 @@ impl SimplexSolver {
 
     /// Maintain the sparse primal-infeasible row list in O(1) when row `p`
     /// changes its value, basic variable, or bounds.
-    #[inline]
+    #[inline(always)]
     fn update_infeas(&mut self, p: usize) {
-        let v = self.basic_var[p];
         let x = self.xb[p];
-        let bad = x < self.sc_lo[v] - PRIMAL_TOL || x > self.sc_up[v] + PRIMAL_TOL;
+        let viol = (self.basic_lo[p] - x).max(x - self.basic_up[p]);
+        let bad = viol > PRIMAL_TOL;
+        self.infeas_sq[p] = viol * viol;
         let pos = self.infeas_pos[p];
         if bad {
             if pos == NONE_U32 {
@@ -1063,20 +1101,24 @@ impl SimplexSolver {
         }
     }
 
-    /// Rebuild `infeas_rows` from scratch in O(m) after a dense primal recompute.
+    /// Reread the bounds of the variable basic in position `p`.
+    #[inline]
+    fn refresh_basic(&mut self, p: usize) {
+        let v = self.basic_var[p];
+        self.basic_lo[p] = self.sc_lo[v];
+        self.basic_up[p] = self.sc_up[v];
+        self.update_infeas(p);
+    }
+
+    /// Rebuild `infeas_rows` and the basic bounds from scratch in O(m) after a
+    /// dense primal recompute.
     fn rebuild_infeas(&mut self) {
         for &p32 in &self.infeas_rows {
             self.infeas_pos[p32 as usize] = NONE_U32;
         }
         self.infeas_rows.clear();
-        let m = self.lp.m;
-        for p in 0..m {
-            let v = self.basic_var[p];
-            let x = self.xb[p];
-            if x < self.sc_lo[v] - PRIMAL_TOL || x > self.sc_up[v] + PRIMAL_TOL {
-                self.infeas_pos[p] = self.infeas_rows.len() as u32;
-                self.infeas_rows.push(p as u32);
-            }
+        for p in 0..self.lp.m {
+            self.refresh_basic(p);
         }
     }
 
@@ -1109,7 +1151,7 @@ impl SimplexSolver {
             } else {
                 let mut dot = 0.0_f64;
                 for k in self.lp.csc_ptr[j]..self.lp.csc_ptr[j + 1] {
-                    dot += self.lp.sc_csc_val[k] * self.pi[self.lp.csc_idx[k]];
+                    dot += self.lp.sc_csc_val[k] * self.pi[self.lp.csc_idx[k] as usize];
                 }
                 self.rc[j] = self.work_cost[j] - dot;
             }
@@ -1143,7 +1185,7 @@ impl SimplexSolver {
             if xj != 0.0 {
                 obj += self.work_cost[j] * xj;
                 for k in self.lp.csc_ptr[j]..self.lp.csc_ptr[j + 1] {
-                    self.dense_tmp[self.lp.csc_idx[k]] -= self.lp.sc_csc_val[k] * xj;
+                    self.dense_tmp[self.lp.csc_idx[k] as usize] -= self.lp.sc_csc_val[k] * xj;
                 }
             }
         }
@@ -1172,7 +1214,7 @@ impl SimplexSolver {
 
     /// Move nonbasic costs away from their bounds' break-even point by random
     /// amounts proportional to `1 + |c_j|`, to break dual degeneracy.
-    fn perturb_costs(&mut self) {
+    fn perturb_costs(&mut self, level: f64) {
         if self.perturb_done {
             return;
         }
@@ -1185,7 +1227,7 @@ impl SimplexSolver {
         } else {
             1.0
         };
-        let base = PERTURB_SCALE * magnitude;
+        let base = PERTURB_SCALE * magnitude * level;
         for j in 0..n + self.lp.m {
             let sign = match self.status[j] {
                 VarStatus::AtLower => 1.0,
@@ -1301,7 +1343,7 @@ impl SimplexSolver {
                 let end = self.lp.csr_ptr[i + 1];
                 let mut row_max = 0.0_f64;
                 for k in start..end {
-                    let j = self.lp.csr_idx[k];
+                    let j = self.lp.csr_idx[k] as usize;
                     if !col_blocked[j] && self.sc_lo[j] < self.sc_up[j] {
                         let av = self.lp.sc_csr_val[k].abs();
                         if av > row_max {
@@ -1316,7 +1358,7 @@ impl SimplexSolver {
                 let mut best_j = NONE;
                 let mut best_key = (u8::MAX, usize::MAX);
                 for k in start..end {
-                    let j = self.lp.csr_idx[k];
+                    let j = self.lp.csr_idx[k] as usize;
                     if col_blocked[j] || self.sc_lo[j] >= self.sc_up[j] {
                         continue;
                     }
@@ -1346,7 +1388,7 @@ impl SimplexSolver {
                     self.var_pos[best_j] = i;
                     self.status[best_j] = VarStatus::Basic;
                     for k in start..end {
-                        col_blocked[self.lp.csr_idx[k]] = true;
+                        col_blocked[self.lp.csr_idx[k] as usize] = true;
                     }
                 }
             }
@@ -1549,9 +1591,10 @@ impl SimplexSolver {
         let mut consecutive_refactors = 0usize;
         let mut cleanup_rounds = 0usize;
         let mut degenerate_share = 0.0_f64;
+        let mut perturb_level = 1.0_f64;
         let mut dse_rejects = 0usize;
         if opts.perturb_first {
-            self.perturb_costs();
+            self.perturb_costs(1.0);
         }
         self.last_farkas = None;
         self.stats.last_fail = None;
@@ -1614,28 +1657,12 @@ impl SimplexSolver {
             // 1. Sparse DSE Pricing: pick leaving row `p` in O(|infeas|) maximizing viol^2 / dse[p].
             let mut best_p = NONE;
             let mut best_score = 0.0_f64;
-            let mut best_viol = 0.0_f64;
-            let mut best_s = 0.0_f64; // -1.0 for AtLower, +1.0 for AtUpper
-
-            for &p32 in &self.infeas_rows {
-                let p = p32 as usize;
-                let v = self.basic_var[p];
-                let x = self.xb[p];
-                let lo = self.sc_lo[v];
-                let up = self.sc_up[v];
-                let (viol, s) = if x < lo - PRIMAL_TOL {
-                    (lo - x, -1.0)
-                } else if x > up + PRIMAL_TOL {
-                    (x - up, 1.0)
-                } else {
-                    continue;
-                };
-                let score = (viol * viol) / self.dse[p];
+            for &p in &self.infeas_rows {
+                let p = p as usize;
+                let score = self.infeas_sq[p] / self.dse[p];
                 if score > best_score {
                     best_score = score;
                     best_p = p;
-                    best_viol = viol;
-                    best_s = s;
                 }
             }
 
@@ -1656,7 +1683,17 @@ impl SimplexSolver {
                         let room = opts.max_iters - pivots;
                         match self.primal_cleanup(room, opts.deadline, opts.allow_refactor) {
                             Ok(k) => pivots += k,
-                            Err(k) => return self.fail(FailReason::CleanupDualInfeasible, pivots + k),
+                            Err((k, SolveStatus::Failed)) => {
+                                return self.fail(FailReason::CleanupDualInfeasible, pivots + k)
+                            }
+                            Err((k, status)) => {
+                                return SolveOutcome {
+                                    status,
+                                    pivots: pivots + k,
+                                    obj: self.obj,
+                                    rigorous_bound: None,
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1691,6 +1728,11 @@ impl SimplexSolver {
                     rigorous_bound: None,
                 };
             }
+
+            // Violation, and -1.0 when it is of the lower bound, +1.0 of the upper.
+            let below = self.basic_lo[best_p] - self.xb[best_p];
+            let above = self.xb[best_p] - self.basic_up[best_p];
+            let (best_viol, best_s) = if below > above { (below, -1.0) } else { (above, 1.0) };
 
             // 3. BTRAN: solve B^T rho = e_{best_p} and capture FT row-eta.
             self.lu.btran_unit_save_ft(best_p, &mut self.rho, &mut self.ws);
@@ -1809,7 +1851,7 @@ impl SimplexSolver {
                         self.rhs_sparse.add(fvar - n, dx);
                     } else {
                         for k in self.lp.csc_ptr[fvar]..self.lp.csc_ptr[fvar + 1] {
-                            self.rhs_sparse.add(self.lp.csc_idx[k], self.lp.sc_csc_val[k] * dx);
+                            self.rhs_sparse.add(self.lp.csc_idx[k] as usize, self.lp.sc_csc_val[k] * dx);
                         }
                     }
                 }
@@ -1860,21 +1902,28 @@ impl SimplexSolver {
                 for &i in &self.rho.indices {
                     self.pi[i] += step * self.rho.values[i];
                 }
-                for k in 0..self.piv_row.indices.len() {
-                    let j = self.piv_row.indices[k];
+                // The Harris test lets reduced costs slip past zero by the
+                // tolerance. Absorb more than that in the cost, or it would
+                // build up over the pivots, and land at a small random value:
+                // exactly zero would be a new tie.
+                self.changed_cols.clear();
+                for &j in &self.piv_row.indices {
                     let d = self.rc[j] - step * self.piv_row.values[j];
                     self.rc[j] = d;
-                    // The Harris test lets reduced costs slip past zero by the
-                    // tolerance. Absorb more than that in the cost, or it
-                    // would build up over the pivots.
                     let slipped = match self.status[j] {
                         VarStatus::AtLower => d < -DUAL_TOL,
                         VarStatus::AtUpper => d > DUAL_TOL,
                         _ => false,
                     };
                     if slipped && j != enter_q {
-                        self.shift_cost(j, -d);
+                        self.changed_cols.push(j);
                     }
+                }
+                for k in 0..self.changed_cols.len() {
+                    let j = self.changed_cols[k];
+                    let d = self.rc[j];
+                    let size = DUAL_TOL * (1.0 + self.rng.random());
+                    self.shift_cost(j, -d - d.signum() * size);
                 }
             }
             self.rc[enter_q] = 0.0;
@@ -1901,7 +1950,7 @@ impl SimplexSolver {
                     self.update_infeas(i);
                 }
             }
-            self.update_infeas(best_p);
+            self.refresh_basic(best_p);
 
             // 13. Push Forrest–Tomlin update onto LU.
             self.primal_verified = false;
@@ -1921,11 +1970,18 @@ impl SimplexSolver {
             // 14. Adaptive anti-cycling cost perturbation.
             let degenerate = f64::from(u8::from(degenerate_streak > 0));
             degenerate_share += DEGENERATE_DECAY * (degenerate - degenerate_share);
-            if !self.perturb_done
-                && (degenerate_streak >= PERTURB_TRIGGER_STALL
-                    || degenerate_share > PERTURB_TRIGGER_SHARE)
-            {
-                self.perturb_costs();
+            if !self.perturb_done {
+                if degenerate_streak >= PERTURB_TRIGGER_STALL
+                    || degenerate_share > PERTURB_TRIGGER_SHARE
+                {
+                    self.perturb_costs(perturb_level);
+                    degenerate_share = 0.0;
+                }
+            } else if degenerate_share > PERTURB_AGAIN_SHARE && perturb_level < MAX_PERTURB_LEVEL {
+                perturb_level *= PERTURB_GROWTH;
+                self.perturb_done = false;
+                self.perturb_costs(perturb_level);
+                degenerate_share = 0.0;
             }
 
             // 15. Periodic refactorization if eta stack gets deep.
@@ -1975,44 +2031,47 @@ impl SimplexSolver {
     /// `piv_row` (dense accumulation when `rho` is dense).
     fn compute_pivot_row(&mut self) {
         let (n, m) = (self.lp.n, self.lp.m);
-        self.piv_row.clear();
+        let lp = &*self.lp;
+        let status = &self.status[..];
+        let prices = |j: usize| !matches!(status[j], VarStatus::Basic | VarStatus::Fixed);
+        let row = &mut self.piv_row;
+        row.clear();
         if self.rho.indices.len() * 8 > m {
-            let pv = &mut self.piv_row.values;
+            // Add up whole rows and drop basic and fixed columns afterwards.
+            let sums = &mut row.values[..n];
             for &i in &self.rho.indices {
                 let ri = self.rho.values[i];
-                let slack = n + i;
-                if self.status[slack] != VarStatus::Basic && self.status[slack] != VarStatus::Fixed
-                {
-                    pv[slack] = ri;
-                }
-                let start = self.lp.csr_ptr[i];
-                let end = self.lp.csr_ptr[i + 1];
-                for k in start..end {
-                    let j = self.lp.csr_idx[k];
-                    if self.status[j] != VarStatus::Basic && self.status[j] != VarStatus::Fixed
-                    {
-                        pv[j] += ri * self.lp.sc_csr_val[k];
-                    }
+                let range = lp.csr_ptr[i]..lp.csr_ptr[i + 1];
+                for (&j, &a) in lp.csr_idx[range.clone()].iter().zip(&lp.sc_csr_val[range]) {
+                    sums[j as usize] += ri * a;
                 }
             }
-            self.piv_row.rebuild_indices_from_dense(1e-15);
+            row.indices.resize(n, 0);
+            let mut found = 0usize;
+            for j in 0..n {
+                let keep = prices(j) & (row.values[j].abs() > 1e-15);
+                row.indices[found] = j;
+                found += usize::from(keep);
+                row.values[j] = if keep { row.values[j] } else { 0.0 };
+            }
+            row.indices.truncate(found);
+            for &i in &self.rho.indices {
+                if prices(n + i) {
+                    row.values[n + i] = self.rho.values[i];
+                    row.indices.push(n + i);
+                }
+            }
         } else {
             for &i in &self.rho.indices {
                 let ri = self.rho.values[i];
-                // Slack n + i: column is +e_i, so alpha_{n+i} = ri.
-                let slack = n + i;
-                if self.status[slack] != VarStatus::Basic && self.status[slack] != VarStatus::Fixed
-                {
-                    self.piv_row.set(slack, ri);
+                // Slack column n + i is e_i, so alpha_{n+i} = ri.
+                if prices(n + i) {
+                    row.set(n + i, ri);
                 }
-                // Structural columns in CSR row i.
-                let start = self.lp.csr_ptr[i];
-                let end = self.lp.csr_ptr[i + 1];
-                for k in start..end {
-                    let j = self.lp.csr_idx[k];
-                    if self.status[j] != VarStatus::Basic && self.status[j] != VarStatus::Fixed
-                    {
-                        self.piv_row.add(j, ri * self.lp.sc_csr_val[k]);
+                let range = lp.csr_ptr[i]..lp.csr_ptr[i + 1];
+                for (&j, &a) in lp.csr_idx[range.clone()].iter().zip(&lp.sc_csr_val[range]) {
+                    if prices(j as usize) {
+                        row.add(j as usize, ri * a);
                     }
                 }
             }
@@ -2027,7 +2086,7 @@ impl SimplexSolver {
             self.rhs_sparse.set(var - n, 1.0);
         } else {
             for k in self.lp.csc_ptr[var]..self.lp.csc_ptr[var + 1] {
-                self.rhs_sparse.set(self.lp.csc_idx[k], self.lp.sc_csc_val[k]);
+                self.rhs_sparse.set(self.lp.csc_idx[k] as usize, self.lp.sc_csc_val[k]);
             }
         }
     }
@@ -2080,21 +2139,21 @@ impl SimplexSolver {
     /// Primal simplex from a primal feasible basis until no reduced cost has
     /// the wrong sign, for the few pivots left once perturbed costs are reset.
     /// Prices by largest infeasibility and keeps the DSE weights exact.
-    /// Returns the pivots made, as `Err` if it could not finish.
+    /// Returns the pivots made, as `Err` with the reason if it did not finish.
     fn primal_cleanup(
         &mut self,
         max_pivots: usize,
         deadline: Option<Instant>,
         allow_refactor: bool,
-    ) -> Result<usize, usize> {
+    ) -> Result<usize, (usize, SolveStatus)> {
         let mut pivots = 0usize;
         let mut retried = false;
         for round in 0usize.. {
             if pivots >= max_pivots {
-                return Err(pivots);
+                return Err((pivots, SolveStatus::IterationLimit));
             }
             if round & 15 == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
-                return Err(pivots);
+                return Err((pivots, SolveStatus::TimeLimit));
             }
             let mut q = NONE;
             let mut worst = DUAL_TOL;
@@ -2145,7 +2204,7 @@ impl SimplexSolver {
             let span = self.sc_up[q] - self.sc_lo[q];
             if span <= t {
                 if !span.is_finite() {
-                    return Err(pivots); // no blocking row: unbounded direction
+                    return Err((pivots, SolveStatus::Failed)); // no blocking row: unbounded direction
                 }
                 // The entering column reaches its other bound first.
                 self.obj += self.rc[q] * dir * span;
@@ -2163,7 +2222,7 @@ impl SimplexSolver {
             let from_row = self.piv_row.values[q];
             if (apq - from_row).abs() > 1e-4 * (1.0 + apq.abs()) {
                 if retried || !allow_refactor || self.refactorize_and_recompute().is_err() {
-                    return Err(pivots);
+                    return Err((pivots, SolveStatus::Failed));
                 }
                 retried = true;
                 continue;
@@ -2194,7 +2253,7 @@ impl SimplexSolver {
             self.xb[p] = start + dir * t;
             self.change_basis(p, q, at_lower);
             self.step_basics(p, dir * t);
-            self.update_infeas(p);
+            self.refresh_basic(p);
             pivots += 1;
             self.stats.pivots += 1;
             self.stats.primal_pivots += 1;
@@ -2203,7 +2262,7 @@ impl SimplexSolver {
             if (!pushed || (allow_refactor && self.wants_refactor(MAX_ETA_DEFAULT)))
                 && (!allow_refactor || self.refactorize_and_recompute().is_err())
             {
-                return Err(pivots);
+                return Err((pivots, SolveStatus::Failed));
             }
         }
         unreachable!()
@@ -2258,6 +2317,7 @@ impl SimplexSolver {
         self.mutated_lu = true;
         let backtrack = self.lu.factorize(&self.lp, &self.basic_var).is_err();
         if backtrack {
+            self.has_basis = false;
             if self.good_basis.is_empty() {
                 return Err("singular on refactor");
             }
@@ -2273,6 +2333,7 @@ impl SimplexSolver {
             self.lu
                 .factorize(&self.lp, &self.basic_var)
                 .map_err(|_| "singular on refactor")?;
+            self.has_basis = true;
             self.dse.fill(1.0);
         } else {
             self.good_basis.clear();
@@ -2284,7 +2345,7 @@ impl SimplexSolver {
         if backtrack {
             // Fresh costs steer the pivots away from the singular basis.
             self.perturb_done = false;
-            self.perturb_costs();
+            self.perturb_costs(1.0);
         }
         self.recompute_primal_and_obj();
         Ok(())
@@ -2330,7 +2391,7 @@ impl SimplexSolver {
         for i in 0..m {
             let mut ax = 0.0_f64;
             for k in self.lp.csr_ptr[i]..self.lp.csr_ptr[i + 1] {
-                ax += self.lp.csr_val[k] * self.x_buf[self.lp.csr_idx[k]];
+                ax += self.lp.csr_val[k] * self.x_buf[self.lp.csr_idx[k] as usize];
             }
             let bi = self.lp.b[i];
             let tol = 1e-5 * (1.0 + bi.abs() + ax.abs());
@@ -2442,7 +2503,7 @@ impl SimplexSolver {
                 let ui = u_vec.values[i];
                 rhs_row += ui * self.lp.b[i];
                 for t in self.lp.csr_ptr[i]..self.lp.csr_ptr[i + 1] {
-                    abar.add(self.lp.csr_idx[t], ui * self.lp.csr_val[t]);
+                    abar.add(self.lp.csr_idx[t] as usize, ui * self.lp.csr_val[t]);
                 }
             }
 
@@ -2556,7 +2617,7 @@ impl SimplexSolver {
                 if pi_s > 0.0 {
                     cut_rhs += pi_s * self.lp.b[i];
                     for t in self.lp.csr_ptr[i]..self.lp.csr_ptr[i + 1] {
-                        cut_coef.add(self.lp.csr_idx[t], pi_s * self.lp.csr_val[t]);
+                        cut_coef.add(self.lp.csr_idx[t] as usize, pi_s * self.lp.csr_val[t]);
                     }
                 }
             }

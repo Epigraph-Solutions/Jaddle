@@ -198,11 +198,17 @@ type StrongSideTuple<'py> = (
 
 #[pymethods]
 impl PySimplexSession {
+    /// `seed` changes the random cost perturbation (and so the pivot path).
     #[new]
-    fn new(lp: &PyTreeLp) -> Self {
+    #[pyo3(signature = (lp, seed=None))]
+    fn new(lp: &PyTreeLp, seed: Option<u64>) -> Self {
         let m = lp.inner.m;
+        let mut solver = SimplexSolver::new(Arc::clone(&lp.inner));
+        if let Some(seed) = seed {
+            solver.reseed(seed);
+        }
         PySimplexSession {
-            solver: SimplexSolver::new(Arc::clone(&lp.inner)),
+            solver,
             prop: PropEngine::new(m),
             last_strong_farkas: Vec::new(),
         }
