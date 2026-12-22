@@ -700,6 +700,250 @@ def presolve_source(run_dir):
     return (presolve_meta(run_dir) or {}).get("source")
 
 
+# ---------------------------------------------------------------------------
+# Problem statistics (for the Run KPI tile's drop-down panel)
+# ---------------------------------------------------------------------------
+_STATS_LOCK = threading.Lock()
+_STATS_CACHE = {}  # (resolved_path, mtime_ns, size) -> dict
+
+
+def _range_stats(arr):
+    """Min, max, dynamic ratio (max/min) and count of finite nonzeros in ``arr``."""
+    if np is not None:
+        a = np.asarray(arr, dtype=np.float64)
+        nz = np.abs(a[np.isfinite(a) & (a != 0.0)])
+        if nz.size == 0:
+            return {"min": None, "max": None, "ratio": None, "nnz": 0}
+        lo, hi = float(nz.min()), float(nz.max())
+        return {"min": lo, "max": hi, "ratio": hi / lo if lo > 0 else None, "nnz": int(nz.size)}
+    nz = [abs(float(v)) for v in arr if v == v and abs(v) != float("inf") and v != 0.0]
+    if not nz:
+        return {"min": None, "max": None, "ratio": None, "nnz": 0}
+    lo, hi = min(nz), max(nz)
+    return {"min": lo, "max": hi, "ratio": hi / lo if lo > 0 else None, "nnz": len(nz)}
+
+
+def _count_summary(counts):
+    if np is not None:
+        a = np.asarray(counts, dtype=np.int64)
+        if a.size == 0:
+            return {"min": 0, "median": 0, "max": 0}
+        return {"min": int(a.min()), "median": float(np.median(a)), "max": int(a.max())}
+    c = sorted(int(x) for x in counts)
+    if not c:
+        return {"min": 0, "median": 0, "max": 0}
+    mid = len(c) // 2
+    med = c[mid] if len(c) % 2 else 0.5 * (c[mid - 1] + c[mid])
+    return {"min": c[0], "median": med, "max": c[-1]}
+
+
+def _resolve_stats_model(run_dir, model_hint=None):
+    """Pick the readable model file (MPS/LP/etc.) behind ``run_dir``, plus presolve metadata."""
+    candidates = []
+    if run_dir is not None:
+        seeded = model_from_seed(run_dir)
+        if seeded:
+            candidates.append(seeded)
+        for name in (PRESOLVED, "model.mps"):
+            p = run_dir / name
+            if p.is_file():
+                candidates.append(str(p))
+    if model_hint:
+        hint = model_hint.strip()
+        if hint and not is_cvxpy_script(hint):
+            candidates.append(hint)
+    chosen = None
+    for raw in candidates:
+        p = Path(raw).expanduser()
+        if p.is_file() and not is_cvxpy_script(str(p)):
+            chosen = p.resolve()
+            break
+    if chosen is None:
+        return None, None
+    meta = None
+    if run_dir is not None and chosen == (run_dir / PRESOLVED).resolve():
+        meta = presolve_meta(run_dir)
+    return chosen, meta
+
+
+def problem_stats(run_dir, model_hint=None):
+    """Dimension, type and coefficient-range statistics for the run's model."""
+    chosen, pmeta = _resolve_stats_model(run_dir, model_hint)
+    if chosen is None:
+        return {"available": False, "reason": "No model file found for this run yet."}
+    try:
+        st = chosen.stat()
+    except OSError as exc:
+        return {"available": False, "reason": f"Cannot stat model file: {exc}"}
+    key = (str(chosen), st.st_mtime_ns, st.st_size)
+    with _STATS_LOCK:
+        cached = _STATS_CACHE.get(key)
+    if cached is None:
+        try:
+            import highspy as hspy
+        except ImportError:
+            return {"available": False, "reason": "highspy is not installed in the COGNITO server environment."}
+        h = hspy.Highs()
+        h.setOptionValue("output_flag", False)
+        status = h.readModel(str(chosen))
+        if status == hspy.HighsStatus.kError and chosen.name.lower().endswith((".mps", ".mps.gz")):
+            h.setOptionValue("mps_parser_type_free", False)
+            status = h.readModel(str(chosen))
+        if status == hspy.HighsStatus.kError:
+            return {"available": False, "reason": f"HiGHS could not read {chosen.name}."}
+        lp = h.getLp()
+        n_cols = int(lp.num_col_)
+        n_rows = int(lp.num_row_)
+        sense = "maximise" if lp.sense_ == hspy.ObjSense.kMaximize else "minimise"
+        offset = float(lp.offset_)
+
+        # Matrix entries & row/column degrees (HiGHS stores CSC by default).
+        mat = lp.a_matrix_
+        vals = np.asarray(mat.value_, dtype=np.float64) if np is not None else list(mat.value_)
+        starts = np.asarray(mat.start_, dtype=np.int64) if np is not None else list(mat.start_)
+        indices = np.asarray(mat.index_, dtype=np.int64) if np is not None else list(mat.index_)
+        nnz = int(len(vals))
+        density = (nnz / (n_rows * n_cols)) if (n_rows > 0 and n_cols > 0) else 0.0
+
+        is_colwise = getattr(mat, "format_", None) != getattr(hspy.MatrixFormat, "kRowwise", None)
+        if np is not None:
+            if is_colwise:
+                col_counts = np.diff(starts[: n_cols + 1]) if n_cols > 0 else np.zeros(0, dtype=np.int64)
+                row_counts = np.bincount(indices, minlength=n_rows) if n_rows > 0 else np.zeros(0, dtype=np.int64)
+            else:
+                row_counts = np.diff(starts[: n_rows + 1]) if n_rows > 0 else np.zeros(0, dtype=np.int64)
+                col_counts = np.bincount(indices, minlength=n_cols) if n_cols > 0 else np.zeros(0, dtype=np.int64)
+        else:
+            if is_colwise:
+                col_counts = [starts[j + 1] - starts[j] for j in range(n_cols)]
+                row_counts = [0] * n_rows
+                for r in indices:
+                    row_counts[r] += 1
+            else:
+                row_counts = [starts[i + 1] - starts[i] for i in range(n_rows)]
+                col_counts = [0] * n_cols
+                for c_idx in indices:
+                    col_counts[c_idx] += 1
+
+        # Variable types and bound classes.
+        col_lo = np.asarray(lp.col_lower_, dtype=np.float64) if np is not None else [float(x) for x in lp.col_lower_]
+        col_hi = np.asarray(lp.col_upper_, dtype=np.float64) if np is not None else [float(x) for x in lp.col_upper_]
+        integrality = list(lp.integrality_)
+        VT = hspy.HighsVarType
+        n_bin = n_int = n_cont = n_semi = 0
+        if not integrality:
+            n_cont = n_cols
+        else:
+            for j, vt in enumerate(integrality):
+                if vt == VT.kContinuous:
+                    n_cont += 1
+                elif vt == VT.kInteger:
+                    lo, hi = float(col_lo[j]), float(col_hi[j])
+                    if lo >= 0.0 and hi <= 1.0:
+                        n_bin += 1
+                    else:
+                        n_int += 1
+                else:
+                    n_semi += 1
+
+        if np is not None:
+            fin_lo = np.isfinite(col_lo)
+            fin_hi = np.isfinite(col_hi)
+            n_fixed = int(np.sum(fin_lo & fin_hi & (col_lo == col_hi)))
+            n_boxed = int(np.sum(fin_lo & fin_hi & (col_lo != col_hi)))
+            n_one = int(np.sum(fin_lo ^ fin_hi))
+            n_free_c = int(np.sum(~fin_lo & ~fin_hi))
+        else:
+            n_fixed = n_boxed = n_one = n_free_c = 0
+            for lo, hi in zip(col_lo, col_hi):
+                fl, fh = abs(lo) != float("inf"), abs(hi) != float("inf")
+                if fl and fh:
+                    if lo == hi:
+                        n_fixed += 1
+                    else:
+                        n_boxed += 1
+                elif fl or fh:
+                    n_one += 1
+                else:
+                    n_free_c += 1
+
+        # Row classes.
+        row_lo = np.asarray(lp.row_lower_, dtype=np.float64) if np is not None else [float(x) for x in lp.row_lower_]
+        row_hi = np.asarray(lp.row_upper_, dtype=np.float64) if np is not None else [float(x) for x in lp.row_upper_]
+        if np is not None:
+            r_fin_lo = np.isfinite(row_lo)
+            r_fin_hi = np.isfinite(row_hi)
+            n_eq = int(np.sum(r_fin_lo & r_fin_hi & (row_lo == row_hi)))
+            n_ranged = int(np.sum(r_fin_lo & r_fin_hi & (row_lo != row_hi)))
+            n_ineq = int(np.sum(r_fin_lo ^ r_fin_hi))
+            n_free_r = int(np.sum(~r_fin_lo & ~r_fin_hi))
+            rhs_vals = np.concatenate([row_lo[r_fin_lo], row_hi[r_fin_hi]])
+            bnd_vals = np.concatenate([col_lo[fin_lo], col_hi[fin_hi]])
+        else:
+            n_eq = n_ranged = n_ineq = n_free_r = 0
+            rhs_vals, bnd_vals = [], []
+            for lo, hi in zip(row_lo, row_hi):
+                fl, fh = abs(lo) != float("inf"), abs(hi) != float("inf")
+                if fl:
+                    rhs_vals.append(lo)
+                if fh:
+                    rhs_vals.append(hi)
+                if fl and fh:
+                    if lo == hi:
+                        n_eq += 1
+                    else:
+                        n_ranged += 1
+                elif fl or fh:
+                    n_ineq += 1
+                else:
+                    n_free_r += 1
+            for lo, hi in zip(col_lo, col_hi):
+                if abs(lo) != float("inf"):
+                    bnd_vals.append(lo)
+                if abs(hi) != float("inf"):
+                    bnd_vals.append(hi)
+
+        cached = {
+            "available": True,
+            "name": chosen.name,
+            "path": str(chosen),
+            "size_bytes": st.st_size,
+            "sense": sense,
+            "offset": offset,
+            "n_cols": n_cols,
+            "n_rows": n_rows,
+            "nnz": nnz,
+            "density": density,
+            "col_types": {"binary": n_bin, "integer": n_int, "continuous": n_cont, "semi": n_semi},
+            "col_bounds": {"fixed": n_fixed, "boxed": n_boxed, "one_sided": n_one, "free": n_free_c},
+            "row_types": {"eq": n_eq, "ineq": n_ineq, "ranged": n_ranged, "free": n_free_r},
+            "row_nnz": _count_summary(row_counts),
+            "col_nnz": _count_summary(col_counts),
+            "ranges": {
+                "matrix": _range_stats(vals),
+                "obj": _range_stats(lp.col_cost_),
+                "rhs": _range_stats(rhs_vals),
+                "bounds": _range_stats(bnd_vals),
+            },
+        }
+        with _STATS_LOCK:
+            if len(_STATS_CACHE) >= 16:
+                _STATS_CACHE.pop(next(iter(_STATS_CACHE)))
+            _STATS_CACHE[key] = cached
+
+    out = dict(cached)
+    if pmeta:
+        orig = pmeta.get("original") or {}
+        src = pmeta.get("source")
+        out["presolved"] = True
+        out["original_name"] = Path(src).name if src else None
+        out["original_cols"] = orig.get("columns")
+        out["original_rows"] = orig.get("rows")
+    else:
+        out["presolved"] = False
+    return out
+
+
 def prepare_presolved(source, run_dir):
     """HiGHS's presolve of ``source``, written to the run folder's presolved.mps in a subprocess with
     Jaddle's Python; skipped when the file there was made from this ``source`` as it is now."""
@@ -2008,6 +2252,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(clean(load_settings_preset(q.get("name"))))
             if url.path == "/api/complete":
                 return self.send_json(complete_path(q.get("path", ""), dirs_only=q.get("dirs") == "1"))
+            if url.path == "/api/problem_stats":
+                rd = run_dir_from(q["dir"]) if q.get("dir") else None
+                return self.send_json(clean(problem_stats(rd, q.get("model"))))
             if url.path == "/api/agent":
                 run_dir = run_dir_from(q.get("dir"))
                 events, offset = agent_events(run_dir, int(q.get("since") or 0))

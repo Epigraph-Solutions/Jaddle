@@ -205,3 +205,57 @@ for ev in (
     assert sum(1 for e in events if e["k"] == "text") == 2
     assert sum(1 for e in events if e["k"] == "result") == 2
     assert events[-1]["k"] == "exit" and events[-1]["code"] == 0
+
+
+def test_problem_stats_reads_model_and_ranges(tmp_path):
+    import highspy
+    import numpy as np
+
+    # Build a small mixed-integer model: 1 binary, 1 general integer, 1 continuous;
+    # 1 equality row, 1 inequality row, 1 ranged row; known entry ranges.
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    h.addVars(3, np.array([0.0, 0.0, -5.0]), np.array([1.0, 10.0, highspy.kHighsInf]))
+    h.changeColsCost(3, np.array([0, 1, 2], dtype=np.int32), np.array([2.0, 200.0, 0.0]))
+    h.changeColsIntegrality(
+        3,
+        np.array([0, 1, 2], dtype=np.int32),
+        np.array(
+            [
+                highspy.HighsVarType.kInteger,
+                highspy.HighsVarType.kInteger,
+                highspy.HighsVarType.kContinuous,
+            ]
+        ),
+    )
+    h.addRow(4.0, 4.0, 2, np.array([0, 1], dtype=np.int32), np.array([1.0, 100.0]))
+    h.addRow(-highspy.kHighsInf, 8.0, 2, np.array([1, 2], dtype=np.int32), np.array([0.5, 2.0]))
+    h.addRow(1.0, 3.0, 1, np.array([2], dtype=np.int32), np.array([1.0]))
+    mps = tmp_path / "toy.mps"
+    h.writeModel(str(mps))
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "run_jaddle.py").write_text(f'MODEL = "{mps}"\n')
+
+    stats = server.problem_stats(run_dir)
+    assert stats["available"] is True
+    assert stats["name"] == "toy.mps"
+    assert stats["sense"] == "minimise"
+    assert stats["n_cols"] == 3 and stats["n_rows"] == 3 and stats["nnz"] == 5
+    assert stats["col_types"] == {"binary": 1, "integer": 1, "continuous": 1, "semi": 0}
+    assert stats["row_types"] == {"eq": 1, "ineq": 1, "ranged": 1, "free": 0}
+    assert stats["col_bounds"] == {"fixed": 0, "boxed": 2, "one_sided": 1, "free": 0}
+    assert stats["ranges"]["matrix"]["min"] == 0.5
+    assert stats["ranges"]["matrix"]["max"] == 100.0
+    assert stats["ranges"]["matrix"]["ratio"] == 200.0
+    assert stats["ranges"]["obj"]["min"] == 2.0 and stats["ranges"]["obj"]["max"] == 200.0
+    assert stats["ranges"]["obj"]["nnz"] == 2
+    assert stats["ranges"]["rhs"]["min"] == 1.0 and stats["ranges"]["rhs"]["max"] == 8.0
+
+    # Empty folder with no model returns available=False cleanly.
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    missing = server.problem_stats(empty_dir)
+    assert missing["available"] is False
+

@@ -5,7 +5,8 @@
 const $ = (id) => document.getElementById(id);
 const S = { dir: "", config: null, state: null, live: null, series: null, log: "",
             agentOffset: 0, agentDir: "", tools: new Map(), timers: [],
-            allFeeds: false, liveFeeds: {}, starting: "" };
+            allFeeds: false, liveFeeds: {}, starting: "",
+            problemStats: null, problemStatsKey: "", problemStatsErr: "", problemStatsLoading: false };
 
 // ---------- formatting ----------
 const fmtNum = (x, d = 6) => (x === null || x === undefined || !isFinite(x)) ? "—" :
@@ -60,6 +61,7 @@ const recentDirs = () => S.recent || [];
 function openDir(dir) {
   dir = dir.trim(); if (dir.length > 1) dir = dir.replace(/\/+$/, ""); if (!dir) return;
   S.dir = dir; S.log = ""; S.live = null; S.liveFeeds = {}; S.agentOffset = 0; S.agentDir = ""; S.tools.clear();
+  S.problemStats = null; S.problemStatsKey = ""; S.problemStatsErr = ""; S.problemStatsLoading = false;
   $("transcript").replaceChildren(); $("dir-input").value = dir;
   if (dir !== S.lastDir) { $("model-path").value = ""; ssReset(); }
   S.lastDir = dir;
@@ -332,10 +334,144 @@ function renderNodesPop() {
     el("tbody", {}, ...bodyRows)));
 }
 
+function fmtSci(x) {
+  if (x === null || x === undefined || !isFinite(x)) return "—";
+  if (x === 0) return "0";
+  const a = Math.abs(x);
+  if (a >= 1e-2 && a < 1e4) return (+x.toPrecision(3)).toString();
+  return x.toExponential(1).replace("e+", "e");
+}
+
+function fmtBytes(n) {
+  if (n === null || n === undefined || !isFinite(n)) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// The Run panel's drop-down: problem dimensions, variable/constraint types and entry ranges.
+async function fetchProblemStats(key) {
+  if (S.problemStatsLoading && S.problemStatsKey === key) return;
+  S.problemStatsKey = key;
+  S.problemStatsLoading = true;
+  S.problemStatsErr = "";
+  const params = {};
+  if (S.dir) params.dir = S.dir;
+  const m = ($("model-path") && $("model-path").value || "").trim();
+  if (m) params.model = m;
+  try {
+    const data = await get("/api/problem_stats", params);
+    if (S.problemStatsKey === key) {
+      S.problemStats = data;
+      S.problemStatsLoading = false;
+      renderRunPop();
+    }
+  } catch (e) {
+    if (S.problemStatsKey === key) {
+      S.problemStats = null;
+      S.problemStatsErr = e.message || String(e);
+      S.problemStatsLoading = false;
+      renderRunPop();
+    }
+  }
+}
+
+function renderRunPop() {
+  const pop = $("run-pop");
+  if (pop.hidden) return;
+  const modelVal = ($("model-path") && $("model-path").value || "").trim();
+  const stateModel = (S.state && S.state.model_path) || "";
+  const key = `${S.dir}|${stateModel}|${modelVal}`;
+  if (S.problemStatsKey !== key && !S.problemStatsLoading) {
+    S.problemStats = null;
+    S.problemStatsErr = "";
+    pop.replaceChildren(el("div", { class: "muted small", text: "Loading problem statistics…" }));
+    fetchProblemStats(key);
+    return;
+  }
+  if (S.problemStatsLoading) {
+    pop.replaceChildren(el("div", { class: "muted small", text: "Loading problem statistics…" }));
+    return;
+  }
+  if (S.problemStatsErr) {
+    pop.replaceChildren(el("div", { class: "muted small", text: S.problemStatsErr }));
+    return;
+  }
+  const ps = S.problemStats;
+  if (!ps || !ps.available) {
+    pop.replaceChildren(el("div", { class: "muted small", text: (ps && ps.reason) || "No problem statistics available." }));
+    return;
+  }
+  const ct = ps.col_types || {}, cb = ps.col_bounds || {}, rt = ps.row_types || {};
+  const colParts = [
+    ct.binary ? `${fmtInt(ct.binary)} bin` : null,
+    ct.integer ? `${fmtInt(ct.integer)} int` : null,
+    ct.continuous ? `${fmtInt(ct.continuous)} cont` : null,
+    ct.semi ? `${fmtInt(ct.semi)} semi` : null,
+  ].filter(Boolean).join(" · ");
+  const rowParts = [
+    rt.eq ? `${fmtInt(rt.eq)} =` : null,
+    rt.ineq ? `${fmtInt(rt.ineq)} ≤/≥` : null,
+    rt.ranged ? `${fmtInt(rt.ranged)} ranged` : null,
+    rt.free ? `${fmtInt(rt.free)} free` : null,
+  ].filter(Boolean).join(" · ");
+  const bndParts = [
+    cb.fixed ? `${fmtInt(cb.fixed)} fixed` : null,
+    cb.boxed ? `${fmtInt(cb.boxed)} boxed` : null,
+    cb.one_sided ? `${fmtInt(cb.one_sided)} 1-sided` : null,
+    cb.free ? `${fmtInt(cb.free)} free` : null,
+  ].filter(Boolean).join(" · ");
+  const fmtDeg = (d) => d ? `${fmtInt(d.min)} / ${fmtNum(d.median, 1)} / ${fmtInt(d.max)}` : "—";
+  const facts = [
+    ["Columns", `${fmtInt(ps.n_cols)}` + (colParts ? ` (${colParts})` : "")],
+    ["Rows", `${fmtInt(ps.n_rows)}` + (rowParts ? ` (${rowParts})` : "")],
+    ["Nonzeros", `${fmtInt(ps.nnz)} (${fmtPct((ps.density || 0) * 100)})`],
+    ["Row / col nnz", `${fmtDeg(ps.row_nnz)}  ·  ${fmtDeg(ps.col_nnz)}`],
+    ["Col bounds", bndParts || "—"],
+  ];
+  if (ps.presolved && ps.original_cols != null && ps.original_rows != null) {
+    facts.unshift(["Presolved from", `${fmtInt(ps.original_cols)} cols × ${fmtInt(ps.original_rows)} rows`]);
+  }
+  if (ps.offset) {
+    facts.push(["Obj offset", fmtNum(ps.offset)]);
+  }
+  const rng = ps.ranges || {};
+  const rangeRows = [
+    ["Matrix |A|", rng.matrix],
+    ["Objective |c|", rng.obj],
+    ["RHS |b|", rng.rhs],
+    ["Bounds |l, u|", rng.bounds],
+  ].map(([label, r]) => {
+    const bigRatio = r && r.ratio !== null && r.ratio >= 1e6;
+    const countNote = label === "Objective |c|" && r && r.nnz != null ? ` (${fmtInt(r.nnz)})` : "";
+    return el("tr", {},
+      el("td", { text: label + countNote }),
+      el("td", { class: "num", text: r ? fmtSci(r.min) : "—" }),
+      el("td", { class: "num", text: r ? fmtSci(r.max) : "—" }),
+      el("td", { class: "num" + (bigRatio ? " stats-warn" : ""), text: r && r.ratio !== null ? fmtSci(r.ratio) + "×" : "—" }));
+  });
+  const metaParts = [ps.sense, fmtBytes(ps.size_bytes), ps.presolved ? "presolved" : null].filter(Boolean).join(" · ");
+  const titleText = ps.presolved && ps.original_name ? `${ps.original_name} (${ps.name})` : ps.name;
+  pop.replaceChildren(
+    el("div", { class: "stats-head" },
+      el("span", { class: "stats-title", text: titleText, title: ps.path }),
+      el("span", { class: "stats-meta", text: metaParts })),
+    el("dl", { class: "stats-grid" }, ...facts.flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])),
+    el("div", { class: "stats-sec", text: "Entry ranges (nonzero |·|)" }),
+    el("table", { class: "tbl bound-tbl" },
+      el("thead", {}, el("tr", {},
+        el("th", { text: "Field" }),
+        el("th", { class: "num", text: "Min" }),
+        el("th", { class: "num", text: "Max" }),
+        el("th", { class: "num", text: "Ratio" }))),
+      el("tbody", {}, ...rangeRows)));
+}
+
 const KPI_POPS = [
   ["kpi-bound", "bound-pop", renderBoundPop],
   ["kpi-gap", "gap-pop", renderGapPop],
   ["kpi-nodes", "nodes-pop", renderNodesPop],
+  ["kpi-run", "run-pop", renderRunPop],
 ];
 
 function renderKpiPopups() {
