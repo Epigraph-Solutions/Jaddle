@@ -221,7 +221,7 @@ SOLVE_GROUP_ORDER = [*SOLVE_GROUPS, "HiGHS alongside", "Primal heuristics", "Oth
 SOLVE_GROUP_PINS = {
     **dict.fromkeys(("mip_rel_gap", "mip_abs_gap", "max_nodes", "max_seconds", "primal_target", "verbose",
                      "log_every_seconds", "memory_limit", "max_open_nodes"), "Limits and output"),
-    **dict.fromkeys(("feed_highs", "park_tree", "highs_feed_options", "highs_options", "feed_scip", "scip_feed_options", "feed_lean", "feed_lean_threads", "feed_lean_cuts", "feed_lean_options"), "HiGHS alongside"),
+    **dict.fromkeys(("feed_highs", "park_tree", "highs_feed_options", "highs_options", "feed_scip", "scip_feed_options", "feed_lean", "feed_lean_threads", "feed_lean_cuts", "feed_lean_options", "shared_root"), "HiGHS alongside"),
     **dict.fromkeys(("gpu_jump", "gpu_jump_chains", "gpu_jump_moves", "parallel_heuristics", "jump_threads"),
                     "Primal heuristics"),
 }

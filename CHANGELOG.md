@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- `shared_root` in `jm.solve` (off by default): the Jaddle-Simplex feed
+  (`feed_lean`) waits for the first root LP, crosses it over to a vertex and
+  starts its tree from that basis. `result["lean_feed"]["shared_root"]`
+  reports the wait and the crossover.
+
 ### Changed
 
 - Faster native dual simplex (`jaddle._native.simplex`), most of all on LPs

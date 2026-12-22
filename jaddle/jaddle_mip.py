@@ -9690,7 +9690,10 @@ class _LeanFeed:
     (``offer`` / ``poll`` / ``bound`` in min form without offset), plus
     bidirectional globally-valid cut sharing (``offer_cuts`` / ``poll_cuts``)
     so ``tree="lean"``'s fast Rust GMI cuts enrich ``tree="jaddle"``'s cut
-    pool and vice versa. Runs 100% on CPU (zero GPU / JAX usage)."""
+    pool and vice versa. Runs 100% on CPU (zero GPU / JAX usage).
+
+    With ``shared_root`` it first waits for the main search's root LP
+    (``offer_root``) and starts from its crossover (``_cross_root``)."""
 
     name, source, mark = "Lean", "r", "n"
 
@@ -9712,6 +9715,13 @@ class _LeanFeed:
         self.lean_cuts = bool(opts.pop("lean_cuts", True))
         self.tree_cut_every = int(opts.pop("tree_cut_every", 100))
         self.base_settings = dict(opts.pop("_base_settings", {}) or {})
+        self.shared_root = bool(opts.pop("_shared_root", False))
+        self.root_ready = threading.Event()
+        self.root_point = None
+        self.root_stats = {
+            "used": False, "reason": None, "wait_seconds": 0.0,
+            "crossover_seconds": 0.0, "pushes": 0, "pivots": 0,
+        }
         self.extra_options = opts
         self.log_file = log_file
         self.lock = threading.Lock()
@@ -9766,6 +9776,81 @@ class _LeanFeed:
                 if len(self._sent_cut_keys) > 4096:
                     break
             self.cuts_fed += added
+
+    def offer_root(self, point):
+        """The main search's root LP point (``shared_root``), a host
+        ``SaddleState``, or ``None`` when there will be none. Only the first
+        call counts."""
+        if not self.root_ready.is_set():
+            self.root_point = point
+            self.root_ready.set()
+
+    def _cross_root(self, search, lower, upper):
+        """This feed's root LP over the box, crossed over from the main
+        search's root point (``shared_root``): its optimal basis and the
+        rigorous bound of its duals (``-inf`` without one), or
+        ``(None, -inf)`` (the root is then solved cold;
+        ``root_stats["reason"]``).
+
+        The main search's rows may differ from the MIP's as given: tightened
+        coefficients keep their row, and symmetry rows come last. So the
+        point is only where the crossover starts, with the duals of the
+        given rows; the basis is optimal for the given ones, and the bounds
+        from it owe nothing to the main search."""
+        stats, point, mip = self.root_stats, self.root_point, self.mip
+        n_eq, m = mip.n_eq, mip.A.shape[0]
+        if point is None:
+            stats["reason"] = "no root point"
+            return None, -np.inf
+        point = SaddleState(
+            primal=point.primal,
+            dual_ineq=point.dual_ineq[: m - n_eq],
+            dual_eq=point.dual_eq[:n_eq],
+        )
+        if not all(
+            np.all(np.isfinite(v)) for v in (point.primal, point.dual_ineq, point.dual_eq)
+        ):
+            stats["reason"] = "root point not finite"
+            return None, -np.inf
+        # From the host rows: the device LP pads an empty block with a row.
+        lp = LP(
+            mip.c,
+            mip.A[:n_eq].tocsc(),
+            mip.b[:n_eq],
+            mip.A[n_eq:].tocsr(),
+            mip.b[n_eq:],
+            search.lp_lower(lower),
+            search.lp_upper(upper),
+        )
+        limit = 60.0  # as ``root_vertex``'s
+        if self.time_limit is not None:
+            limit = max(1.0, 0.05 * self.time_limit)
+            limit = max(min(limit, search.deadline - time.time()), 1e-3)
+        started = time.time()
+        try:
+            crossed = jl.crossover(
+                lp, point, highs_options={"time_limit": limit}, host=True
+            )
+        except Exception as error:
+            stats["reason"] = f"crossover error: {error}"
+            return None, -np.inf
+        finally:
+            stats["crossover_seconds"] = time.time() - started
+        stats["pushes"] = crossed["pushes"]
+        stats["pivots"] = crossed["simplex_iterations"]
+        if not crossed["converged"] or crossed["basis"] is None:
+            stats["reason"] = f"crossover stopped: {crossed['status']}"
+            return None, -np.inf
+        stats["used"] = True
+        basis = crossed["basis"]
+        native = _to_native_basis(basis)
+        vertex = crossed["solution"]
+        side = _exact_side_bound(
+            mip, search.A_T, vertex.dual_eq, vertex.dual_ineq, lower, upper,
+            search.is_int, search.reduced_cost_tol,
+        )
+        bound = side[0] if side is not None and side[1] else -np.inf
+        return (basis if native is None else native), bound
 
     def poll(self):
         """Improving incumbents found by the lean tree since the last poll."""
@@ -9907,11 +9992,9 @@ class _LeanFeed:
                         self.status = "Interrupted"
                         return
                     search.start = time.time()
-                    search.deadline = (
-                        None
-                        if self.time_limit is None
-                        else search.start + self.time_limit
-                    )
+                    # From the feed's start: waiting for the shared root
+                    # does not extend the time limit.
+                    search.deadline = dl
                     # Pure-CPU root initialization (zero PDHG / zero GPU):
                     lower = np.array(self.mip.lower, np.float64)
                     upper = np.array(self.mip.upper, np.float64)
@@ -9926,6 +10009,35 @@ class _LeanFeed:
                             return
                     search.root_lower, search.root_upper = lower, upper
                     root = _Node(-np.inf, 0, None, None, None, proven=-np.inf)
+                    if self.shared_root:
+                        if log_fh is not None:
+                            log_fh.write("Waiting for the shared root LP.\n")
+                        waited = time.time()
+                        self.root_ready.wait(
+                            None if dl is None else max(dl - waited, 0.0)
+                        )
+                        self.root_stats["wait_seconds"] = time.time() - waited
+                        if not self.cancelled and not search.out_of_time():
+                            root.lean_basis, raw = self._cross_root(search, lower, upper)
+                            if root.lean_basis is not None:
+                                root.lean_rows = self.mip.A.shape[0]
+                            if np.isfinite(raw):
+                                # Known now, not once the root's node ends.
+                                root.bound, root.proven = search.round_bound(raw), raw
+                            if log_fh is not None:
+                                rs = self.root_stats
+                                log_fh.write(
+                                    f"Shared root after {rs['wait_seconds']:.2f}s: "
+                                    + (
+                                        f"crossover in {rs['crossover_seconds']:.2f}s, "
+                                        f"{rs['pushes']} pushes, {rs['pivots']} pivots\n"
+                                        if rs["used"]
+                                        else f"starting cold ({rs['reason']})\n"
+                                    )
+                                )
+                        if self.cancelled or search.out_of_time():
+                            self.status = "Interrupted" if self.cancelled else "TimeLimit"
+                            return
                     search.push(root)
                     search.active_bound = search.active_proven = np.inf
                     search.tree_started = True
@@ -10003,6 +10115,7 @@ class _LeanFeed:
 
     def cancel(self):
         self.cancelled = True
+        self.root_ready.set()  # a feed waiting for the root stops
         s = self.search
         if s is not None:
             s.request_interrupt()
@@ -10015,6 +10128,7 @@ class _LeanFeed:
         return {
             "status": self.status,
             "bound": self.mip.sign * (self.bound() + self.mip.offset),
+            "shared_root": dict(self.root_stats) if self.shared_root else None,
             "nodes": self.nodes,
             "leaves": self.leaves,
             "threads": self.threads,
@@ -13859,6 +13973,7 @@ class _BranchAndBound:
         feed_lean_threads=None,
         feed_lean_cuts=True,
         feed_lean_options=None,
+        shared_root=False,
         highs_feed_log=None,
         scip_feed_log=None,
         lean_feed_log=None,
@@ -13911,6 +14026,13 @@ class _BranchAndBound:
         if feed_lean_threads is not None:
             self.feed_lean_options["threads"] = feed_lean_threads
         self.feed_lean_options.setdefault("lean_cuts", bool(feed_lean_cuts))
+        # The lean feed waits for the first root LP and starts from its
+        # crossover (``shared_root``, ``publish_root``). ``settled``: the
+        # point is in, or none will come. The lock covers handing it over.
+        self.shared_root = bool(shared_root) and interrupt is None and tree != "lean"
+        self.shared_root_point = None
+        self.shared_root_settled = False
+        self.shared_root_lock = threading.Lock()
         # Files for the feeds' own logs (COGNITO's HiGHS, SCIP and Lean panels).
         self.highs_feed_log = highs_feed_log
         self.scip_feed_log = scip_feed_log
@@ -15695,9 +15817,44 @@ class _BranchAndBound:
                 _ScipFeed, self.scip_feed_options, self.scip_feed_log
             )
         if self.feed_lean:
-            lean_opts = dict(self.feed_lean_options)
-            lean_opts["_base_settings"] = self.settings
-            self.lean_feed = self.start_feed(_LeanFeed, lean_opts, self.lean_feed_log)
+            self.lean_feed = self.start_feed(
+                _LeanFeed, self.lean_feed_settings(), self.lean_feed_log
+            )
+            self.hand_over_root()
+
+    def lean_feed_settings(self):
+        """The options a ``_LeanFeed`` of this search is built with."""
+        return {
+            **self.feed_lean_options,
+            "_base_settings": self.settings,
+            "_shared_root": self.shared_root,
+        }
+
+    def publish_root(self, solution=None):
+        """Give the lean feed the first root LP's ``solution``
+        (``shared_root``), or ``None`` when no root LP will be solved: the
+        feed then starts cold. Only the first call counts, so a restart's
+        root does not replace it."""
+        if not self.shared_root or self.shared_root_settled:
+            return
+        point = None
+        if solution is not None:
+            point = SaddleState(
+                primal=np.array(solution.primal, np.float64),
+                dual_ineq=np.array(solution.dual_ineq, np.float64),
+                dual_eq=np.array(solution.dual_eq, np.float64),
+            )
+        with self.shared_root_lock:
+            self.shared_root_point = point
+            self.shared_root_settled = True
+        self.hand_over_root()
+
+    def hand_over_root(self):
+        """Pass a settled root (``publish_root``) to the lean feed, if there
+        is one: called when either of the two arrives."""
+        with self.shared_root_lock:
+            if self.shared_root_settled and self.lean_feed is not None:
+                self.lean_feed.offer_root(self.shared_root_point)
 
     def start_feed(self, kind, options, log_file=None):
         """A started ``kind`` feed, or None if it could not be built."""
@@ -15743,12 +15900,10 @@ class _BranchAndBound:
         elif name == "feed_lean":
             if on and self.tree == "lean":
                 return False, "already running tree='lean'"
-            lean_opts = dict(self.feed_lean_options)
-            lean_opts["_base_settings"] = self.settings
             attr, kind, opts, log_file = (
                 "lean_feed",
                 _LeanFeed,
-                lean_opts,
+                self.lean_feed_settings(),
                 self.lean_feed_log,
             )
         else:
@@ -15779,6 +15934,8 @@ class _BranchAndBound:
             setattr(self, name, False)
             return old, f"{kind.name} feed could not be started"
         setattr(self, attr, started)
+        if name == "feed_lean" and self.shared_root:
+            self.hand_over_root()
         setattr(self, name, True)
         self.outside_feed = True
         return old, None
@@ -27692,6 +27849,7 @@ class _BranchAndBound:
             if isinstance(box, dict):
                 return box
             if self.disable_jaddle_lb:
+                self.publish_root(None)  # no root LP: the lean feed starts cold
                 return self.result(self._highs_only(*box))
             first = False
             out = self._root(*box)
@@ -27990,6 +28148,7 @@ class _BranchAndBound:
             result = self.refine_lp(lp, result, self.root_refinement, root=True)
             if self.verbose:
                 print(f"Root LP refined, {time.time() - self.start:.1f}s")
+        self.publish_root(result["solution"])  # ``shared_root``
         self.nodes += 1
         # The root LP's bound holds for the root box whatever its duals, so
         # it is the global bound from now (the first incumbent's line, and
@@ -28620,8 +28779,17 @@ class _BranchAndBound:
                         if self.mip is not rows["mip"]:
                             self._lean_add_rows(session, worker_state, rows, lock)
                             hot_start = False
+                        # A root with a basis (``shared_root``) goes alone, as
+                        # a cold one does: a batch from it would keep its
+                        # children from the other threads, and its bound
+                        # unpublished, for up to 24 nodes.
+                        bridge = self._lean_feed_bridge
+                        shared = (
+                            node.depth == 0 and bridge is not None and bridge.shared_root
+                        )
                         can_rust_plunge = (
                             session is not None
+                            and not shared
                             and (
                                 (hot_start and worker_state["has_basis"])
                                 or (
@@ -30290,6 +30458,7 @@ def solve(
     feed_lean_threads=None,
     feed_lean_cuts=True,
     feed_lean_options=None,
+    shared_root=False,
     highs_feed_log=None,
     scip_feed_log=None,
     lean_feed_log=None,
@@ -31681,6 +31850,16 @@ def solve(
     is 1e-6). The log marks each BestBound with its holder: ``j`` the
     search, ``h`` HiGHS, ``s`` SCIP.
 
+    ``feed_lean=True`` runs the lean tree (``tree="lean"``, Jaddle-Simplex)
+    on the CPU in the same way. By default it solves its own root LP from
+    cold at once. With ``shared_root=True`` it waits for the search's first
+    root LP (before the cut rounds), crosses that point over to an optimal
+    vertex of the MIP's own rows (``jl.crossover``, on the feed's thread)
+    and starts its tree from that basis. Without a usable point or vertex it
+    starts cold. ``result["lean_feed"]["shared_root"]`` has whether it was
+    ``used`` (``reason`` if not), the wait, and the crossover's time, pushes
+    and pivots.
+
     ``highs_feed_log`` and ``scip_feed_log``: file paths for the feeds' own
     logs (they run silent otherwise). COGNITO sets them to
     ``highs_run<n>.log`` and ``scip_run<n>.log`` beside ``jaddle_run<n>.log``.
@@ -32154,6 +32333,7 @@ def solve(
         feed_lean_threads=feed_lean_threads,
         feed_lean_cuts=feed_lean_cuts,
         feed_lean_options=feed_lean_options,
+        shared_root=shared_root,
         highs_feed_log=highs_feed_log,
         scip_feed_log=scip_feed_log,
         lean_feed_log=lean_feed_log,

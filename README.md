@@ -827,6 +827,7 @@ reports `bound_rigorous=False`.
 | `cut_round_epochs` | `10` | Epoch budget of each cut round's root re-solve (`None`: to convergence); the root is converged once the rounds end. |
 | `gomory_cuts` | `True` | Gomory mixed-integer cuts from a crossover basis at each root round (`"auto"`: on for MIPs with at most 10,000 nonzeros). |
 | `root_lp` | `"jaddle"` | Solve the first root LP with Jaddle's PDHG, or `"highs"`: with HiGHS (its presolve and solver choice), then PDHG warm from HiGHS's vertex; for timing the two (`result["root_lp"]`). |
+| `shared_root` | `False` | With `feed_lean=True`: the Jaddle-Simplex feed waits for the first root LP, crosses it over to a vertex and starts its tree from that basis, instead of solving its own root from cold. |
 | `root_crossover` | `False` | Cross the root LP over to an exact vertex for rigorous reduced-cost tightening duals (`"auto"`: only when that tightening runs; `True`: always). |
 | `separation_backend` | `"auto"` | `"native"` (the default when the native kernels are built) runs each cut round's cover, c-MIR and flow cover searches in one compiled call; `"jax"` (the default without them) runs the c-MIR and flow cover searches batched in JAX (float64); `"numpy"` runs the per-row reference searches. |
 | `flow_covers` | `True` | Flow cover cuts from rows with continuous variables, over their variable bounds (`y <= u·z`). |

@@ -446,6 +446,170 @@ def test_feed_lean_cooperative_portfolio_solves():
     assert not alive
 
 
+def _lean_feed(mip, time_limit=None, **options):
+    """A ``_LeanFeed`` with ``shared_root`` as a search would build it."""
+    from test_mip import jm_settings
+
+    return jm._LeanFeed(
+        mip, 1e-6, 1e-6, False, time_limit=time_limit,
+        options={"threads": 1, "_base_settings": jm_settings(), "_shared_root": True, **options},
+    )
+
+
+def _root_point(mip):
+    """The root LP's PDHG point, as ``publish_root`` hands it over."""
+    solution = jm.jl.solve(mip.lp)["solution"]
+    return jm.SaddleState(*(np.array(v, np.float64) for v in solution))
+
+
+@pytest.mark.parametrize("make", [generalised_assignment, facility_location])
+def test_shared_root_feed_waits_then_starts_from_the_crossover(make, tmp_path):
+    mip = make()
+    feed = _lean_feed(mip)
+    feed.log_file = tmp_path / "lean.log"
+    feed.start()
+    try:
+        time.sleep(0.5)
+        assert not feed.done() and feed.nodes == 0 and feed.bound() == -np.inf
+        feed.offer_root(_root_point(mip))
+        feed.join(60.0)
+        assert feed.optimal(), feed.status
+    finally:
+        feed.cancel()
+    root = feed.stats()["shared_root"]
+    assert root["used"] and root["reason"] is None and root["wait_seconds"] > 0
+    assert feed.stats()["bound"] == pytest.approx(reference(mip), rel=1e-4)
+    log = feed.log_file.read_text()
+    assert "Waiting for the shared root" in log and "crossover in" in log
+
+
+def test_shared_root_basis_is_optimal_for_the_feeds_root():
+    # The native simplex accepts it: no pivots left (a cold solve takes some).
+    mip = generalised_assignment()
+    feed = _lean_feed(mip)
+    feed.root_point = _root_point(mip)
+
+    from test_mip import jm_settings
+
+    search = jm._BranchAndBound(mip, **jm_settings())
+    basis, bound = feed._cross_root(search, mip.lower, mip.upper)
+    session = spx.SimplexSession(jm._tree_lp(mip))
+    ints = np.asarray(mip.integrality, bool)
+    status, *_, pivots, value = session.solve_node(
+        mip.lower, mip.upper, ints, basis, 10_000, 10.0
+    )
+    cold = spx.SimplexSession(jm._tree_lp(mip)).solve_cold(
+        mip.lower, mip.upper, ints, 10_000, 10.0
+    )
+    assert status == cold[0] == "optimal"
+    assert value == pytest.approx(cold[-1], rel=1e-7)
+    assert pivots <= 2 < cold[-2]
+    # And its bound is the LP's, known before the feed solves a node.
+    assert bound == pytest.approx(cold[-1], rel=1e-6)
+
+
+@pytest.mark.parametrize("case", ["none", "nan", "failed", "raises"])
+def test_shared_root_falls_back_to_a_cold_root(case, monkeypatch):
+    mip = generalised_assignment()
+    point = _root_point(mip)
+    if case == "none":
+        point = None
+    elif case == "nan":
+        point.primal[0] = np.nan
+    elif case == "failed":
+        monkeypatch.setattr(jm.jl, "crossover", lambda *a, **k: {
+            "converged": False, "basis": None, "status": "kTimeLimit",
+            "pushes": 0, "simplex_iterations": 0,
+        })
+    else:
+        def broken(*args, **kwargs):
+            raise RuntimeError("no")
+
+        monkeypatch.setattr(jm.jl, "crossover", broken)
+    feed = _lean_feed(mip)
+    feed.start()
+    feed.offer_root(point)
+    feed.join(60.0)
+    root = feed.stats()["shared_root"]
+    assert feed.optimal(), feed.status
+    assert not root["used"] and root["reason"]
+    assert feed.stats()["bound"] == pytest.approx(reference(mip), rel=1e-4)
+
+
+def test_shared_root_wait_ends_on_cancel_and_time_limit():
+    feed = _lean_feed(generalised_assignment())
+    feed.start()
+    time.sleep(0.3)
+    feed.cancel()
+    feed.join(5.0)
+    assert feed.done() and feed.status == "Interrupted"
+    feed = _lean_feed(generalised_assignment(), time_limit=0.5)
+    feed.start()
+    feed.join(10.0)
+    assert feed.done() and feed.status == "TimeLimit"
+
+
+@pytest.mark.parametrize("make", [generalised_assignment, facility_location, coverage_chains])
+def test_shared_root_solve(make):
+    # Symmetry rows and coefficient tightening: the search's rows are not
+    # the feed's.
+    mip = make()
+    result = solve(
+        mip, feed_lean=True, feed_lean_threads=1, shared_root=True,
+        symmetry=True, coefficient_tightening=True, max_seconds=60.0,
+    )
+    assert_solved(result, mip, reference(mip))
+    assert result["lean_feed"]["shared_root"] is not None
+    assert result["lean_feed"]["contradiction"] is None
+
+
+def test_shared_root_without_a_root_lp_and_off():
+    mip = generalised_assignment()
+    result = solve(
+        mip, feed_lean=True, feed_lean_threads=1, shared_root=True,
+        disable_jaddle_lb=True, max_seconds=60.0,
+    )
+    assert_solved(result, mip, reference(mip))
+    assert result["lean_feed"]["shared_root"]["reason"] == "no root point"
+    result = solve(mip, feed_lean=True, feed_lean_threads=1, max_seconds=60.0)
+    assert result["lean_feed"]["shared_root"] is None
+
+
+def test_shared_root_infeasible():
+    mip = jm.MIP(
+        LP(
+            c=np.array([1.0, 2.0]),
+            A_eq=sp.csc_matrix(np.array([[1.0, 1.0]])),
+            b_eq=np.array([1.5]),
+            A_ineq=sp.csc_matrix((0, 2)),
+            b_ineq=np.zeros(0),
+            lower_bounds=np.zeros(2),
+            upper_bounds=np.full(2, 3.0),
+        ),
+        np.array([True, True]),
+    )
+    result = solve(mip, feed_lean=True, shared_root=True, max_seconds=60.0)
+    assert result["status"] == "infeasible"
+
+
+def test_shared_root_reaches_a_feed_switched_on_after_the_root():
+    from test_mip import jm_settings
+
+    mip = generalised_assignment()
+    search = jm._BranchAndBound(mip, **{**jm_settings(), "shared_root": True})
+    search.start = time.time()
+    first = _root_point(mip)
+    search.publish_root(first)
+    search.publish_root(None)  # a restart's root does not replace it
+    assert np.array_equal(search.shared_root_point.primal, first.primal)
+    assert search.sync_feed("feed_lean", True) == (False, None)
+    feed = search.lean_feed
+    feed.join(60.0)
+    feed.cancel()
+    assert feed.optimal(), feed.status
+    assert feed.stats()["shared_root"]["used"]
+
+
 def test_feed_lean_infeasible_and_parallel_sharing():
     # 1. Infeasible MIP detected cleanly with feed_lean=True.
     c = np.array([1.0, 1.0])
