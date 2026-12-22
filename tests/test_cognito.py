@@ -41,3 +41,167 @@ def test_post_cuts_rejects_bad_rows(tmp_path):
         with pytest.raises(ValueError):
             server.post_cuts({"dir": str(tmp_path), "cuts": row})
     assert not list((tmp_path / "inbox" / "cuts").glob("*"))
+
+
+def test_agent_events_parses_opencode_and_claude(tmp_path):
+    import json
+
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+    lines = [
+        {"type": "cognito", "subtype": "launch", "t": 1.0, "resume": False, "backend": "opencode"},
+        {"type": "cognito", "subtype": "init", "t": 1.1, "session": "ses_abc", "model": "openai/gpt-5#high", "mode": "auto", "backend": "opencode"},
+        {
+            "type": "tool_use",
+            "timestamp": 1000,
+            "sessionID": "ses_abc",
+            "part": {
+                "id": "call_1",
+                "tool": "shell",
+                "state": {
+                    "status": "completed",
+                    "input": {"command": "echo hi"},
+                    "output": "hi\n",
+                    "metadata": {"metadata": {"exit": 0}},
+                },
+            },
+        },
+        {
+            "type": "tool_use",
+            "timestamp": 1100,
+            "sessionID": "ses_abc",
+            "part": {
+                "callID": "call_2",
+                "tool": "read",
+                "state": {
+                    "status": "completed",
+                    "input": {"filePath": "/tmp/foo.py"},
+                    "output": "fail",
+                    "metadata": {"exit": 1},
+                },
+            },
+        },
+        {"type": "text", "timestamp": 1200, "sessionID": "ses_abc", "part": {"type": "text", "text": "All done."}},
+        {"type": "error", "timestamp": 1250, "error": {"data": {"message": "rate limit"}}},
+        {"type": "cognito", "subtype": "turn_result", "t": 2.0, "status": "success", "error": False, "cost": 0.12, "duration": 500, "turns": 2},
+        # Legacy Claude events still parse identically
+        {"type": "system", "subtype": "init", "session_id": "cl_1", "model": "claude-opus-5-5", "permissionMode": "auto"},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Hi from Claude"}]}},
+    ]
+    (agent_dir / "stream.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+    events, offset = server.agent_events(tmp_path, 0)
+    assert offset > 0
+    kinds = [e["k"] for e in events]
+    assert kinds == [
+        "launch", "init", "tool", "tool_result", "tool", "tool_result",
+        "text", "error", "result", "init", "text",
+    ]
+    assert events[0]["backend"] == "opencode"
+    assert events[1]["session"] == "ses_abc"
+    assert events[2]["name"] == "shell" and events[2]["head"] == "echo hi"
+    assert events[3]["error"] is False and events[3]["text"] == "hi\n"
+    assert events[4]["head"] == "/tmp/foo.py"
+    assert events[5]["error"] is True
+    assert events[6]["text"] == "All done."
+    assert events[7]["text"] == "rate limit"
+    assert events[8]["cost"] == 0.12 and events[8]["turns"] == 2
+    assert events[9]["backend"] == "claude" and events[10]["text"] == "Hi from Claude"
+
+
+def test_driver_opencode_multi_turn_and_inbox(tmp_path):
+    import json
+    import os
+    import signal
+    import subprocess
+    import time
+
+    # Fake opencode binary that records its argv + stdin and emits v2.6.7 JSONL.
+    calls_file = tmp_path / "calls.jsonl"
+    fake_bin = tmp_path / "fake_opencode.py"
+    fake_bin.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+prompt = sys.stdin.read()
+with open({str(calls_file)!r}, "a") as fh:
+    fh.write(json.dumps({{"argv": sys.argv[1:], "prompt": prompt, "perm": os.environ.get("OPENCODE_PERMISSION")}}) + "\\n")
+sid = "ses_test123"
+if "--session" in sys.argv:
+    sid = sys.argv[sys.argv.index("--session") + 1]
+for ev in (
+    {{"type": "step_start", "sessionID": sid, "part": {{"type": "step-start"}}}},
+    {{"type": "tool_use", "sessionID": sid, "part": {{"id": "c1", "tool": "shell", "state": {{"status": "completed", "input": {{"command": "true"}}, "output": "ok"}}}}}},
+    {{"type": "text", "sessionID": sid, "part": {{"type": "text", "text": "Reply: " + prompt.strip()[:40]}}}},
+    {{"type": "step_finish", "sessionID": sid, "part": {{"reason": "stop", "cost": 0.05, "tokens": {{"input": 10, "output": 5}}}}}},
+):
+    print(json.dumps(ev), flush=True)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_bin, 0o755)
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    prompt_file = tmp_path / "prompt.md"
+    prompt_file.write_text("Initial solve prompt", encoding="utf-8")
+    driver_py = Path(__file__).resolve().parents[1] / "jaddle-cognito" / "app" / "agent_driver.py"
+    proc = subprocess.Popen(
+        [
+            sys.executable, "-u", str(driver_py),
+            "--run-dir", str(run_dir),
+            "--repo", str(tmp_path),
+            "--backend", "opencode",
+            "--binary", str(fake_bin),
+            "--prompt-file", str(prompt_file),
+            "--deadline", str(time.time() + 3600),
+            "--budget-minutes", "60",
+            "--cadence", "60",
+            "--model", "openai/gpt-5",
+            "--effort", "high",
+            "--permission-mode", "auto",
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        # Wait for turn 1 to finish and populate session_id.
+        deadline = time.time() + 10
+        st = None
+        while time.time() < deadline:
+            st = server.read_json(run_dir / "agent" / "state.json")
+            if st and st.get("session_id") == "ses_test123" and not st.get("busy") and st.get("turns", 0) >= 1:
+                break
+            time.sleep(0.1)
+        assert st and st["session_id"] == "ses_test123"
+        assert st["backend"] == "opencode"
+        assert abs(st["cost_usd"] - 0.05) < 1e-9
+
+        # Send a follow-up message through inbox.jsonl -> must resume with --session ses_test123.
+        server.append_inbox(run_dir, "Check progress")
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            st = server.read_json(run_dir / "agent" / "state.json")
+            if st and not st.get("busy") and st.get("turns", 0) >= 2:
+                break
+            time.sleep(0.1)
+        assert st["turns"] == 2
+        assert abs(st["cost_usd"] - 0.10) < 1e-9
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+
+    calls = [json.loads(ln) for ln in calls_file.read_text().splitlines()]
+    assert len(calls) == 2
+    assert "--auto" in calls[0]["argv"]
+    assert "openai/gpt-5#high" in calls[0]["argv"]
+    assert "--session" not in calls[0]["argv"]
+    assert calls[0]["prompt"] == "Initial solve prompt"
+    perm = json.loads(calls[0]["perm"])
+    assert perm["external_directory"][f"{run_dir.resolve()}/*"] == "allow"
+    assert "--session" in calls[1]["argv"]
+    assert calls[1]["argv"][calls[1]["argv"].index("--session") + 1] == "ses_test123"
+    assert calls[1]["prompt"] == "Check progress"
+
+    events, _ = server.agent_events(run_dir, 0)
+    assert any(e["k"] == "init" and e["session"] == "ses_test123" for e in events)
+    assert sum(1 for e in events if e["k"] == "text") == 2
+    assert sum(1 for e in events if e["k"] == "result") == 2
+    assert events[-1]["k"] == "exit" and events[-1]["code"] == 0

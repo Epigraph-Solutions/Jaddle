@@ -146,8 +146,8 @@ function updateRunButton(st) {
 function renderState(st) {
   const exists = st.exists, hasStatus = exists && st.status;
   $("empty").hidden = !!hasStatus;
-  $("empty-text").textContent = !exists ? "This folder does not exist yet. Start a solve with Claude and it will be created." :
-    hasStatus ? "" : "No status.json here yet. Start Jaddle-GPU or let Claude orchestrate the solve.";
+  $("empty-text").textContent = !exists ? "This folder does not exist yet. Start a solve with an agent and it will be created." :
+    hasStatus ? "" : "No status.json here yet. Start Jaddle-GPU or let an agent orchestrate the solve.";
   $("kpis").hidden = $("bounds-card").hidden = !hasStatus && !(exists && st.logs.length);
   if (!exists) { updateRunButton(st); renderAgentForm(st); return; }
   const s = st.status || {}, alive = st.processes.some((p) => p.role === "jaddle");
@@ -1147,9 +1147,90 @@ function setupSettings() {
 }
 
 // ---------- the agent ----------
+const BACKEND_LABELS = { claude: "Claude Code", opencode: "OpenCode" };
+const BACKEND_PERMS = {
+  claude: [
+    ["auto", "Auto: a classifier allows routine actions, blocks risky ones"],
+    ["dontAsk", "Pre-approved only: tools allowed in your settings, nothing else"],
+    ["bypassPermissions", "Bypass: no checks at all"],
+  ],
+  opencode: [
+    ["auto", "Auto: auto-approve non-denied actions (--auto)"],
+    ["default", "Config only: follow opencode.json permissions"],
+  ],
+};
+const BACKEND_EFFORTS = {
+  claude: [["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"]],
+  opencode: [["", "default"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"]],
+};
+const backendLabel = (b) => BACKEND_LABELS[b] || BACKEND_LABELS.claude;
+const selectedBackend = () => $("a-backend").value || "claude";
+function backendInfo(b) {
+  const all = S.config && S.config.backends;
+  if (all && all[b]) return all[b];
+  if (b === "claude") return { available: !!(S.config && S.config.claude), path: S.config && S.config.claude };
+  return { available: false, path: null, models: [] };
+}
+const backendAvailable = (b) => !!backendInfo(b).available;
+
+function syncBackendUi() {
+  const b = selectedBackend(), isOc = b === "opencode", info = backendInfo(b);
+  $("a-model").hidden = isOc;
+  $("a-oc-model").hidden = !isOc;
+  $("a-model-label").textContent = isOc ? "Model (provider/model)" : "Claude model";
+  $("a-effort-label").textContent = isOc ? "Variant" : "Effort";
+  const ef = $("a-effort"), efOpts = BACKEND_EFFORTS[b] || BACKEND_EFFORTS.claude;
+  ef.replaceChildren(...efOpts.map(([v, label]) => el("option", { value: v, text: label })));
+  ef.value = isOc ? "" : "high";
+  const perm = $("a-perm"), pOpts = BACKEND_PERMS[b] || BACKEND_PERMS.claude;
+  perm.replaceChildren(...pOpts.map(([v, label]) => el("option", { value: v, text: label })));
+  perm.value = "auto";
+  if (isOc) {
+    const models = info.models || [];
+    $("a-oc-models").replaceChildren(...models.map((m) => el("option", { value: m })));
+    if (!$("a-oc-model").value && models.length) $("a-oc-model").placeholder = models[0] + " (or blank for default)";
+  }
+  const hint = $("a-hint");
+  if (!info.available) {
+    hint.textContent = isOc
+      ? "The opencode CLI was not found on PATH or in ~/.opencode/bin."
+      : "The claude CLI was not found on the server's PATH.";
+  } else if (isOc) {
+    const n = (info.models || []).length;
+    hint.replaceChildren(
+      "Runs ", el("code", { text: "opencode run --format json" }),
+      " turn-by-turn in the repository, resuming the session for check-ins and messages.",
+      n ? ` ${n} model${n === 1 ? "" : "s"} found via opencode models.` : " Run opencode auth login to add providers (Anthropic, OpenAI, Google, etc.)."
+    );
+  } else {
+    hint.replaceChildren(
+      "Runs ", el("code", { text: "claude -p" }),
+      " headless in the repository, with this run folder added. The agent starts Jaddle-GPU itself from the seed script, on the model given in the top bar."
+    );
+  }
+  $("a-start").disabled = !info.available;
+  updateJoin();
+}
+
+function initBackends() {
+  const sel = $("a-backend");
+  for (const opt of sel.options) {
+    const ok = backendAvailable(opt.value);
+    const base = opt.value === "opencode" ? "OpenCode (multi-model)" : "Claude Code";
+    opt.textContent = ok ? base : `${base} (not found)`;
+  }
+  if (!backendAvailable(sel.value)) {
+    const first = [...sel.options].find((o) => backendAvailable(o.value));
+    if (first) sel.value = first.value;
+  }
+  syncBackendUi();
+}
+
 function agentValues() {
-  return { model_path: $("model-path").value.trim(), budget_minutes: +$("a-budget").value, cadence: +$("a-cadence").value,
-           model: $("a-model").value, effort: $("a-effort").value, permission_mode: $("a-perm").value,
+  const b = selectedBackend();
+  const model = b === "opencode" ? $("a-oc-model").value.trim() : $("a-model").value;
+  return { backend: b, model_path: $("model-path").value.trim(), budget_minutes: +$("a-budget").value, cadence: +$("a-cadence").value,
+           model, effort: $("a-effort").value, permission_mode: $("a-perm").value,
            max_budget_usd: $("a-cap").value ? +$("a-cap").value : null, nudge: $("a-nudge").checked, guidance: $("a-guidance").value,
            solve_settings: SS.edits, presolve: $("m-presolve").checked };
 }
@@ -1160,10 +1241,10 @@ function renderAgentForm(st) {
 }
 const jaddleAlive = () => !!(S.state && S.state.processes && S.state.processes.some((p) => p.role === "jaddle"));
 function updateJoin() {
-  const ok = S.config && S.config.claude, alive = jaddleAlive();
+  const b = selectedBackend(), ok = backendAvailable(b), alive = jaddleAlive();
   $("a-join").disabled = !ok || !alive;
-  $("a-join").title = !ok ? "The claude CLI was not found on the server's PATH"
-    : alive ? "Start a Claude session that picks up the Jaddle-GPU run already going in this folder" : "Jaddle-GPU is not running in this run folder";
+  $("a-join").title = !ok ? `The ${b} CLI was not found on the server's PATH`
+    : alive ? `Start a ${backendLabel(b)} session that picks up the Jaddle-GPU run already going in this folder` : "Jaddle-GPU is not running in this run folder";
 }
 
 async function pollAgent() {
@@ -1182,12 +1263,23 @@ async function pollAgent() {
 function renderAgentState(a) {
   const pill = $("agent-pill"), run = $("agent-run"), composer = $("composer");
   const show = $("agent-show");
-  if (!a) { show.dataset.status = ""; show.title = "Show the Claude panel"; pill.hidden = true; run.hidden = true; composer.hidden = true; $("agent-form").hidden = false; $("agent-sub").replaceChildren("Orchestrates the solve from ", el("code", { text: "prompt_template.md" })); return; }
+  if (!a) {
+    show.dataset.status = ""; show.title = "Show the Agent panel";
+    $("agent-title").textContent = "Agent";
+    pill.hidden = true; run.hidden = true; composer.hidden = true; $("agent-form").hidden = false;
+    $("agent-sub").replaceChildren("Orchestrates the solve from ", el("code", { text: "prompt_template.md" }));
+    return;
+  }
+  const b = a.backend || "claude";
   const status = a.alive ? (a.busy ? "working" : "idle") : (a.crashed ? "crashed" : "ended");
+  $("agent-title").textContent = backendLabel(b);
   pill.hidden = false; pill.className = "pill " + status;
   pill.textContent = { working: "Working", idle: "Idle, awaiting you", ended: "Ended", crashed: "Driver stopped" }[status];
-  show.dataset.status = status; show.title = `Show the Claude panel (${pill.textContent.toLowerCase()})`;
-  $("agent-sub").textContent = `${a.model_resolved || a.model} · effort ${a.effort} · ${a.permission_mode}`;
+  show.dataset.status = status; show.title = `Show the Agent panel (${pill.textContent.toLowerCase()})`;
+  const bits = [a.model_resolved || a.model || "default"];
+  if (a.effort) bits.push(`effort ${a.effort}`);
+  if (a.permission_mode) bits.push(a.permission_mode);
+  $("agent-sub").textContent = bits.join(" · ");
   run.hidden = false; composer.hidden = false;
   const now = Date.now() / 1000, total = a.budget_seconds, used = Math.min(total, (a.alive ? now : (a.ended || now)) - a.started);
   $("budget-fill").style.width = (100 * Math.max(0, used) / total).toFixed(1) + "%";
@@ -1209,8 +1301,8 @@ function addEvent(ev) {
     tr.append(node);
   };
   switch (ev.k) {
-    case "launch": sys(ev.resume ? "Session resumed" : "Launching Claude Code…"); break;
-    case "init": sys(`Session started · ${ev.model || ""} · ${ev.mode || ""}`); break;
+    case "launch": sys(ev.resume ? "Session resumed" : `Launching ${backendLabel(ev.backend)}…`); break;
+    case "init": sys(`Session started · ${[ev.backend && backendLabel(ev.backend), ev.model, ev.mode].filter(Boolean).join(" · ")}`); break;
     case "prompt": sys("Solve prompt sent (show)", ev.text); break;
     case "checkin": sys("⏱ Cadence check-in sent", ev.text); break;
     case "wrapup": sys("⏹ Time budget spent: wrap-up sent", ev.text); break;
@@ -1279,17 +1371,19 @@ function setupAgent() {
     if (join && !jaddleAlive()) { toast("Jaddle-GPU is not running in this run folder: use Run or Orchestrate", true); return; }
     if (!v.model_path && !join) { toast("Give the model path in the top bar", true); $("model-path").focus(); return; }
     if (v.permission_mode === "bypassPermissions" && !confirm("Bypass mode runs every command without any check. Continue?")) return;
+    const label = backendLabel(v.backend);
     const nSet = Object.keys(SS.edits).length;
     const what = join ? "join the running Jaddle-GPU solve" : `solve ${v.model_path}${nSet ? ` with ${nSet} changed jm.solve setting${nSet === 1 ? "" : "s"}` : ""}`;
-    if (!confirm(`Start a Claude session to ${what} for ${v.budget_minutes} min?\nIt runs Claude Code headless (billed to your Claude account) until the budget is spent or you end it.`)) return;
+    if (!confirm(`Start a ${label} session to ${what} for ${v.budget_minutes} min?\nIt runs ${label} headless until the budget is spent or you end it.`)) return;
     $("a-start").disabled = $("a-join").disabled = true;
     try {
       await post("/api/agent/start", v);
-      delete $("a-new").dataset.wantNew; toast(join ? "Claude is jumping in…" : "Claude is starting…");
+      delete $("a-new").dataset.wantNew; toast(join ? `${label} is jumping in…` : `${label} is starting…`);
       S.agentOffset = 0; S.tools.clear(); $("transcript").replaceChildren();
       setTimeout(refreshAll, 1200);
-    } catch (x) { toast(x.message, true); } finally { $("a-start").disabled = !S.config.claude; updateJoin(); }
+    } catch (x) { toast(x.message, true); } finally { $("a-start").disabled = !backendAvailable(selectedBackend()); updateJoin(); }
   };
+  $("a-backend").addEventListener("change", syncBackendUi);
   $("agent-form").addEventListener("submit", (e) => { e.preventDefault(); startAgent(false); });
   $("a-join").addEventListener("click", () => startAgent(true));
   $("a-preview").addEventListener("click", async () => {
@@ -1302,7 +1396,7 @@ function setupAgent() {
   });
   $("prompt-close").addEventListener("click", () => $("prompt-dialog").close());
   $("a-stop").addEventListener("click", () => {
-    if (!confirm("End the Claude session? The Jaddle-GPU run and any workers it started keep running.")) return;
+    if (!confirm("End the agent session? The Jaddle-GPU run and any workers it started keep running.")) return;
     post("/api/agent/stop", {}).then(() => toast("Ending the session…")).catch((x) => toast(x.message, true));
   });
   $("a-new").addEventListener("click", () => { $("a-new").dataset.wantNew = "1"; $("agent-form").hidden = false; $("model-path").focus(); });
@@ -1779,7 +1873,7 @@ async function main() {
   const fromUrl = new URLSearchParams(location.search).get("dir");
   if (location.search) history.replaceState(null, "", location.pathname);
   try { S.config = await get("/api/config"); } catch (e) { setConn(false, "server unreachable"); return; }
-  if (!S.config.claude) { $("a-start").disabled = $("a-join").disabled = true; $("a-hint").textContent = "The claude CLI was not found on the server's PATH."; }
+  initBackends();
   setupSettings(); setupAgent(); setupSolveSettings(); setupPanels();
   pathComplete($("model-path"), $("model-ac"));
   pathComplete($("dir-input"), $("dir-ac"), { dirs: true, recent: recentDirs, onPick: openDir });

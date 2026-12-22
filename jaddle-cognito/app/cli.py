@@ -1,8 +1,9 @@
 """COGNITO from the command line: the console's Run and Orchestrate, without the web page.
 
     server.py --run MODEL           start Jaddle on MODEL and stream its log
-    server.py --orchestrate MODEL   start a Claude Code session that orchestrates the solve,
-                                    and stream its transcript with a status line now and then
+    server.py --orchestrate MODEL   start a coding-agent session (Claude Code or OpenCode)
+                                    that orchestrates the solve, and stream its transcript
+                                    with a status line now and then
 
 Both use the run folder (--run-dir, default ./cognito_runs/<model name>) exactly as the console
 does: the same seed script, settings, prompt and files, so the console can open the folder
@@ -30,7 +31,7 @@ def add_arguments(p):
     g = p.add_argument_group("command line (no web console)")
     mode = g.add_mutually_exclusive_group()
     mode.add_argument("--run", metavar="MODEL", help="run Jaddle on MODEL (MPS, LP or a CVXPY script) and stream its log")
-    mode.add_argument("--orchestrate", metavar="MODEL", help="let a Claude Code session orchestrate the solve of MODEL")
+    mode.add_argument("--orchestrate", metavar="MODEL", help="let a coding agent (Claude Code or OpenCode) orchestrate the solve of MODEL")
     g.add_argument("--settings", metavar="JSON", help="jm.solve settings, as the console's Settings: '{\"batch_size\": 32}'")
     g.add_argument("--resume", action="store_true", help="--run: resume from the run folder's checkpoint.npz")
     g.add_argument("--presolve", action="store_true",
@@ -39,9 +40,13 @@ def add_arguments(p):
     g.add_argument("--detach", action="store_true", help="start in the background and exit")
     g.add_argument("--budget", type=float, default=240, metavar="MIN", help="--orchestrate: wall-time budget, minutes (240)")
     g.add_argument("--cadence", type=float, default=15, metavar="MIN", help="--orchestrate: report every MIN minutes (15)")
-    g.add_argument("--claude-model", default="opus", help="--orchestrate: the Claude model (opus)")
-    g.add_argument("--effort", default="high", help="--orchestrate: reasoning effort (high)")
-    g.add_argument("--permission-mode", default="auto", help="--orchestrate: Claude Code permission mode (auto)")
+    g.add_argument("--backend", choices=S.BACKENDS, default=None,
+                   help="--orchestrate: agent backend (claude or opencode; auto-detected if omitted)")
+    g.add_argument("--model", default=None,
+                   help="--orchestrate: agent model (e.g. opus for claude, provider/model for opencode)")
+    g.add_argument("--claude-model", default=None, help="--orchestrate: alias for --model")
+    g.add_argument("--effort", default=None, help="--orchestrate: reasoning effort / variant (claude default: high)")
+    g.add_argument("--permission-mode", default="auto", help="--orchestrate: permission mode (auto)")
     g.add_argument("--max-budget-usd", type=float, help="--orchestrate: spend cap, USD")
     g.add_argument("--guidance", help="--orchestrate: extra guidance appended to the prompt")
     g.add_argument("--no-nudge", action="store_true", help="--orchestrate: no check-in when the agent is idle")
@@ -178,13 +183,20 @@ def print_event(ev):
     elif k in ("error", "stopping"):
         print(f"\n[{k}] " + (ev.get("text") or "").strip())
     elif k == "init":
-        print(f"[session {ev.get('session')} · {ev.get('model')} · {ev.get('mode')}]")
+        bits = [f"session {ev.get('session')}"]
+        if ev.get("backend"):
+            bits.append(ev["backend"])
+        if ev.get("model"):
+            bits.append(ev["model"])
+        if ev.get("mode"):
+            bits.append(ev["mode"])
+        print("[" + " · ".join(bits) + "]")
     elif k == "result":
         cost = ev.get("cost")
         print(f"\n[result {ev.get('subtype')}" + (f" · ${cost:.2f}" if cost is not None else "")
               + (f" · {ev['turns']} turns" if ev.get("turns") else "") + "]")
     elif k == "exit":
-        print(f"[claude exited, code {ev.get('code')}]")
+        print(f"[agent exited, code {ev.get('code')}]")
     sys.stdout.flush()
 
 
@@ -265,17 +277,22 @@ def main(args):
                 print(f"stop it cleanly with: kill -INT {res['pid']}")
                 return 0
             return follow_run(run_dir, log, res["pid"])
+        backend = args.backend or S.default_backend()
+        model_choice = args.model if args.model is not None else args.claude_model
+        if model_choice is None:
+            model_choice = "opus" if backend == "claude" else ""
+        effort_choice = args.effort if args.effort is not None else ("high" if backend == "claude" else "")
         body = {
             "dir": str(run_dir), "model_path": str(model_path), "budget_minutes": args.budget,
-            "cadence": args.cadence, "model": args.claude_model, "effort": args.effort,
+            "cadence": args.cadence, "backend": backend, "model": model_choice, "effort": effort_choice,
             "permission_mode": args.permission_mode, "max_budget_usd": args.max_budget_usd,
             "nudge": not args.no_nudge, "guidance": args.guidance, "solve_settings": settings, "presolve": args.presolve,
         }
-        if not S.shutil.which("claude"):
-            print("the claude CLI is not on PATH", file=sys.stderr)
+        if not S.find_backend_bin(backend):
+            print(f"the {backend} CLI is not on PATH", file=sys.stderr)
             return 2
         S.agent_start(body)
-        print(f"Orchestration started in {run_dir} for {S.human_minutes(args.budget)}", flush=True)
+        print(f"Orchestration started ({backend}) in {run_dir} for {S.human_minutes(args.budget)}", flush=True)
         if args.detach:
             print(f"follow it with the console (server.py --run-dir {run_dir} --open) "
                   f"or stop it with: kill $(python -c 'import json;print(json.load(open(\"{run_dir}/agent/state.json\"))[\"driver_pid\"])')")

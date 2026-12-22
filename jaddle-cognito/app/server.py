@@ -3,8 +3,9 @@
 It works on one run folder at a time, the folder the jaddle-cognito prompt calls
 {LOG_DIR}: it reads status.json, pool/, nodes/, inbox/ and the jaddle_run*.log
 files the seed script writes, writes live settings, node claims and incumbents
-into the inbox, starts and stops Jaddle, and runs a Claude Code session that
-orchestrates the solve from prompt_template.md (see agent_driver.py).
+into the inbox, starts and stops Jaddle, and runs a coding-agent session (Claude
+Code or OpenCode) that orchestrates the solve from prompt_template.md (see
+agent_driver.py).
 
 Standard library only (numpy, when importable, adds node bounds and depths).
 
@@ -814,7 +815,7 @@ def processes(run_dir):
             continue
         if "agent_driver.py" in args:
             role = "driver"
-        elif exe == "claude":
+        elif exe in ("claude", "opencode"):
             role = "agent"
         elif any(os.path.basename(a) == "run_jaddle.py" for a in argv[1:3]):
             role = "jaddle"
@@ -1314,12 +1315,86 @@ def state(run_dir):
 
 
 # ---------------------------------------------------------------------------
-# The Claude agent
+# The coding agent (Claude Code or OpenCode)
 # ---------------------------------------------------------------------------
+BACKENDS = ("claude", "opencode")
+_BACKEND_FALLBACKS = {
+    "claude": (Path.home() / ".local" / "bin" / "claude",),
+    "opencode": (
+        Path.home() / ".opencode" / "bin" / "opencode",
+        Path.home() / ".local" / "bin" / "opencode",
+    ),
+}
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_models_cache = {"t": 0.0, "bin": None, "models": []}
+
+
+def find_backend_bin(backend):
+    """Locate the CLI executable for ``backend``, checking PATH then standard install locations."""
+    if backend not in BACKENDS:
+        return None
+    found = shutil.which(backend)
+    if found:
+        return found
+    for candidate in _BACKEND_FALLBACKS.get(backend, ()):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def default_backend():
+    for name in BACKENDS:
+        if find_backend_bin(name):
+            return name
+    return "claude"
+
+
+def opencode_models(force=False):
+    """List configured ``provider/model`` identifiers via ``opencode models`` (cached)."""
+    binary = find_backend_bin("opencode")
+    if not binary:
+        return []
+    now = time.time()
+    if not force and _models_cache["bin"] == binary and now - _models_cache["t"] < 60:
+        return list(_models_cache["models"])
+    try:
+        proc = subprocess.run(
+            [binary, "models"],
+            capture_output=True, text=True, timeout=8, stdin=subprocess.DEVNULL,
+        )
+        if proc.returncode != 0:
+            return list(_models_cache["models"])
+        models = []
+        seen = set()
+        for raw in proc.stdout.splitlines():
+            line = _ANSI_RE.sub("", raw).strip()
+            if "/" in line and " " not in line and line not in seen:
+                seen.add(line)
+                models.append(line)
+    except (subprocess.SubprocessError, OSError):
+        return list(_models_cache["models"])
+    _models_cache.update(t=now, bin=binary, models=models)
+    return list(models)
+
+
+def backends_info(refresh_models=False):
+    claude_bin = find_backend_bin("claude")
+    opencode_bin = find_backend_bin("opencode")
+    return {
+        "claude": {"available": bool(claude_bin), "path": claude_bin},
+        "opencode": {
+            "available": bool(opencode_bin),
+            "path": opencode_bin,
+            "models": opencode_models(force=refresh_models) if opencode_bin else [],
+        },
+    }
+
+
 def agent_state(run_dir):
     st = read_json(run_dir / "agent" / "state.json")
     if not st:
         return None
+    st.setdefault("backend", "claude")
     pid = st.get("driver_pid")
     alive = pid_alive(pid) and any(b"agent_driver.py" in part for part in cmdline(pid))
     st["alive"] = alive
@@ -1344,13 +1419,14 @@ def tool_summary(name, inp):
     if not isinstance(inp, dict):
         return name, ""
     detail = ""
-    if name == "Bash":
+    low = (name or "").lower()
+    if low in ("bash", "shell"):
         head = inp.get("description") or (inp.get("command") or "").splitlines()[0:1]
         head = head if isinstance(head, str) else (head[0] if head else "")
         detail = inp.get("command", "")
-    elif "file_path" in inp:
-        head = inp["file_path"]
-        detail = inp.get("content") or inp.get("new_string") or ""
+    elif any(k in inp for k in ("file_path", "filePath", "path")):
+        head = inp.get("file_path") or inp.get("filePath") or inp.get("path") or ""
+        detail = inp.get("content") or inp.get("new_string") or inp.get("newString") or ""
     elif "pattern" in inp:
         head = inp["pattern"]
     elif "prompt" in inp:
@@ -1362,6 +1438,19 @@ def tool_summary(name, inp):
         detail = json.dumps(inp, indent=1)[:2000]
     detail = detail if len(detail) <= 2000 else detail[:2000] + " …"
     return head, detail
+
+
+def _opencode_tool_error(state):
+    if state.get("status") == "error":
+        return True
+    meta = state.get("metadata")
+    if isinstance(meta, dict):
+        exit_code = meta.get("exit")
+        if exit_code is None and isinstance(meta.get("metadata"), dict):
+            exit_code = meta["metadata"].get("exit")
+        if isinstance(exit_code, int) and exit_code != 0:
+            return True
+    return False
 
 
 def agent_events(run_dir, since):
@@ -1388,11 +1477,24 @@ def agent_events(run_dir, since):
             if sub in ("prompt", "user", "checkin", "wrapup", "error", "stopping"):
                 events.append({"k": sub, "t": ev.get("t"), "text": text_of(ev.get("text", ""), 60000 if sub == "prompt" else 8000)})
             elif sub == "launch":
-                events.append({"k": "launch", "t": ev.get("t"), "resume": ev.get("resume")})
+                events.append({"k": "launch", "t": ev.get("t"), "resume": ev.get("resume"), "backend": ev.get("backend")})
+            elif sub == "init":
+                events.append({
+                    "k": "init", "model": ev.get("model"), "session": ev.get("session"),
+                    "mode": ev.get("mode"), "backend": ev.get("backend"),
+                })
+            elif sub == "turn_result":
+                events.append({
+                    "k": "result", "subtype": ev.get("status"), "error": ev.get("error"),
+                    "cost": ev.get("cost"), "duration": ev.get("duration"), "turns": ev.get("turns"),
+                })
             elif sub == "exit":
                 events.append({"k": "exit", "t": ev.get("t"), "code": ev.get("code")})
         elif kind == "system" and ev.get("subtype") == "init":
-            events.append({"k": "init", "model": ev.get("model"), "session": ev.get("session_id"), "mode": ev.get("permissionMode")})
+            events.append({
+                "k": "init", "model": ev.get("model"), "session": ev.get("session_id"),
+                "mode": ev.get("permissionMode"), "backend": "claude",
+            })
         elif kind == "assistant":
             if ev.get("parent_tool_use_id"):
                 continue
@@ -1418,14 +1520,53 @@ def agent_events(run_dir, since):
                 "k": "result", "subtype": ev.get("subtype"), "error": ev.get("is_error"),
                 "cost": ev.get("total_cost_usd"), "duration": ev.get("duration_ms"), "turns": ev.get("num_turns"),
             })
+        # OpenCode ``--format json`` events
+        elif kind == "text":
+            part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+            txt = part.get("text") or ""
+            if txt.strip():
+                events.append({"k": "text", "text": txt})
+        elif kind == "tool_use":
+            part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+            st = part.get("state") if isinstance(part.get("state"), dict) else {}
+            tid = part.get("id") or part.get("callID") or part.get("partID") or ""
+            tname = part.get("tool") or "tool"
+            head, detail = tool_summary(tname, st.get("input"))
+            events.append({"k": "tool", "id": tid, "name": tname, "head": head, "detail": detail})
+            status = st.get("status")
+            out_val = st.get("output") if st.get("output") is not None else st.get("error")
+            if status in ("completed", "error") or out_val is not None:
+                events.append({
+                    "k": "tool_result", "id": tid,
+                    "error": _opencode_tool_error(st),
+                    "text": text_of(out_val or "", 1500),
+                })
+        elif kind == "error":
+            err = ev.get("error")
+            if isinstance(err, dict):
+                msg = (err.get("data") or {}).get("message") or err.get("message") or err.get("name") or json.dumps(err)
+            else:
+                msg = str(err or ev.get("message") or "unknown agent error")
+            events.append({"k": "error", "t": ev.get("timestamp"), "text": text_of(msg, 2000)})
     return events, since + end
 
 
-def spawn_driver(run_dir, extra_args):
+def spawn_driver(run_dir, backend, extra_args):
+    if backend not in BACKENDS:
+        raise ValueError(f"unsupported backend '{backend}' (choose from {', '.join(BACKENDS)})")
+    binary = find_backend_bin(backend)
+    if not binary:
+        raise ValueError(f"the {backend} CLI was not found on PATH")
     agent_dir = run_dir / "agent"
     agent_dir.mkdir(parents=True, exist_ok=True)
-    claude = shutil.which("claude") or "claude"
-    cmd = [sys.executable, "-u", str(HERE / "agent_driver.py"), "--run-dir", str(run_dir), "--repo", str(REPO), "--claude", claude, *extra_args]
+    cmd = [
+        sys.executable, "-u", str(HERE / "agent_driver.py"),
+        "--run-dir", str(run_dir),
+        "--repo", str(REPO),
+        "--backend", backend,
+        "--binary", binary,
+        *extra_args,
+    ]
     with open(agent_dir / "driver.log", "ab") as log:
         subprocess.Popen(cmd, cwd=str(REPO), stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
 
@@ -1435,6 +1576,11 @@ def agent_start(body):
     current = agent_state(run_dir) if run_dir.is_dir() else None
     if current and current.get("alive"):
         raise ValueError("an agent session is already running for this run folder")
+    backend = (body.get("backend") or default_backend()).strip().lower()
+    if backend not in BACKENDS:
+        raise ValueError(f"unsupported backend '{backend}' (choose from {', '.join(BACKENDS)})")
+    if not find_backend_bin(backend):
+        raise ValueError(f"the {backend} CLI was not found on PATH")
     model_path = (body.get("model_path") or "").strip()
     if not model_path and body.get("join") and run_dir.is_dir():
         model_path = shown_model(run_dir) or ""
@@ -1470,13 +1616,17 @@ def agent_start(body):
             if (agent_dir / name).exists():
                 os.replace(agent_dir / name, agent_dir / f"{stamp}-{name}")
     (agent_dir / "prompt.md").write_text(prompt, encoding="utf-8")
+    default_model = "opus" if backend == "claude" else ""
+    default_effort = "high" if backend == "claude" else ""
+    model_val = (body.get("model") if body.get("model") is not None else default_model) or default_model
+    effort_val = (body.get("effort") if body.get("effort") is not None else default_effort)
     args = [
         "--prompt-file", str(agent_dir / "prompt.md"),
         "--deadline", str(time.time() + minutes * 60),
         "--budget-minutes", f"{minutes:g}",
         "--cadence", f"{cadence:g}",
-        "--model", body.get("model") or "opus",
-        "--effort", body.get("effort") or "high",
+        "--model", model_val,
+        "--effort", effort_val,
         "--permission-mode", body.get("permission_mode") or "auto",
         "--model-path", model_path,
     ]
@@ -1484,7 +1634,7 @@ def agent_start(body):
         args += ["--max-budget-usd", str(float(body["max_budget_usd"]))]
     if not body.get("nudge", True):
         args.append("--no-nudge")
-    spawn_driver(run_dir, args)
+    spawn_driver(run_dir, backend, args)
     return {"ok": True}
 
 
@@ -1495,19 +1645,24 @@ def agent_resume(body):
         raise ValueError("no earlier session to resume in this run folder")
     if st.get("alive"):
         raise ValueError("the session is still running")
+    backend = st.get("backend") or "claude"
+    default_model = "opus" if backend == "claude" else ""
+    default_effort = "high" if backend == "claude" else ""
     args = [
         "--resume", st["session_id"],
         "--deadline", str(st["deadline"]),
         "--budget-minutes", f"{st['budget_seconds'] / 60:g}",
         "--cadence", f"{st.get('cadence_minutes', 15):g}",
-        "--model", st.get("model") or "opus",
-        "--effort", st.get("effort") or "high",
+        "--model", st.get("model") if st.get("model") is not None else default_model,
+        "--effort", st.get("effort") if st.get("effort") is not None else default_effort,
         "--permission-mode", st.get("permission_mode") or "auto",
         "--model-path", st.get("model_path") or "",
     ]
+    if st.get("max_budget_usd"):
+        args += ["--max-budget-usd", str(float(st["max_budget_usd"]))]
     if not st.get("nudge", True):
         args.append("--no-nudge")
-    spawn_driver(run_dir, args)
+    spawn_driver(run_dir, backend, args)
     text = (body.get("text") or "").strip()
     if text:
         append_inbox(run_dir, text)
@@ -1808,11 +1963,13 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
             if url.path == "/api/config":
+                info = backends_info(refresh_models=q.get("refresh") == "1")
                 return self.send_json({
                     "repo": str(REPO),
                     "default_dir": self.default_dir,
                     "live": list(LIVE.values()),
-                    "claude": shutil.which("claude"),
+                    "claude": info["claude"]["path"],
+                    "backends": info,
                     "numpy": np is not None,
                 })
             if url.path == "/api/state":

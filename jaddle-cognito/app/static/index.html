@@ -28,10 +28,10 @@
     <span class="ac-wrap">
       <input id="model-path" spellcheck="false" autocomplete="off" placeholder="/path/to/model.mps.gz ({MODEL_PATH})"
              role="combobox" aria-autocomplete="list" aria-controls="model-ac" aria-expanded="false"
-             title="The MIP to solve: a file HiGHS reads (MPS, LP), or a CVXPY model script (.py defining `problem`), which is written to the run folder's model.mps. Jaddle-GPU uses it to write run_jaddle.py if the run folder has none; Claude gets it in the prompt. Tab completes folders and model files.">
+             title="The MIP to solve: a file HiGHS reads (MPS, LP), or a CVXPY model script (.py defining `problem`), which is written to the run folder's model.mps. Jaddle-GPU uses it to write run_jaddle.py if the run folder has none; the agent gets it in the prompt. Tab completes folders and model files.">
       <div id="model-ac" class="ac" role="listbox" hidden></div>
     </span>
-    <label class="check" title="Presolve the model with HiGHS first: Jaddle-GPU (and Claude's workers) solve the run folder's presolved.mps, and the answer is postsolved to the model's columns at the end (final_x_original.npy). Only for a new run folder."><input type="checkbox" id="m-presolve"> Presolve</label>
+    <label class="check" title="Presolve the model with HiGHS first: Jaddle-GPU (and the agent's workers) solve the run folder's presolved.mps, and the answer is postsolved to the model's columns at the end (final_x_original.npy). Only for a new run folder."><input type="checkbox" id="m-presolve"> Presolve</label>
   </div>
   <div class="run-btns">
     <button type="button" class="btn btn-solid btn-run" id="run-jaddle" title="Start Jaddle-GPU in this run folder (resume and extra settings: Steer › Jaddle-GPU)">Run</button>
@@ -42,9 +42,9 @@
   </div>
   <button type="button" class="btn-link" id="panels-focus" title="Minimise every panel: the headline stats only">Focus</button>
   <div class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text">connecting…</span></div>
-  <button type="button" class="btn agent-show" id="agent-show" title="Show the Claude panel">
+  <button type="button" class="btn agent-show" id="agent-show" title="Show the Agent panel">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.2 6.6L21 11l-6.8 2.4L12 20l-2.2-6.6L3 11l6.8-2.4z"/></svg>
-    Claude<span class="agent-show-dot" id="agent-show-dot"></span>
+    Agent<span class="agent-show-dot" id="agent-show-dot"></span>
   </button>
 </header>
 <div class="spectrum" aria-hidden="true"></div>
@@ -53,7 +53,7 @@
   <section class="col-main">
     <div id="empty" class="card empty" hidden>
       <img src="logo.png" alt="Jaddle COGNITO logo" class="empty-logo">
-      <p id="empty-text">Open a run folder to monitor a solve, or start a new one with Claude.</p>
+      <p id="empty-text">Open a run folder to monitor a solve, or start a new one with an agent.</p>
     </div>
 
     <div id="kpis" class="kpis">
@@ -204,23 +204,29 @@
         <circle cx="36" cy="8" r="2"/><circle cx="48" cy="14" r="2.6"/><circle cx="62" cy="4" r="3"/>
       </svg>
       <div>
-        <h2>Claude</h2>
+        <h2 id="agent-title">Agent</h2>
         <div class="muted small" id="agent-sub">Orchestrates the solve from <code>prompt_template.md</code></div>
       </div>
       <div class="spacer"></div>
       <span class="pill" id="agent-pill" hidden></span>
-      <button type="button" class="icon-btn" id="agent-hide" title="Hide the Claude panel" aria-label="Hide the Claude panel">
+      <button type="button" class="icon-btn" id="agent-hide" title="Hide the Agent panel" aria-label="Hide the Agent panel">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M15 4v16M8 9.5l2.5 2.5L8 14.5"/></svg>
       </button>
     </div>
 
     <form id="agent-form" autocomplete="off" class="form agent-form">
+      <label>Backend
+        <select id="a-backend">
+          <option value="claude">Claude Code</option>
+          <option value="opencode">OpenCode (multi-model)</option>
+        </select>
+      </label>
       <div class="row2">
         <label>Time budget, min <input id="a-budget" type="number" min="1" step="1" value="240" required></label>
         <label>Report every, min <input id="a-cadence" type="number" min="1" step="1" value="15" required></label>
       </div>
       <div class="row2">
-        <label>Claude model
+        <label><span id="a-model-label">Model</span>
           <select id="a-model">
             <option value="claude-opus-5-6">Opus 5.6</option>
             <option value="claude-opus-5-5" selected>Opus 5.5</option>
@@ -229,8 +235,10 @@
             <option value="claude-sonnet-5-5">Sonnet 5.5</option>
             <option value="haiku">Haiku 5.5</option>
           </select>
+          <input id="a-oc-model" list="a-oc-models" spellcheck="false" autocomplete="off" placeholder="provider/model (blank = default)" hidden>
+          <datalist id="a-oc-models"></datalist>
         </label>
-        <label>Effort
+        <label><span id="a-effort-label">Effort</span>
           <select id="a-effort">
             <option>low</option><option>medium</option><option selected>high</option><option>xhigh</option><option>max</option>
           </select>
