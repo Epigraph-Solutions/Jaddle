@@ -9612,7 +9612,8 @@ def test_lean_cuts_add_tree_cuts(threads):
     """``lean_cuts``: the lean tree separates at its nodes' vertices and
     appends the cuts to its rows (each thread's HiGHS model takes them, and
     the queued nodes' bases are widened to them)."""
-    mip = generalised_assignment()
+    # Large enough that the tree outlives the cut thread's first round.
+    mip = generalised_assignment(seed=7)
     options = dict(LEAN_ONLY, cuts=False, tree_cut_every=1, lean_threads=threads)
     result = solve(mip, **options, lean_cuts=True)
     assert_solved(result, mip, reference(mip))
