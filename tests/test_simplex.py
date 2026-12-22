@@ -1583,3 +1583,139 @@ def test_cognito_presolve_worker_blocks_run(tmp_path, monkeypatch):
 
 
 
+
+
+def _highs_optimum(mip, lower=None, upper=None):
+    """HiGHS's status and objective for ``mip``'s LP relaxation over a box."""
+    h = jm._highs_rows(mip)
+    h.setOptionValue("output_flag", False)
+    if lower is not None:
+        n = len(lower)
+        h.changeColsBounds(n, np.arange(n, dtype=np.int32), lower, upper)
+    h.run()
+    status = str(h.getModelStatus())
+    x = np.asarray(h.getSolution().col_value, np.float64)
+    return status, (float(mip.c @ x) if "kOptimal" in status else None), h.getBasis(), x
+
+
+def _tall_lp(m=2500, n=160, seed=0):
+    """Many more rows than columns, so an optimal basis is nearly all slacks."""
+    rng = np.random.default_rng(seed)
+    A = sp.random(m, n, density=0.06, format="csc", random_state=seed)
+    A.data = rng.uniform(-0.4, 1.0, size=A.nnz)
+    b = A @ np.full(n, 0.45) + rng.uniform(0.0, 0.3, size=m)
+    c = -rng.uniform(1.0, 5.0, size=n)
+    return jm.MIP(
+        LP(c, sp.csc_matrix((0, n)), np.empty(0), A, b, np.zeros(n), np.ones(n)),
+        np.ones(n, dtype=bool),
+    )
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_mostly_slack_bases_solve_exactly(seed):
+    """Dense triangular sweeps skip slack positions: solves on a basis that is
+    nearly all slacks stay exact over updates, refactorizations and rollback."""
+    mip = _tall_lp(seed=seed)
+    status, value, basis, x = _highs_optimum(mip)
+    assert "kOptimal" in status
+    sess = spx.SimplexSession(jm._tree_lp(mip))
+    out = sess.solve_cold(mip.lower, mip.upper, mip.integrality, 100_000, 20.0)
+    assert out[0] == "optimal"
+    assert np.mean(out[4].row_status == 1) > 0.9
+    assert float(mip.c @ out[1]) == pytest.approx(value, rel=1e-8)
+
+    frac = np.flatnonzero(np.abs(x - np.round(x)) > 1e-4)
+    start = jm._to_native_basis(basis)
+    sess.solve_node(mip.lower, mip.upper, mip.integrality, start, 100_000, 10.0)
+    before = sess.solve_node(mip.lower, mip.upper, mip.integrality, None, 100_000, 10.0)
+    sess.strong_branch(
+        mip.lower, mip.upper, x, frac[:6].astype(np.int64), mip.integrality, max_iters=40
+    )
+    after = sess.solve_node(mip.lower, mip.upper, mip.integrality, None, 100_000, 10.0)
+    np.testing.assert_allclose(after[1], before[1], atol=1e-9)
+
+    # A chain of boxes on one session: Forrest-Tomlin updates pile up.
+    rng = np.random.default_rng(seed)
+    for _ in range(6):
+        up = mip.upper.copy()
+        up[rng.choice(frac, size=3, replace=False)] = 0.0
+        out = sess.solve_node(mip.lower, up, mip.integrality, None, 100_000, 10.0)
+        status, value, _, _ = _highs_optimum(mip, mip.lower, up)
+        assert out[0] == "optimal" and "kOptimal" in status
+        assert float(mip.c @ out[1]) == pytest.approx(value, rel=1e-8)
+        assert np.all(mip.A @ out[1] <= mip.b + 1e-6)
+
+
+def _truss_lp(k, scale):
+    """Minimum-weight truss on a ``k`` by ``k`` grid with one load: each bar is
+    two one-sided columns (tension and compression) of equal cost, so the dual
+    is heavily tied, as in Netlib's ``scsd`` models. Coefficients are rounded
+    as in an MPS file, which turns exact ties into near ties."""
+    points = [(i, j) for i in range(k) for j in range(k)]
+    rows, cols, vals, cost = [], [], [], []
+    for a in range(len(points)):
+        for b in range(a + 1, len(points)):
+            d = np.subtract(points[b], points[a])
+            length = float(np.hypot(*d))
+            if np.gcd(*np.abs(d)) != 1 or length > 3.2:
+                continue
+            for sign in (1.0, -1.0):
+                for p, s in ((a, sign), (b, -sign)):
+                    if points[p][0] == 0:
+                        continue  # supports
+                    for axis in np.flatnonzero(d):
+                        rows.append(2 * p + axis)
+                        cols.append(len(cost))
+                        vals.append(round(s * d[axis] / length, 5))
+                cost.append(scale * round(length, 5))
+    n = len(cost)
+    A = sp.csr_matrix((vals, (rows, cols)), shape=(2 * len(points), n))
+    load = np.zeros(2 * len(points))
+    load[2 * (len(points) - 1 - k // 2) + 1] = -1.0
+    used = np.flatnonzero(np.diff(A.indptr))
+    return jm.MIP(
+        LP(np.array(cost), A[used].tocsc(), load[used], sp.csc_matrix((0, n)),
+           np.empty(0), np.zeros(n), np.full(n, np.inf)),
+        np.zeros(n, dtype=bool),
+    )
+
+
+def test_perturbed_solves_finish_on_the_true_costs():
+    """Perturbed costs are reset at the end, which can leave one-sided columns
+    dual infeasible; the primal cleanup then reaches the true optimum."""
+    primal_pivots = 0
+    for k in (4, 5, 6, 7):
+        for scale in (1.0, 100.0):
+            mip = _truss_lp(k, scale)
+            status, value, _, _ = _highs_optimum(mip)
+            assert "kOptimal" in status
+            sess = spx.SimplexSession(jm._tree_lp(mip))
+            out = sess.solve_cold(mip.lower, mip.upper, mip.integrality, 100_000, 10.0)
+            stats = sess.stats()
+            assert out[0] == "optimal", stats["last_fail"]
+            assert float(mip.c @ out[1]) == pytest.approx(value, rel=1e-8)
+            # The duals are for the true costs too: strong duality holds.
+            assert float(-mip.b @ out[2]) == pytest.approx(value, rel=1e-6)
+            assert stats["perturbations"] >= 1
+            primal_pivots += stats["primal_pivots"]
+    assert primal_pivots > 0
+
+
+def test_dse_weights_stay_exact_through_phase_one():
+    """From a slack basis the weights start exact, and the switch from Phase I
+    to Phase II keeps them."""
+    rng = np.random.default_rng(4)
+    m, n = 50, 90
+    A = sp.random(m, n, density=0.15, format="csc", random_state=4)
+    A.data = rng.uniform(0.5, 2.0, size=A.nnz)
+    A = sp.csc_matrix(A + sp.csc_matrix((np.ones(n), (rng.integers(0, m, n), np.arange(n))), (m, n)))
+    b = rng.uniform(5.0, 20.0, size=m)
+    c = -rng.uniform(1.0, 4.0, size=n)  # dual infeasible at the slack basis
+    mip = jm.MIP(
+        LP(c, sp.csc_matrix((0, n)), np.empty(0), A, b, np.zeros(n), np.full(n, np.inf)),
+        np.zeros(n, dtype=bool),
+    )
+    sess = spx.SimplexSession(jm._tree_lp(mip))
+    out = sess.solve_cold(mip.lower, mip.upper, mip.integrality, 100_000, 10.0)
+    assert out[0] == "optimal" and out[5] > 10
+    np.testing.assert_allclose(sess.dse_weights(), sess.dse_weights(exact=True), rtol=1e-5)

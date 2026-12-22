@@ -106,6 +106,7 @@ pub fn solve_node(
         exact_cutoff: None,
         allow_refactor: true,
         strict_optimal: true,
+        perturb_first: false,
     };
 
     let out = solver.solve(&opts, is_int);
@@ -177,6 +178,7 @@ pub fn solve_cold(
         exact_cutoff: None,
         allow_refactor: true,
         strict_optimal: true,
+        perturb_first: false,
     };
 
     let out = solver.solve_cold(lower, upper, is_int, &opts);
@@ -328,6 +330,7 @@ pub fn strong_branch(
                 // branching: exact_side_bound rigorously certifies any cutoff
                 // fixing or winning child bound.
                 strict_optimal: false,
+                perturb_first: false,
             };
             let res = solver.solve(&opts, is_int);
             total_pivots += res.pivots;
@@ -579,6 +582,7 @@ fn cutoff_probe_worker(
         exact_cutoff: Some((limit, roundoff, rc_tol)),
         allow_refactor: true,
         strict_optimal: true,
+        perturb_first: false,
     };
     let root_res = solver.solve(&root_opts, is_int);
     out.pivots += root_res.pivots;
@@ -691,6 +695,7 @@ fn cutoff_probe_worker(
                     exact_cutoff: Some((limit, roundoff, rc_tol)),
                     allow_refactor: true,
                     strict_optimal: false,
+                    perturb_first: false,
                 };
                 let res = solver.solve(&side_opts, is_int);
                 out.pivots += res.pivots;

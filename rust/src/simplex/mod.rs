@@ -225,8 +225,23 @@ impl PySimplexSession {
         d.set_item("flips", st.flips)?;
         d.set_item("refactors", st.refactors)?;
         d.set_item("perturbations", st.perturbations)?;
+        d.set_item("dse_rejects", st.dse_rejects)?;
+        d.set_item("primal_pivots", st.primal_pivots)?;
+        d.set_item("backtracks", st.backtracks)?;
         d.set_item("last_fail", st.last_fail.map(|r| r.as_str()))?;
         Ok(d)
+    }
+
+    /// Dual steepest edge weights by basis position: those the solver holds,
+    /// or with `exact=True` ones computed afresh (one BTRAN per row).
+    #[pyo3(signature = (exact=false))]
+    fn dse_weights<'py>(&mut self, py: Python<'py>, exact: bool) -> Bound<'py, PyArray1<f64>> {
+        let held = self.solver.dse.clone();
+        if !exact {
+            return out(py, held);
+        }
+        self.solver.compute_exact_dse();
+        out(py, std::mem::replace(&mut self.solver.dse, held))
     }
 
     /// Take verified normalized Farkas terms `(constant, r)` from the last
