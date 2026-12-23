@@ -1542,8 +1542,9 @@ def _device_solver(
             adaptive_step=adaptive_step,
             return_Ax=True,
         )
+        # The floor stops the decay; it never lengthens an epoch already below it.
         ipe_after_restart = max(
-            iterations_per_epoch_min, int(ipe * iterations_per_epoch_decay)
+            min(iterations_per_epoch_min, ipe), int(ipe * iterations_per_epoch_decay)
         )
 
         def epoch(c):

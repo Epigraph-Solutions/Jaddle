@@ -46,6 +46,12 @@
 - `js.solve`: no two iterations draw their minibatch from the same key. After
   rejected steps, about 5% of an epoch's minibatches used to be repeated in
   the next one. A seed gives a different (still repeatable) run than before.
+- `iterations_per_epoch` below 100 is kept after a restart in `jl.solve`,
+  `jl.solve_many`, `jc.solve` and `js.solve`. The first restart used to raise
+  it to `iterations_per_epoch_min` (100), even without decay. In
+  `jl.solve_many` a member then stood still, unconverged, until the epoch
+  budget ran out; `jm.solve` uses it for batched node LPs, at 64 iterations
+  per epoch.
 - Faster native dual simplex (`jaddle._native.simplex`), most of all on LPs
   with many more rows than columns. Dense triangular solves visit only the
   positions with work to do, factorization peels singletons directly and

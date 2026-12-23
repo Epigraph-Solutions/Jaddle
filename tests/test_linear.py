@@ -238,6 +238,34 @@ def test_spmv(dtype):
         np.testing.assert_array_equal(y, A @ x)
 
 
+def _compiled_epoch_lengths(monkeypatch, **kwargs):
+    """The epoch lengths a solve of ``random_lp`` runs, and its result."""
+    lengths = []
+    chunk = jl._SolvePrograms.chunk
+    monkeypatch.setattr(
+        jl._SolvePrograms,
+        "chunk",
+        lambda self, ipe: lengths.append(ipe) or chunk(self, ipe),
+    )
+    result = solve(random_lp(), **kwargs)
+    assert result["converged"]
+    return set(lengths)
+
+
+def test_restart_keeps_a_short_epoch(monkeypatch):
+    assert _compiled_epoch_lengths(monkeypatch, iterations_per_epoch=16) == {16}
+
+
+def test_epoch_length_decay_stops_at_the_floor(monkeypatch):
+    lengths = _compiled_epoch_lengths(
+        monkeypatch,
+        iterations_per_epoch=64,
+        iterations_per_epoch_decay=0.5,
+        iterations_per_epoch_min=20,
+    )
+    assert lengths == {64, 32, 20}
+
+
 def test_epoch_budget():
     result = solve(random_lp(), tol=1e-12, max_epochs=1)
     assert not result["converged"]
@@ -1856,6 +1884,16 @@ def test_solve_many_matches_separate_solves():
             rtol=1e-6,
             atol=1e-8,
         )
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_solve_many_short_epochs_survive_restarts(seed):
+    # A restart used to raise epochs below iterations_per_epoch_min to it, and
+    # a member whose epoch length left the compiled one never moved again.
+    lp = jl.to_jaddle_sparse(random_lp(seed=seed))
+    lower, upper = _boxes(lp, 3, seed=seed)
+    out = jl.solve_many(lp, lower, upper, iterations_per_epoch=64, max_epochs=500)
+    assert np.all(np.asarray(out["converged"]))
 
 
 def test_solve_many_warm_starts_and_epoch_budget():

@@ -1131,6 +1131,30 @@ def test_quadratic_program_per_call_precision():
         )
 
 
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({}, {40}),
+        (dict(iterations_per_epoch_decay=0.5, iterations_per_epoch_min=15), {40, 20, 15}),
+    ],
+)
+def test_epoch_length_after_restarts(monkeypatch, options, expected):
+    # A restart shortens the epoch by the decay, down to the floor. The default
+    # floor (100) used to lengthen shorter epochs instead.
+    lengths = set()
+    run = jc._run_host_loop
+
+    def spy(build_chunk, *args, **kwargs):
+        return run(lambda ipe: lengths.add(ipe) or build_chunk(ipe), *args, **kwargs)
+
+    monkeypatch.setattr(jc, "_run_host_loop", spy)
+    cp, solution = simplex_problem()
+    result = jc.solve(cp, iterations_per_epoch=40, max_epochs=500, **TOLS, **options)
+    assert result["converged"]
+    np.testing.assert_allclose(result["solution"].primal, solution, atol=1e-5)
+    assert lengths == expected
+
+
 @pytest.mark.parametrize("average", [True, False])
 def test_halpern_update_mode(average):
     cp, expected = simplex_problem()

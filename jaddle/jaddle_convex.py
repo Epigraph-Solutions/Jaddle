@@ -2020,8 +2020,9 @@ def _device_solver(
             vreg=vreg,
             step_decay=step_decay,
         )
+        # The floor stops the decay; it never lengthens an epoch already below it.
         ipe_after_restart = max(
-            iterations_per_epoch_min, int(ipe * iterations_per_epoch_decay)
+            min(iterations_per_epoch_min, ipe), int(ipe * iterations_per_epoch_decay)
         )
 
         def epoch(c):
@@ -2831,7 +2832,8 @@ def solve(
             decay). Values < 1 shrink the epoch length at each restart to spend
             more time checking convergence.
         iterations_per_epoch_min: Floor for the decayed epoch length (default
-            100). Only used when ``iterations_per_epoch_decay < 1``.
+            100). Only used when ``iterations_per_epoch_decay < 1``; an
+            ``iterations_per_epoch`` already below it is kept.
         diag_adapt: When ``True``, adapt a per-coordinate diagonal metric
             ``(t, s)`` in the spirit of AdaGrad/DoG: the steps become
             ``tau = eta/k * t`` and ``sigma = eta*k * s``. Over each restart

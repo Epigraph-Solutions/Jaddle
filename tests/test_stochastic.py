@@ -151,8 +151,10 @@ def test_exact_oracle_reproduces_convex_solve(
     monkeypatch, update_mode, variance_reduction
 ):
     """With an 'oracle' that returns the exact map, the stochastic iterations
-    are the deterministic ones (the SVRG correction is zero up to rounding,
-    which the adaptive step can amplify to about the tolerance)."""
+    are the deterministic ones (the SVRG correction is zero up to rounding).
+    The adaptive step amplifies the rounding: the start point moved by 1e-15
+    changes ``jc.solve``'s own epoch count here (5 to 26 with ``pdhg``). So the
+    iterates are compared over a few short epochs, and then the solutions."""
     scp = fair_logistic(n=500)
     full = scp.full_cp()
 
@@ -165,15 +167,22 @@ def test_exact_oracle_reproduces_convex_solve(
         constraints=lambda x, sample: exact_map(x, sample)[1:],
     )
     monkeypatch.setattr(scp, "oracle", lambda batch_size: exact)
-    settings = dict(update_mode=update_mode, iterations_per_epoch=50, max_epochs=200)
-    expected = jc.solve(full, **settings, **TOLS)
-    result = solve(
-        scp, variance_reduction=variance_reduction, step_decay=None, **settings, **TOLS
-    )
-    assert result["stop_reason"] == expected["stop_reason"] == "certificate"
-    assert result["epochs"] == expected["epochs"]
+
+    def both(**settings):
+        settings.update(update_mode=update_mode, **TOLS)
+        return jc.solve(full, **settings), solve(
+            scp, variance_reduction=variance_reduction, step_decay=None, **settings
+        )
+
+    expected, result = both(iterations_per_epoch=10, max_epochs=3)
+    assert result["epochs"] == expected["epochs"] == 3
     for a, b in zip(result["solution"], expected["solution"]):
-        np.testing.assert_allclose(a, b, atol=1e-5)
+        np.testing.assert_allclose(a, b, rtol=0, atol=1e-9)
+
+    expected, result = both(iterations_per_epoch=50, max_epochs=200)
+    assert result["stop_reason"] == expected["stop_reason"] == "certificate"
+    for a, b in zip(result["solution"], expected["solution"]):
+        np.testing.assert_allclose(a, b, atol=1e-4)
 
 
 def test_sampled_constraint_matches_convex_solve():
