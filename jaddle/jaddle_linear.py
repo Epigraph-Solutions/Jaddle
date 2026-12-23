@@ -2290,12 +2290,12 @@ def solve(
     chunks (sized to take about a second) to enforce ``max_epochs`` /
     ``max_seconds``, print the verbose log and handle Ctrl-C. With
     ``verbose=True`` the per-epoch ``Time`` is therefore the average over the
-    epoch's chunk. When ``verbose``, ``max_epochs`` and ``max_seconds`` are all
-    unset, nothing needs the host between epochs, so the whole solve runs as a
-    single device call (only an ``iterations_per_epoch_decay`` restart, which
-    changes the compiled epoch length, returns to Python). In that mode Ctrl-C
-    takes effect only once the call returns, and ``"corrected_seconds"`` equals
-    ``"solve_seconds"``.
+    epoch's chunk.
+
+    An infeasible or unbounded LP never meets the certificate: with neither
+    ``max_epochs`` nor ``max_seconds``, it runs until Ctrl-C. Set a budget when
+    that may happen, and call ``detect_infeasibility`` to look for a
+    certificate of it.
 
     Args:
         max_seconds: Wall-clock budget in seconds (default ``None`` = no limit).
@@ -2566,7 +2566,7 @@ def solve(
               one-off first-epoch XLA compile amortised out:
               ``n * (solve_seconds - first_epoch_seconds) / (n - 1)`` where ``n``
               is the epoch count. Falls back to ``solve_seconds`` when it can't be
-              formed (fewer than two epochs, or a single-call solve).
+              formed (fewer than two epochs).
             * ``"epochs"``: ``int``, number of epochs run.
     """
 
@@ -2827,19 +2827,12 @@ def solve(
     stop_code = 0
     current_ipe = int(iterations_per_epoch)
     restarts_printed = 0
-    # With no logging and no budgets there is nothing for the host to do between
-    # epochs, so the whole solve is one call: the loop only returns when the
-    # certificate is met (or a restart changes iterations_per_epoch, whose new
-    # scan length needs a new compile).
-    single_call = (
-        not verbose and not max_epochs and max_seconds is None and cancel is None
-    )
     # Wall time of the very first epoch (which pays the one-off XLA compile).
-    # Outside single-call mode the first chunk is exactly one epoch, so this
-    # keeps its meaning; callers use it to form a "corrected" runtime.
+    # The first chunk is exactly one epoch; callers use its time to form a
+    # "corrected" runtime.
     first_epoch_seconds = None
     seconds_per_epoch = None
-    chunk_epochs = _UNBOUNDED_EPOCHS if single_call else 1
+    chunk_epochs = 1
     is_converged = True
     # Why the loop terminated; overwritten below by the reason that fired.
     stop_reason = "max_epochs"
@@ -2932,8 +2925,6 @@ def solve(
             done = bool(host["done"])
             stop_code = int(host["stop_code"])
             current_ipe = int(host["ipe"])
-            if single_call:
-                continue
             if first_epoch_seconds is None:
                 first_epoch_seconds = chunk_seconds
             else:

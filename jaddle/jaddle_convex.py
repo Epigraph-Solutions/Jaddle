@@ -19,6 +19,9 @@ _CHUNK_TARGET_SECONDS = 1.0
 # Buffered verbose-log rows / restart events per chunk.
 _LOG_CAP = 64
 _EVT_CAP = 64
+# Epochs in a row whose reported point has non-finite metrics before a solve
+# gives up: NaN iterates never recover.
+_NON_FINITE_EPOCHS = 2
 
 _ADAPTIVE_MODES = ("alternating", "extragradient", "pdhg", "halpern", "fista")
 # Adaptive modes whose line search validates each step one iteration late.
@@ -1782,6 +1785,14 @@ def _device_solver(
     else:
         opt_state = optimiser.init(initial_solution)
 
+    def _iterate_better(state_metrics, avg_metrics):
+        # A NaN average must not hide a finite last iterate.
+        state_merit = kkt_merit(*state_metrics[1:4])
+        avg_merit = kkt_merit(*avg_metrics[1:4])
+        return (state_merit < avg_merit) | (
+            jnp.isfinite(state_merit) & ~jnp.isfinite(avg_merit)
+        )
+
     def kkt_merit(primal_grad_norm, complementarity_slack, constraint_bound):
         return jnp.maximum(
             jnp.maximum(primal_grad_norm, complementarity_slack),
@@ -1907,9 +1918,7 @@ def _device_solver(
                     pair_metrics = jax.vmap(compute_epoch_metrics)(pair)
                     metrics = jax.tree.map(lambda a: a[0], pair_metrics)
                     state_metrics = jax.tree.map(lambda a: a[1], pair_metrics)
-                iterate_better = kkt_merit(*state_metrics[1:4]) < kkt_merit(
-                    *metrics[1:4]
-                )
+                iterate_better = _iterate_better(state_metrics, metrics)
                 metrics = _select(iterate_better, state_metrics, metrics)
                 used_avg = ~iterate_better
             else:
@@ -1928,9 +1937,7 @@ def _device_solver(
                         )
                     else:
                         state_metrics = compute_epoch_metrics(state)
-                    iterate_better = kkt_merit(*state_metrics[1:4]) < kkt_merit(
-                        *metrics[1:4]
-                    )
+                    iterate_better = _iterate_better(state_metrics, metrics)
                     metrics = _select(iterate_better, state_metrics, metrics)
                     used_avg = ~iterate_better
             (
@@ -1939,6 +1946,8 @@ def _device_solver(
                 complementarity_slack,
                 constraint_bound,
             ) = metrics[:4]
+            finite = jnp.all(jnp.isfinite(jnp.stack(metrics[:4])))
+            non_finite = jnp.where(finite, 0, c["non_finite"] + 1)
 
             log, n_log, evt, n_evt = c["log"], c["n_log"], c["evt"], c["n_evt"]
             if verbose:
@@ -2161,6 +2170,7 @@ def _device_solver(
                 done=~check_convergence(
                     primal_grad_norm, complementarity_slack, constraint_bound
                 ),
+                non_finite=non_finite,
                 log=log,
                 n_log=n_log,
                 evt=evt,
@@ -2174,7 +2184,12 @@ def _device_solver(
             end = c["count"] + n_epochs
 
             def cond(c):
-                go = (~c["done"]) & (c["count"] < end) & (c["ipe"] == ipe)
+                go = (
+                    (~c["done"])
+                    & (c["non_finite"] < _NON_FINITE_EPOCHS)
+                    & (c["count"] < end)
+                    & (c["ipe"] == ipe)
+                )
                 if verbose:
                     go = go & (c["n_log"] < _LOG_CAP) & (c["n_evt"] < _EVT_CAP)
                 return go
@@ -2245,6 +2260,7 @@ def _device_solver(
             ),
             ipe=_dev_scalar(iterations_per_epoch, _int_dtype, tracing),
             done=_dev_scalar(False, jnp.bool_, tracing),
+            non_finite=_dev_scalar(0, _int_dtype, tracing),
             log=(
                 _dev_zeros((_LOG_CAP, 5), _merit_dtype, tracing) if verbose else None
             ),
@@ -2300,15 +2316,11 @@ def _run_host_loop(
         if from_scaled_fn is not None:
             from_scaled_fn = from_scaled_fn.lower(carry["state"]).compile()
 
-    # With no logging and no wall-clock budget, run in a single device call
-    # (run_chunk enforces max_epochs on device via `count < end`).
-    single_call = not verbose and max_seconds is None
-    chunk_epochs = (
-        (int(max_epochs) if max_epochs else _UNBOUNDED_EPOCHS) if single_call else 1
-    )
+    chunk_epochs = 1
     seconds_per_epoch = None
     count = 0
     done = False
+    non_finite = False
     used_avg = bool(average)
     restarts_printed = 0
     is_converged = True
@@ -2352,6 +2364,13 @@ def _run_host_loop(
         while True:
             if done:
                 break
+            if non_finite:
+                is_converged = False
+                stop_reason = "non_finite"
+                if verbose:
+                    print("The iterates' residuals are not finite. Stopping.")
+                    print("----------------------------------------------")
+                break
             if max_epochs and count >= max_epochs:
                 is_converged = False
                 stop_reason = "max_epochs"
@@ -2381,7 +2400,7 @@ def _run_host_loop(
 
             chunk_start = time.time()
             new_carry = run_chunk(carry, _epochs_arg(n_epochs))
-            keys = ["count", "done", "ipe", "used_avg"]
+            keys = ["count", "done", "non_finite", "ipe", "used_avg"]
             if verbose:
                 keys += ["log", "n_log", "evt", "n_evt"]
             # The one host/device synchronisation per chunk.
@@ -2392,10 +2411,9 @@ def _run_host_loop(
             epochs_run = max(int(host["count"]) - count, 1)
             count = int(host["count"])
             done = bool(host["done"])
+            non_finite = int(host["non_finite"]) >= _NON_FINITE_EPOCHS
             current_ipe = int(host["ipe"])
             used_avg = bool(host["used_avg"])
-            if single_call:
-                continue
             seconds_per_epoch = chunk_seconds / epochs_run
 
             if verbose:
@@ -2508,11 +2526,11 @@ def solve(
     no host synchronisation between them. Python regains control between chunks
     (sized to take about a second) to enforce ``max_epochs`` / ``max_seconds``,
     print the verbose log and handle Ctrl-C; with ``verbose=True`` the per-epoch
-    ``Time`` is the average over the epoch's chunk. When ``verbose``,
-    ``max_epochs`` and ``max_seconds`` are all unset, the whole solve runs as a
-    single device call (only an ``iterations_per_epoch_decay`` restart, which
-    changes the compiled epoch length, returns to Python); Ctrl-C then takes
-    effect only once the call returns.
+    ``Time`` is the average over the epoch's chunk.
+
+    With neither ``max_epochs`` nor ``max_seconds``, a solve that cannot
+    converge (the problem is infeasible or unbounded, say) runs until Ctrl-C.
+    Only one whose residuals stop being finite ends by itself.
 
     Args:
         optimiser: Optax ``GradientTransformation`` for the primal and dual
@@ -2720,7 +2738,11 @@ def solve(
             * ``"stop_reason"``: ``str``, why the solve terminated:
               ``"certificate"`` (the convergence criteria were met, as in
               ``jaddle_linear.solve``), ``"max_epochs"``, ``"time_limit"`` (``max_seconds``
-              exhausted) or ``"interrupted"`` (KeyboardInterrupt).
+              exhausted), ``"non_finite"`` (the objective or a residual was
+              NaN or infinite for two epochs in a row: the solve diverged, or
+              the start point is outside the functions' domain, as 0 is for
+              ``-log(x)``; pass an ``initial_solution`` or tighter bounds) or
+              ``"interrupted"`` (KeyboardInterrupt).
             * ``"opt_state"``: the final optimiser state, for warm-starting a
               subsequent solve via ``initial_opt_state``.
             * ``"solve_seconds"``: ``float`` wall time of the epoch loop,
@@ -2912,7 +2934,8 @@ def make_solver(
     never changes during a solve (no ``iterations_per_epoch_decay``;
     ``iterations_per_epoch_min`` is capped at ``iterations_per_epoch``).
     ``max_epochs=None`` runs until the convergence test passes, so set a budget
-    when that may not happen. Batched members iterate in lockstep until the
+    when that may not happen (it also stops, unconverged, once a member's
+    residuals are not finite for two epochs). Batched members iterate in lockstep until the
     last one stops (finished members are frozen).
     """
     optimiser, step_size, adaptive_step, k_scaling, k_lo, k_hi = _check_settings(

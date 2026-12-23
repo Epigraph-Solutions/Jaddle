@@ -798,7 +798,7 @@ def test_make_qp_solver_factor_Q_vmap_batch():
 
 def test_diverged_solve_does_not_certify():
     # Free columns without curvature (the epigraph form of sum((x - a)^2)):
-    # the fixed-step alternating scheme diverges to NaN from k = 0.1 without
+    # the fixed-step alternating scheme diverges from k = 0.1 without
     # restarts, and a NaN residual must not pass the convergence test.
     a = np.array([0.3, -0.2])
     result = jc.quadratic_program(
@@ -815,9 +815,39 @@ def test_diverged_solve_does_not_certify():
         restarts=False,
         k_init=0.1,
     )
-    assert not np.all(np.isfinite(result["solution"].primal))
+    # Stopped once the objective overflows, before the iterates themselves do.
+    assert not np.max(np.abs(result["solution"].primal)) < 1e100
     assert not result["converged"]
-    assert result["stop_reason"] == "max_epochs"
+    assert result["stop_reason"] == "non_finite"
+    assert result["epochs"] < 300
+
+
+def log_simplex(n=3):
+    # -sum(log x) on the simplex: not finite at the default start, x = 0.
+    return jc.JaddleCP(
+        num_variables=n,
+        objective=lambda x: -jnp.sum(jnp.log(x)),
+        constraints_eq=lambda x: jnp.array([jnp.sum(x) - 1.0]),
+        constraints_ineq=lambda x: jnp.zeros(0),
+        lower_bounds=jnp.zeros(n),
+        upper_bounds=jnp.full(n, jnp.inf),
+    )
+
+
+def test_start_outside_the_domain_stops():
+    # No budget: without the check this would never return.
+    result = jc.solve(log_simplex())
+    assert result["stop_reason"] == "non_finite"
+    assert not result["converged"]
+    assert result["epochs"] == 2
+    core = jc.make_solver(lambda params: log_simplex())(None)
+    assert not core.converged
+    assert int(core.epochs) == 2
+    # From inside the domain it solves.
+    start = jc.SaddleState(jnp.array([0.2, 0.3, 0.9]), jnp.zeros(0), jnp.zeros(1))
+    result = jc.solve(log_simplex(), initial_solution=start, max_epochs=200)
+    assert result["stop_reason"] == "certificate"
+    np.testing.assert_allclose(result["solution"].primal, 1 / 3, atol=1e-2)
 
 
 @pytest.mark.parametrize("update_mode", ["extragradient", "pdhg", "alternating"])

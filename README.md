@@ -387,8 +387,10 @@ tests.
   given: `converged` reports the original LP's certificate, and
   `reduced_converged` the reduced solve's. Postsolve can enlarge a first-order
   solution's small dual errors; a postsolved point that misses the
-  certificate is returned with `converged=False` and its residuals in
-  `certificate`, without a further solve. The two verdicts can disagree when presolve rescales the problem drastically. On leo1
+  certificate starts a short warm solve on the original LP (`repair=True`,
+  reported in `result["repair"]`), usually a few epochs. If that does not
+  certify either, the postsolved point is returned with `converged=False` and
+  its residuals in `certificate`. The two verdicts can disagree when presolve rescales the problem drastically. On leo1
   it folds a row with 1e7 coefficients into the cost, so a reduced solve
   certified at 1e-6 has a correct objective but fails the original's dual
   test. Presolve can also settle a problem outright:
@@ -1109,6 +1111,12 @@ their tolerances:
 | Stationarity (projected primal gradient norm of the Lagrangian) | `primal_grad_norm_tolerance` | `1e-2` |
 | Primal feasibility | `primal_feasibility_tolerance` | `1e-3` |
 | Complementary slackness | `complementarity_slack_tolerance` | `1e-3` |
+
+It also stops, with `converged=False` and `stop_reason="non_finite"`, when the
+residuals are NaN or infinite for two epochs in a row, for example when the
+start point is outside the objective's domain (`-log(x)` at the default start,
+`x = 0`). An infeasible or unbounded problem is not detected: set `max_epochs`
+or `max_seconds` when that may happen.
 
 ### Principal options
 

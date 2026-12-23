@@ -9,6 +9,17 @@
   starts its tree from that basis. `result["lean_feed"]["shared_root"]`
   reports the wait and the crossover.
 
+### Changed
+
+- `jc.solve`, `js.solve` and `jc.make_solver` stop once the reported point's
+  objective or residuals have been NaN or infinite for two epochs in a row,
+  with `stop_reason="non_finite"` and `converged=False`. Such a solve used to
+  run to its budget, or for ever without one. Through CVXPY its status is a
+  solver error rather than a user limit. A NaN average no longer hides a
+  finite last iterate.
+- `jl.solve` and `jc.solve` always return to Python about once a second. With
+  no budget and no log, the whole solve used to be one device call that
+  Ctrl-C could not interrupt.
 - `jl.solve_with_presolve(repair=True)` (the default): when the reduced solve
   meets its tolerances but the postsolved point misses them on the original
   LP, `solve()` runs on the original LP from that point, for at most
@@ -18,9 +29,6 @@
   neos-498623 in 1 to 3 epochs; leo1, whose cost presolve rescales by 3e9,
   still does not certify. Off in `solve_concurrent`, which is decided on the
   reduced solve. `repair=False` gives the old behaviour.
-
-### Changed
-
 - `js.solve(variance_reduction=None)`: `step_decay` now shrinks the
   extragradient look-ahead step as well as the update. The two gradients of
   an iteration share a minibatch, so a look-ahead of fixed length left a bias
@@ -30,7 +38,6 @@
 - `js.solve`: no two iterations draw their minibatch from the same key. After
   rejected steps, about 5% of an epoch's minibatches used to be repeated in
   the next one. A seed gives a different (still repeatable) run than before.
-
 - Faster native dual simplex (`jaddle._native.simplex`), most of all on LPs
   with many more rows than columns. Dense triangular solves visit only the
   positions with work to do, factorization peels singletons directly and
