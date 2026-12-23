@@ -68,16 +68,18 @@ def _dev_scalar(value, dtype, tracing):
 def _kkt_residuals_with_raw(cp, state):
     """Like ``_kkt_residuals``, also returning the raw saddle operator
     ``SaddleState(∇ₓL, g_ineq(x), g_eq(x))`` from the same VJP."""
+    lmap = getattr(cp, "_lagrangian_map", None)
 
     def lagrangian_with_obj(s):
         # (lagrangian, objective) as (value, aux), so value_and_grad gets the
         # objective without a second forward pass.
-        obj = cp.objective(s.primal)
-        lagrangian = (
-            obj
-            + s.dual_ineq @ cp.constraints_ineq(s.primal)
-            + s.dual_eq @ cp.constraints_eq(s.primal)
-        )
+        if lmap is not None:
+            obj, ineq, eq = lmap(s.primal)
+        else:
+            obj = cp.objective(s.primal)
+            ineq = cp.constraints_ineq(s.primal)
+            eq = cp.constraints_eq(s.primal)
+        lagrangian = obj + s.dual_ineq @ ineq + s.dual_eq @ eq
         return lagrangian, obj
 
     (_, objective_value), gradient = jax.value_and_grad(
@@ -316,6 +318,16 @@ def _gradient_scaled_from(cp, sigma, e):
     orig_stacked = getattr(cp, "_constraints_stacked", None)
     if orig_stacked is not None:
         scaled_cp._constraints_stacked = lambda x: e * orig_stacked(x)
+    orig_lmap = getattr(cp, "_lagrangian_map", None)
+    if orig_lmap is not None:
+
+        def scaled_lmap(x):
+            obj, ineq, eq = orig_lmap(x)
+            return sigma * obj, e_ineq * ineq, e_eq * eq
+
+        scaled_cp._lagrangian_map = scaled_lmap
+    if getattr(cp, "_batch_metrics", False):
+        scaled_cp._batch_metrics = True
     return scaled_cp, to_scaled, from_scaled, sigma
 
 
@@ -387,11 +399,18 @@ class GradientOracle(NamedTuple):
     ``lagrangian_map(x, sample)`` returns unbiased estimates
     ``(objective, constraints_ineq, constraints_eq)`` of the full problem's at
     ``x``, and ``constraints(x, sample)`` just the last two. Every gradient
-    evaluation within one iteration uses one sample."""
+    evaluation within one iteration uses one sample.
+
+    Optional ``lagrangian_map_stoch(x, sample)`` and ``lagrangian_map_det(x)``
+    split ``lagrangian_map`` into its data-dependent and deterministic parts so
+    SVRG / VR-EG can precompute the deterministic part once per epoch and skip
+    re-evaluating it at the anchor inside each minibatch step."""
 
     draw: Any
     lagrangian_map: Any
     constraints: Any
+    lagrangian_map_stoch: Any = None
+    lagrangian_map_det: Any = None
 
 
 class _SampleContext(NamedTuple):
@@ -413,6 +432,7 @@ def _make_epoch_fn(
     diag=False,
     oracle=None,
     svrg=False,
+    vreg=False,
     step_decay=None,
 ):
     # Returns `run_epoch(max_iter, start_iter, state, average_state, opt_state,
@@ -434,6 +454,12 @@ def _make_epoch_fn(
     diag_on = bool(diag)
     stacked_fn = getattr(cp, "_constraints_stacked", None)
     grad_primal_fn = getattr(cp, "_grad_primal", None)
+    cp_lmap = getattr(cp, "_lagrangian_map", None)
+    has_split_det = (
+        oracle is not None
+        and getattr(oracle, "lagrangian_map_stoch", None) is not None
+        and getattr(oracle, "lagrangian_map_det", None) is not None
+    )
 
     def projection_primal(primal_state):
         return projection_box(primal_state, cp.lower_bounds, cp.upper_bounds)
@@ -448,24 +474,32 @@ def _make_epoch_fn(
         return (cp.constraints_ineq(primal), cp.constraints_eq(primal))
 
     def lagrangian_map(primal):
+        if cp_lmap is not None:
+            return cp_lmap(primal)
         return (
             cp.objective(primal),
             cp.constraints_ineq(primal),
             cp.constraints_eq(primal),
         )
 
-    def raw_saddle(state, ctx=None):
+    def _raw_saddle_from(state, fn):
         one = jnp.ones((), state.primal.dtype)
+        (_, res_ineq, res_eq), vjp_fn = jax.vjp(fn, state.primal)
+        (primal_grad,) = vjp_fn((one, state.dual_ineq, state.dual_eq))
+        return SaddleState(primal=primal_grad, dual_ineq=res_ineq, dual_eq=res_eq)
+
+    def raw_saddle(state, ctx=None):
         fn = lagrangian_map
         if ctx is not None:
             fn = lambda x: oracle.lagrangian_map(x, ctx.sample)
-        (_, res_ineq, res_eq), vjp_fn = jax.vjp(fn, state.primal)
-        (primal_grad,) = vjp_fn((one, state.dual_ineq, state.dual_eq))
+        raw = _raw_saddle_from(state, fn)
         if ctx is not None and ctx.correction is not None:
-            primal_grad = primal_grad + ctx.correction.primal
-            res_ineq = res_ineq + ctx.correction.dual_ineq
-            res_eq = res_eq + ctx.correction.dual_eq
-        return SaddleState(primal=primal_grad, dual_ineq=res_ineq, dual_eq=res_eq)
+            return SaddleState(
+                primal=raw.primal + ctx.correction.primal,
+                dual_ineq=raw.dual_ineq + ctx.correction.dual_ineq,
+                dual_eq=raw.dual_eq + ctx.correction.dual_eq,
+            )
+        return raw
 
     def grad_primal_only(state, ctx=None):
         if ctx is not None:
@@ -500,9 +534,14 @@ def _make_epoch_fn(
         sample = oracle.draw(jax.random.fold_in(key, global_i))
         correction = None
         if svrg:
-            z_anchor, F_anchor = anchor
-            F_s = raw_saddle(z_anchor, _SampleContext(sample, None))
-            correction = jax.tree.map(lambda a, b: a - b, F_anchor, F_s)
+            z_anchor, F_anchor_base = anchor
+            if has_split_det:
+                F_s = _raw_saddle_from(
+                    z_anchor, lambda x: oracle.lagrangian_map_stoch(x, sample)
+                )
+            else:
+                F_s = raw_saddle(z_anchor, _SampleContext(sample, None))
+            correction = jax.tree.map(lambda a, b: a - b, F_anchor_base, F_s)
         factor = None if step_decay is None else step_decay(global_i)
         return _SampleContext(sample, correction), factor
 
@@ -604,8 +643,9 @@ def _make_epoch_fn(
             raw = raw_saddle(_to_state(x, y), None)
             return raw.primal, jnp.concatenate([-raw.dual_eq, -raw.dual_ineq])
 
-        # SVRG anchor: reuse end-of-epoch full VJP when available, else compute once.
-        if oracle is not None and svrg:
+        # SVRG / VR-EG anchor: reuse end-of-epoch full VJP when available, else compute once.
+        F_anchor_det = None
+        if oracle is not None and (svrg or vreg):
             if svrg_anchor is not None:
                 anchor_F0, anchor_valid0 = svrg_anchor
                 F_anchor = jax.lax.cond(
@@ -613,8 +653,16 @@ def _make_epoch_fn(
                 )
             else:
                 F_anchor = raw_saddle(state)
-            anchor = (state, F_anchor)
+            if has_split_det:
+                F_anchor_det = _raw_saddle_from(state, oracle.lagrangian_map_det)
+                F_anchor_base = jax.tree.map(
+                    lambda a, b: a - b, F_anchor, F_anchor_det
+                )
+            else:
+                F_anchor_base = F_anchor
+            anchor = (state, F_anchor_base)
         else:
+            F_anchor = None
             anchor = None
 
         scan_xs = jnp.arange(max_iter, dtype=start_iter.dtype) if oracle is not None else None
@@ -1045,7 +1093,7 @@ def _make_epoch_fn(
                 res = (i_end, state_out, avg_out, opt_out, tw_end)
                 return res + ((H_x_end, H_y_end),) if diag_on else res
 
-            # --- Adaptive extragradient (Malitsky-Tam line search) ---
+            # --- Adaptive extragradient (Malitsky-Tam or 2-VJP VR-EG) ---
             inner0, (k0, eta0) = opt_state
             inv_k = 1.0 / k0
             if diag_on:
@@ -1058,81 +1106,198 @@ def _make_epoch_fn(
             else:
                 t_over_k = s_times_k = k_inv_t = inv_k_inv_s = H_x0 = H_y0 = None
 
-            def eg_step(carry, step_idx):
-                local_i, global_i, x, y, eta, sum_x, sum_y, tw, H_x, H_y = carry
-                sample_i = start_iter + step_idx if oracle is not None else local_i
-                ctx, factor = make_ctx(stoch, sample_i, anchor)
-
-                gx, gy = _grad_xy(x, y, ctx)
-                tau = eta * t_over_k if diag_on else eta * inv_k
-                sigma = eta * s_times_k if diag_on else eta * k0
-                xh = projection_primal(x - tau * gx)
-                yh = jnp.maximum(y - sigma * gy, y_lb)
-                gxh, gyh = _grad_xy(xh, yh, ctx)
-
-                x_cand = projection_primal(x - tau * gxh)
-                y_cand = jnp.maximum(y - sigma * gyh, y_lb)
-
-                dxh = xh - x
-                dyh = yh - y
-                dgx = gxh - gx
-                dgy = gyh - gy
-                dxh2 = dxh * dxh
-                dyh2 = dyh * dyh
-                dgx2 = dgx * dgx
-                dgy2 = dgy * dgy
-                if diag_on:
-                    dz2 = _dot(dxh2, k_inv_t) + _dot(dyh2, inv_k_inv_s)
-                    dg2 = _dot(dgx2, t_over_k) + _dot(dgy2, s_times_k)
-                else:
-                    dz2 = k0 * jnp.sum(dxh2.astype(_wide(dxh2.dtype))) + inv_k * jnp.sum(
-                        dyh2.astype(_wide(dyh2.dtype))
+            if vreg and oracle is not None:
+                # Alacaoglu-Malitsky (2022) 2-VJP variance-reduced extragradient:
+                # look-ahead uses cached full anchor gradient F(w) (0 minibatch VJPs),
+                # corrector uses 2 minibatch VJPs F_s(z_half) and F_s(w).
+                wx, wy = state.primal, y0
+                Fax = F_anchor.primal
+                Fay = jnp.concatenate([-F_anchor.dual_eq, -F_anchor.dual_ineq])
+                if has_split_det:
+                    Fdet_x = F_anchor_det.primal
+                    Fdet_y = jnp.concatenate(
+                        [-F_anchor_det.dual_eq, -F_anchor_det.dual_ineq]
                     )
-                    dg2 = inv_k * jnp.sum(dgx2.astype(_wide(dgx2.dtype))) + k0 * jnp.sum(
-                        dgy2.astype(_wide(dgy2.dtype))
+                p_pull = 1.0 / float(max_iter)
+                alpha = 1.0 - p_pull
+                vreg_rho = min(float(np.sqrt(p_pull)), float(1.0 / np.sqrt(2.0)))
+
+                def eg_step(carry, step_idx):
+                    local_i, global_i, x, y, eta, sum_x, sum_y, tw, H_x, H_y = carry
+                    sample_i = start_iter + step_idx
+                    key, offset = stoch
+                    global_s = sample_i + offset
+                    sample = oracle.draw(jax.random.fold_in(key, global_s))
+                    factor = None if step_decay is None else step_decay(global_s)
+
+                    xb = alpha * x + p_pull * wx
+                    yb = alpha * y + p_pull * wy
+                    tau = eta * t_over_k if diag_on else eta * inv_k
+                    sigma = eta * s_times_k if diag_on else eta * k0
+                    xh = projection_primal(xb - tau * Fax)
+                    yh = jnp.maximum(yb - sigma * Fay, y_lb)
+
+                    Fsh_x, Fsh_y = _grad_xy(xh, yh, _SampleContext(sample, None))
+                    if has_split_det:
+                        raw_sw = _raw_saddle_from(
+                            state, lambda p: oracle.lagrangian_map_stoch(p, sample)
+                        )
+                        Fsw_x = Fdet_x + raw_sw.primal
+                        Fsw_y = Fdet_y + jnp.concatenate(
+                            [-raw_sw.dual_eq, -raw_sw.dual_ineq]
+                        )
+                    else:
+                        Fsw_x, Fsw_y = _grad_xy(wx, wy, _SampleContext(sample, None))
+
+                    dgx = Fsh_x - Fsw_x
+                    dgy = Fsh_y - Fsw_y
+                    gx = Fax + dgx
+                    gy = Fay + dgy
+                    x_cand = projection_primal(xb - tau * gx)
+                    y_cand = jnp.maximum(yb - sigma * gy, y_lb)
+
+                    dxw = xh - wx
+                    dyw = yh - wy
+                    dxw2 = dxw * dxw
+                    dyw2 = dyw * dyw
+                    dgx2 = dgx * dgx
+                    dgy2 = dgy * dgy
+                    if diag_on:
+                        dz2 = _dot(dxw2, k_inv_t) + _dot(dyw2, inv_k_inv_s)
+                        dg2 = _dot(dgx2, t_over_k) + _dot(dgy2, s_times_k)
+                    else:
+                        dz2 = k0 * jnp.sum(
+                            dxw2.astype(_wide(dxw2.dtype))
+                        ) + inv_k * jnp.sum(dyw2.astype(_wide(dyw2.dtype)))
+                        dg2 = inv_k * jnp.sum(
+                            dgx2.astype(_wide(dgx2.dtype))
+                        ) + k0 * jnp.sum(dgy2.astype(_wide(dgy2.dtype)))
+                    eta_bar = jnp.where(
+                        dg2 > 0.0, vreg_rho * jnp.sqrt(dz2 / dg2), jnp.inf
                     )
-                eta_bar = jnp.where(dg2 > 0.0, _MT * jnp.sqrt(dz2 / dg2), jnp.inf)
-                accept = eta <= eta_bar
-                g_ip1 = jnp.asarray(global_i + 1, eta.dtype)
-                eta_next = jnp.where(
-                    accept,
-                    _advance_eta(eta_bar, eta, g_ip1),
-                    _shrink_eta(eta_bar, eta, g_ip1),
-                )
-                x_new = jnp.where(accept, x_cand, x)
-                y_new = jnp.where(accept, y_cand, y)
-                if factor is not None:
-                    fx = jnp.asarray(factor, x_new.dtype)
-                    fy = jnp.asarray(factor, y_new.dtype)
-                    x_new = x + fx * (x_new - x)
-                    y_new = y + fy * (y_new - y)
+                    accept = eta <= eta_bar
+                    g_ip1 = jnp.asarray(global_i + 1, eta.dtype)
+                    eta_next = jnp.where(
+                        accept,
+                        _advance_eta(eta_bar, eta, g_ip1),
+                        _shrink_eta(eta_bar, eta, g_ip1),
+                    )
+                    x_new = jnp.where(accept, x_cand, x)
+                    y_new = jnp.where(accept, y_cand, y)
+                    if factor is not None:
+                        fx = jnp.asarray(factor, x_new.dtype)
+                        fy = jnp.asarray(factor, y_new.dtype)
+                        x_new = x + fx * (x_new - x)
+                        y_new = y + fy * (y_new - y)
 
-                if average:
-                    w_raw = eta if weight_function is None else weight_function(local_i)
-                    w = jnp.where(accept, w_raw, 0.0)
-                    tw = tw + w
-                    sum_x = sum_x + w * x_new
-                    sum_y = sum_y + w * y_new
-                if diag_on:
-                    inv_eta2 = jnp.where(accept, 1.0 / (eta * eta), 0.0)
-                    dx = x_new - x
-                    dy = y_new - y
-                    H_x = H_x + inv_eta2 * (dx * dx)
-                    H_y = H_y + inv_eta2 * (dy * dy)
+                    if average:
+                        w_raw = (
+                            eta if weight_function is None else weight_function(local_i)
+                        )
+                        w = jnp.where(accept, w_raw, 0.0)
+                        tw = tw + w
+                        sum_x = sum_x + w * xh
+                        sum_y = sum_y + w * yh
+                    if diag_on:
+                        inv_eta2 = jnp.where(accept, 1.0 / (eta * eta), 0.0)
+                        dx = x_new - x
+                        dy = y_new - y
+                        H_x = H_x + inv_eta2 * (dx * dx)
+                        H_y = H_y + inv_eta2 * (dy * dy)
 
-                inc = accept.astype(local_i.dtype)
-                return (
-                    local_i + inc,
-                    global_i + inc,
-                    x_new,
-                    y_new,
-                    eta_next,
-                    sum_x,
-                    sum_y,
-                    tw,
-                    H_x,
-                    H_y,
-                ), None
+                    inc = accept.astype(local_i.dtype)
+                    return (
+                        local_i + inc,
+                        global_i + inc,
+                        x_new,
+                        y_new,
+                        eta_next,
+                        sum_x,
+                        sum_y,
+                        tw,
+                        H_x,
+                        H_y,
+                    ), None
+
+            else:
+
+                def eg_step(carry, step_idx):
+                    local_i, global_i, x, y, eta, sum_x, sum_y, tw, H_x, H_y = carry
+                    sample_i = start_iter + step_idx if oracle is not None else local_i
+                    ctx, factor = make_ctx(stoch, sample_i, anchor)
+
+                    gx, gy = _grad_xy(x, y, ctx)
+                    tau = eta * t_over_k if diag_on else eta * inv_k
+                    sigma = eta * s_times_k if diag_on else eta * k0
+                    xh = projection_primal(x - tau * gx)
+                    yh = jnp.maximum(y - sigma * gy, y_lb)
+                    gxh, gyh = _grad_xy(xh, yh, ctx)
+
+                    x_cand = projection_primal(x - tau * gxh)
+                    y_cand = jnp.maximum(y - sigma * gyh, y_lb)
+
+                    dxh = xh - x
+                    dyh = yh - y
+                    dgx = gxh - gx
+                    dgy = gyh - gy
+                    dxh2 = dxh * dxh
+                    dyh2 = dyh * dyh
+                    dgx2 = dgx * dgx
+                    dgy2 = dgy * dgy
+                    if diag_on:
+                        dz2 = _dot(dxh2, k_inv_t) + _dot(dyh2, inv_k_inv_s)
+                        dg2 = _dot(dgx2, t_over_k) + _dot(dgy2, s_times_k)
+                    else:
+                        dz2 = k0 * jnp.sum(
+                            dxh2.astype(_wide(dxh2.dtype))
+                        ) + inv_k * jnp.sum(dyh2.astype(_wide(dyh2.dtype)))
+                        dg2 = inv_k * jnp.sum(
+                            dgx2.astype(_wide(dgx2.dtype))
+                        ) + k0 * jnp.sum(dgy2.astype(_wide(dgy2.dtype)))
+                    eta_bar = jnp.where(dg2 > 0.0, _MT * jnp.sqrt(dz2 / dg2), jnp.inf)
+                    accept = eta <= eta_bar
+                    g_ip1 = jnp.asarray(global_i + 1, eta.dtype)
+                    eta_next = jnp.where(
+                        accept,
+                        _advance_eta(eta_bar, eta, g_ip1),
+                        _shrink_eta(eta_bar, eta, g_ip1),
+                    )
+                    x_new = jnp.where(accept, x_cand, x)
+                    y_new = jnp.where(accept, y_cand, y)
+                    if factor is not None:
+                        fx = jnp.asarray(factor, x_new.dtype)
+                        fy = jnp.asarray(factor, y_new.dtype)
+                        x_new = x + fx * (x_new - x)
+                        y_new = y + fy * (y_new - y)
+
+                    if average:
+                        w_raw = (
+                            eta if weight_function is None else weight_function(local_i)
+                        )
+                        w = jnp.where(accept, w_raw, 0.0)
+                        tw = tw + w
+                        sum_x = sum_x + w * x_new
+                        sum_y = sum_y + w * y_new
+                    if diag_on:
+                        inv_eta2 = jnp.where(accept, 1.0 / (eta * eta), 0.0)
+                        dx = x_new - x
+                        dy = y_new - y
+                        H_x = H_x + inv_eta2 * (dx * dx)
+                        H_y = H_y + inv_eta2 * (dy * dy)
+
+                    inc = accept.astype(local_i.dtype)
+                    return (
+                        local_i + inc,
+                        global_i + inc,
+                        x_new,
+                        y_new,
+                        eta_next,
+                        sum_x,
+                        sum_y,
+                        tw,
+                        H_x,
+                        H_y,
+                    ), None
 
             init_eg = (
                 start_iter,
@@ -1222,6 +1387,56 @@ def _make_epoch_fn(
                 state = optax.apply_updates(state, dual_updates)
                 state = SaddleState(
                     primal=state.primal,
+                    dual_ineq=projection_non_negative(state.dual_ineq),
+                    dual_eq=state.dual_eq,
+                )
+            elif vreg and oracle is not None:
+                p_pull = 1.0 / float(max_iter)
+                alpha = 1.0 - p_pull
+                z_anchor, F_anchor_base = anchor
+                z_bar = jax.tree.map(
+                    lambda a, b: alpha * a + p_pull * b, state, z_anchor
+                )
+                g_anchor = SaddleState(
+                    primal=F_anchor.primal,
+                    dual_ineq=-F_anchor.dual_ineq,
+                    dual_eq=-F_anchor.dual_eq,
+                )
+                scaled_g = scale_by_k(g_anchor, k) if k_scaling else g_anchor
+                la_updates, _ = opt_update(scaled_g, opt_state, z_bar)
+                state_half = optax.apply_updates(z_bar, la_updates)
+                state_half = SaddleState(
+                    primal=projection_primal(state_half.primal),
+                    dual_ineq=projection_non_negative(state_half.dual_ineq),
+                    dual_eq=state_half.dual_eq,
+                )
+                raw_half = raw_saddle(state_half, _SampleContext(ctx.sample, None))
+                if has_split_det:
+                    raw_w_s = _raw_saddle_from(
+                        z_anchor,
+                        lambda x: oracle.lagrangian_map_stoch(x, ctx.sample),
+                    )
+                    raw_corr = jax.tree.map(
+                        lambda a, b, c: a + b - c, F_anchor_base, raw_half, raw_w_s
+                    )
+                else:
+                    raw_w = raw_saddle(z_anchor, _SampleContext(ctx.sample, None))
+                    raw_corr = jax.tree.map(
+                        lambda a, b, c: a + b - c, F_anchor, raw_half, raw_w
+                    )
+                g_half = decay_grad(
+                    SaddleState(
+                        primal=raw_corr.primal,
+                        dual_ineq=-raw_corr.dual_ineq,
+                        dual_eq=-raw_corr.dual_eq,
+                    ),
+                    factor,
+                )
+                scaled_g_half = scale_by_k(g_half, k) if k_scaling else g_half
+                corr_updates, opt_state = opt_update(scaled_g_half, opt_state, z_bar)
+                state = optax.apply_updates(z_bar, corr_updates)
+                state = SaddleState(
+                    primal=projection_primal(state.primal),
                     dual_ineq=projection_non_negative(state.dual_ineq),
                     dual_eq=state.dual_eq,
                 )
@@ -1357,6 +1572,7 @@ def _device_solver(
     oracle=None,
     key=None,
     svrg=False,
+    vreg=False,
     step_decay=None,
     consts=None,
 ):
@@ -1385,8 +1601,14 @@ def _device_solver(
     residuals_with_raw_fn = getattr(cp, "_residuals_with_raw", None)
     can_reuse_svrg_raw = (
         oracle is not None
-        and svrg
+        and (svrg or vreg)
         and (residuals_with_raw_fn is not None or (residuals_fn is None and residuals_with_obj_fn is None))
+    )
+    batch_metrics = (
+        oracle is not None
+        and report_best
+        and average
+        and getattr(cp, "_batch_metrics", False)
     )
 
     def _metrics_tuple(
@@ -1633,6 +1855,7 @@ def _device_solver(
             diag=diag_adapt,
             oracle=oracle,
             svrg=svrg,
+            vreg=vreg,
             step_decay=step_decay,
         )
         ipe_after_restart = max(
@@ -1669,25 +1892,47 @@ def _device_solver(
             count = c["count"] + 1
 
             raw_avg = raw_state = None
-            if can_reuse_svrg_raw:
-                if average:
-                    metrics, raw_avg = compute_epoch_metrics_with_raw(avg)
-                else:
-                    metrics, raw_state = compute_epoch_metrics_with_raw(state)
-            else:
-                metrics = compute_epoch_metrics(avg if average else state)
-
             used_avg = jnp.asarray(bool(average))
-            if report_best and average:
+            if batch_metrics:
+                pair = jax.tree.map(lambda a, b: jnp.stack([a, b]), avg, state)
                 if can_reuse_svrg_raw:
-                    state_metrics, raw_state = compute_epoch_metrics_with_raw(state)
+                    pair_metrics, pair_raw = jax.vmap(
+                        compute_epoch_metrics_with_raw
+                    )(pair)
+                    metrics = jax.tree.map(lambda a: a[0], pair_metrics)
+                    state_metrics = jax.tree.map(lambda a: a[1], pair_metrics)
+                    raw_avg = jax.tree.map(lambda a: a[0], pair_raw)
+                    raw_state = jax.tree.map(lambda a: a[1], pair_raw)
                 else:
-                    state_metrics = compute_epoch_metrics(state)
+                    pair_metrics = jax.vmap(compute_epoch_metrics)(pair)
+                    metrics = jax.tree.map(lambda a: a[0], pair_metrics)
+                    state_metrics = jax.tree.map(lambda a: a[1], pair_metrics)
                 iterate_better = kkt_merit(*state_metrics[1:4]) < kkt_merit(
                     *metrics[1:4]
                 )
                 metrics = _select(iterate_better, state_metrics, metrics)
                 used_avg = ~iterate_better
+            else:
+                if can_reuse_svrg_raw:
+                    if average:
+                        metrics, raw_avg = compute_epoch_metrics_with_raw(avg)
+                    else:
+                        metrics, raw_state = compute_epoch_metrics_with_raw(state)
+                else:
+                    metrics = compute_epoch_metrics(avg if average else state)
+
+                if report_best and average:
+                    if can_reuse_svrg_raw:
+                        state_metrics, raw_state = compute_epoch_metrics_with_raw(
+                            state
+                        )
+                    else:
+                        state_metrics = compute_epoch_metrics(state)
+                    iterate_better = kkt_merit(*state_metrics[1:4]) < kkt_merit(
+                        *metrics[1:4]
+                    )
+                    metrics = _select(iterate_better, state_metrics, metrics)
+                    used_avg = ~iterate_better
             (
                 objective_value,
                 primal_grad_norm,

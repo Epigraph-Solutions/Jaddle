@@ -292,7 +292,11 @@ def test_seed_reproducibility():
     [
         dict(batch_size=0),
         dict(batch_size=1.5),
+        dict(batch_size="large"),
         dict(variance_reduction="saga"),
+        dict(variance_reduction="vreg", update_mode="pdhg"),
+        dict(sampling="stratified"),
+        dict(gradient_scaling_samples=0),
         dict(step_decay=0.0),
         dict(step_decay="fast"),
         dict(iterations_per_epoch=0),
@@ -309,6 +313,22 @@ def test_invalid_problems():
     box = dict(num_variables=m, lower_bounds=jnp.zeros(m), upper_bounds=jnp.ones(m))
     with pytest.raises(ValueError, match="together"):
         js.JaddleCPStochastic(**box, objective=lambda x, ex: x @ ex)
+    with pytest.raises(ValueError, match="together"):
+        js.JaddleCPStochastic(**box, terms=lambda x, ex: {"objective": x @ ex})
+    with pytest.raises(ValueError, match="unknown keys"):
+        js.JaddleCPStochastic(
+            **box,
+            terms=lambda x, ex: {"loss": x @ ex},
+            terms_data=np.ones((4, m)),
+        )
+    with pytest.raises(ValueError, match="both terms"):
+        js.JaddleCPStochastic(
+            **box,
+            objective=lambda x, ex: x @ ex,
+            objective_data=np.ones((4, m)),
+            terms=lambda x, ex: {"objective": x @ ex},
+            terms_data=np.ones((4, m)),
+        )
     with pytest.raises(ValueError, match="no term has data"):
         js.JaddleCPStochastic(**box, objective_det=lambda x: x @ x)
     with pytest.raises(ValueError, match="leading"):
@@ -319,3 +339,181 @@ def test_invalid_problems():
         )
     with pytest.raises(TypeError):
         js.solve(jc.JaddleCP(m, jnp.sum, jnp.sum, jnp.sum, box["lower_bounds"], box["upper_bounds"]))
+
+
+def fair_logistic_joint(n=4000, c=0.02, seed=0, as_tuple=False, dtype=None):
+    """``fair_logistic`` expressed with the single-pass ``terms`` API."""
+    rng = np.random.default_rng(seed)
+    group = rng.random(n) < 0.3
+    skills = rng.standard_normal((n, 3))
+    proxies = group[:, None] + 0.7 * rng.standard_normal((n, 2))
+    merit = skills @ np.array([1.0, 0.7, 0.5]) + 0.5 * rng.standard_normal(n)
+    data = dict(
+        X=np.hstack([skills, proxies]),
+        y=np.where(merit - group > 0, 1.0, -1.0),
+        s=group - group.mean(),
+    )
+    m = data["X"].shape[1] + 1
+
+    def terms(p, ex):
+        sc = ex["X"] @ p[:-1] + p[-1]
+        obj = jax.nn.softplus(-ex["y"] * sc)
+        ineq = jnp.stack([ex["s"] * sc, -ex["s"] * sc])
+        if as_tuple:
+            return obj, None, ineq
+        return {"objective": obj, "constraints_ineq": ineq}
+
+    return js.JaddleCPStochastic(
+        num_variables=m,
+        lower_bounds=jnp.full(m, -jnp.inf),
+        upper_bounds=jnp.full(m, jnp.inf),
+        terms=terms,
+        terms_data=data,
+        objective_det=lambda p: 1e-3 * jnp.sum(p[:-1] ** 2),
+        constraints_ineq_det=lambda p: jnp.array([-c, -c]),
+        dtype=dtype,
+    )
+
+
+@pytest.mark.parametrize("as_tuple", [False, True])
+def test_joint_terms_matches_separate_and_solves(as_tuple):
+    sep = fair_logistic(n=53)
+    joint = fair_logistic_joint(n=53, as_tuple=as_tuple)
+    assert joint.num_examples == sep.num_examples
+    assert (joint.num_eq_constraints(), joint.num_ineq_constraints()) == (0, 2)
+
+    x = jnp.linspace(-0.3, 0.3, sep.num_variables)
+    for chunk in [None, 7, 53]:
+        f_sep = sep.full_cp(eval_chunk_size=chunk)
+        f_jnt = joint.full_cp(eval_chunk_size=chunk)
+        np.testing.assert_allclose(f_jnt.objective(x), f_sep.objective(x), rtol=1e-12)
+        np.testing.assert_allclose(
+            f_jnt.constraints_ineq(x), f_sep.constraints_ineq(x), rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            jax.grad(f_jnt.objective)(x), jax.grad(f_sep.objective)(x), rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            jax.jacfwd(f_jnt.constraints_ineq)(x),
+            jax.jacfwd(f_sep.constraints_ineq)(x),
+            rtol=1e-12,
+        )
+        lmap_jnt = f_jnt._lagrangian_map(x)
+        np.testing.assert_allclose(lmap_jnt[0], f_sep.objective(x), rtol=1e-12)
+        np.testing.assert_allclose(lmap_jnt[1], f_sep.constraints_ineq(x), rtol=1e-12)
+
+    joint_big = fair_logistic_joint(n=4000, as_tuple=as_tuple)
+    expected = jc.solve(joint_big.full_cp(), **TOLS)
+    result = solve(joint_big, **TOLS)
+    assert result["stop_reason"] == "certificate"
+    np.testing.assert_allclose(
+        result["solution"].primal, expected["solution"].primal, atol=1e-4
+    )
+    assert not _captured_constant_warnings(
+        lambda: solve(joint_big, max_epochs=2)
+    )
+
+
+def test_deduplicated_consts_and_shared_oracle_index():
+    scp = fair_logistic(n=200)
+    # objective_data and constraints_ineq_data share the 3 arrays (X, y, s):
+    # _consts passes them once (3 buffers), and oracle.draw draws 1 index array.
+    assert len(scp._consts().values) == 3
+    sample = scp.oracle(batch_size=16).draw(jax.random.PRNGKey(0))
+    assert len(sample) == 1
+
+
+def test_block_sampling_is_unbiased_and_solves():
+    # n=300 is not divisible by batch_size=16, exercising cyclic wrap-around.
+    scp = fair_logistic(n=300)
+    full = scp.full_cp()
+    oracle = scp.oracle(batch_size=16, sampling="blocks")
+    x = jnp.linspace(-0.5, 0.5, scp.num_variables)
+    duals = (jnp.array([0.3, 0.7]), jnp.zeros(0))
+
+    def primal_gradient(lagrangian_map):
+        one = jnp.ones(())
+        _, vjp = jax.vjp(lagrangian_map, x)
+        return vjp((one,) + duals)[0]
+
+    @jax.jit
+    def sampled(key):
+        sample = oracle.draw(key)
+        values = oracle.lagrangian_map(x, sample)
+        return values, primal_gradient(lambda z: oracle.lagrangian_map(z, sample))
+
+    keys = jax.random.split(jax.random.PRNGKey(0), 20000)
+    values, gradients = jax.vmap(sampled)(keys)
+    exact = (full.objective(x), full.constraints_ineq(x), full.constraints_eq(x))
+    exact_gradient = primal_gradient(
+        lambda z: (full.objective(z), full.constraints_ineq(z), full.constraints_eq(z))
+    )
+    for estimate, target in zip(values, exact):
+        np.testing.assert_allclose(jnp.mean(estimate, axis=0), target, atol=5e-3)
+    np.testing.assert_allclose(jnp.mean(gradients, axis=0), exact_gradient, atol=5e-3)
+
+    # Full-batch block sampling (batch_size >= n) returns exact values.
+    full_block_oracle = scp.oracle(batch_size=500, sampling="blocks")
+    s_full = full_block_oracle.draw(jax.random.PRNGKey(0))
+    for est, target in zip(full_block_oracle.lagrangian_map(x, s_full), exact):
+        np.testing.assert_allclose(est, target, rtol=1e-12)
+
+    scp_big = fair_logistic(n=2000)
+    expected = jc.solve(scp_big.full_cp(), **TOLS)
+    result = solve(scp_big, sampling="blocks", **TOLS)
+    assert result["stop_reason"] == "certificate"
+    np.testing.assert_allclose(
+        result["solution"].primal, expected["solution"].primal, atol=1e-4
+    )
+
+
+def test_vreg_converges():
+    scp = simplex_least_squares(n=2000)
+    expected = jc.solve(scp.full_cp(), **TOLS)
+    result = solve(
+        scp, variance_reduction="vreg", iterations_per_epoch=50, **LOOSE
+    )
+    assert result["stop_reason"] == "certificate"
+    np.testing.assert_allclose(
+        result["solution"].primal, expected["solution"].primal, atol=1e-2
+    )
+
+    # Also with sampled constraints and joint terms.
+    scp_fair = fair_logistic_joint(n=2000)
+    expected_fair = jc.solve(scp_fair.full_cp(), **TOLS)
+    res_fair = solve(
+        scp_fair, variance_reduction="vreg", iterations_per_epoch=50, **LOOSE
+    )
+    assert res_fair["stop_reason"] == "certificate"
+    np.testing.assert_allclose(
+        res_fair["solution"].primal, expected_fair["solution"].primal, atol=1e-2
+    )
+
+
+def test_auto_batch_size_subsampled_scaling_and_chunk_no_captured_consts():
+    scp = fair_logistic_joint(n=4000, dtype=jnp.float32)
+    assert scp._joint[1]["X"].dtype == jnp.float32
+    # initial_solution uses eval_shape (no full-data execution).
+    z0 = scp.initial_solution()
+    assert z0.primal.shape == (scp.num_variables,)
+    assert z0.dual_ineq.shape == (2,)
+    assert z0.dual_eq.shape == (0,)
+
+    # batch_size="auto" + subsampled gradient scaling + chunked eval emit zero
+    # captured-constant warnings and converge.
+    scp64 = fair_logistic(n=4000)
+    assert not _captured_constant_warnings(
+        lambda: js.solve(
+            scp64,
+            max_epochs=2,
+            eval_chunk_size=256,
+            gradient_scaling_samples=512,
+        )
+    )
+    res = js.solve(
+        scp64,
+        max_epochs=200,
+        gradient_scaling_samples=512,
+        **LOOSE,
+    )
+    assert res["stop_reason"] == "certificate"

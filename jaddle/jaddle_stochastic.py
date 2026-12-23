@@ -1,10 +1,11 @@
 """Stochastic saddle-point solver for convex problems whose objective and
 constraints are means over data (finite sums).
 
-``JaddleCPStochastic`` describes the problem term by term; ``solve`` runs the
-algorithms of ``jaddle_convex.solve`` on minibatch estimates of the
-Lagrangian's gradient, while the convergence test, the restart merits and the
-reported residuals are computed on the full problem.
+``JaddleCPStochastic`` describes the problem term by term (or via a joint
+``terms`` function that evaluates objective and constraints in a single pass);
+``solve`` runs the algorithms of ``jaddle_convex.solve`` on minibatch estimates
+of the Lagrangian's gradient, while the convergence test, the restart merits
+and the reported residuals are computed on the full problem.
 """
 
 import contextlib
@@ -22,7 +23,8 @@ import jaddle.jaddle_optimisers as jo
 from jaddle.jaddle_basic_types import JaddleCP, SaddleState, _wide
 
 _TERMS = ("objective", "constraints_eq", "constraints_ineq")
-_VARIANCE_REDUCTIONS = ("svrg", None)
+_VARIANCE_REDUCTIONS = ("svrg", "vreg", None)
+_SAMPLINGS = ("iid", "blocks")
 
 
 def _num_examples(data, name):
@@ -60,9 +62,52 @@ def _gather(data, idx):
     return jax.tree.map(lambda a: a[idx], data)
 
 
+def _slice_chunk(data, start, size):
+    return jax.tree.map(
+        lambda a: jax.lax.dynamic_slice_in_dim(a, start, size, axis=0), data
+    )
+
+
 def _per_example(fn, x, data):
     """``fn(x, example)`` for every example of ``data``, stacked."""
     return jax.vmap(lambda example: fn(x, example))(data)
+
+
+def _parse_joint_output(out):
+    """Normalise the return value of ``terms(x, example)`` to a dict with keys
+    in ``_TERMS`` (either a dict or a 3-tuple ``(obj, eq, ineq)``)."""
+    if isinstance(out, dict):
+        unknown = set(out) - set(_TERMS)
+        if unknown:
+            raise ValueError(
+                f"terms() returned unknown keys {sorted(unknown)}; "
+                f"expected a subset of {_TERMS}"
+            )
+        parsed = {k: v for k, v in out.items() if v is not None}
+    elif isinstance(out, tuple) and len(out) == 3:
+        parsed = {k: v for k, v in zip(_TERMS, out) if v is not None}
+    else:
+        raise ValueError(
+            "terms(x, example) must return a dict with keys in "
+            f"{_TERMS} or a 3-tuple (objective, constraints_eq, constraints_ineq)"
+        )
+    if not parsed:
+        raise ValueError("terms(x, example) returned no non-None entries")
+    return parsed
+
+
+def _make_to_device(dtype):
+    def to_device(leaf):
+        if isinstance(leaf, jax.Array):
+            if dtype is not None and jnp.issubdtype(leaf.dtype, jnp.floating):
+                return leaf.astype(dtype)
+            return leaf
+        arr = np.asarray(leaf)
+        if dtype is not None and np.issubdtype(arr.dtype, np.floating):
+            arr = arr.astype(np.dtype(dtype))
+        return jax.device_put(arr)
+
+    return to_device
 
 
 class JaddleCPStochastic:
@@ -82,8 +127,17 @@ class JaddleCPStochastic:
     optional; a constraint block with neither part is empty. Each term has
     its own data, of any length.
 
+    When multiple terms share the same per-example features (e.g. a linear
+    score ``X @ w + b`` used in both the objective and constraints), pass a
+    single ``terms(x, example)`` function with ``terms_data`` returning a dict
+    with any subset of ``{"objective", "constraints_eq", "constraints_ineq"}``
+    (or a 3-tuple ``(objective, constraints_eq, constraints_ineq)`` with
+    ``None`` for omitted entries). Evaluating them together shares both the
+    forward computation and the reverse-mode VJP across terms.
+
     ``dual_bound`` and ``residuals`` are as on ``JaddleCP`` and describe the
-    full problem.
+    full problem. Optional ``dtype`` casts floating-point data leaves on the
+    host before transferring to device.
     """
 
     def __init__(
@@ -100,8 +154,11 @@ class JaddleCPStochastic:
         constraints_ineq=None,
         constraints_ineq_data=None,
         constraints_ineq_det=None,
+        terms=None,
+        terms_data=None,
         dual_bound=None,
         residuals=None,
+        dtype=None,
     ):
         self.num_variables = num_variables
         self.lower_bounds = lower_bounds
@@ -121,17 +178,43 @@ class JaddleCPStochastic:
             if (fn is None) != (data is None):
                 raise ValueError(
                     f"{name} and {name}_data must be given together "
-                    "(use {name}_det for a part without data)"
+                    f"(use {name}_det for a part without data)"
                 )
-        # One device copy of an array several terms share.
-        converted = _map_shared(jnp.asarray, [d for _, d, _ in given.values()])
+        if (terms is None) != (terms_data is None):
+            raise ValueError("terms and terms_data must be given together")
+
+        # One device copy of an array several terms share (device_put avoids
+        # per-shape XLA staging compilation overhead).
+        all_data = [d for _, d, _ in given.values()] + [terms_data]
+        converted = _map_shared(_make_to_device(dtype), all_data)
+        term_data_list, joint_data = converted[:-1], converted[-1]
+
         # name -> (per-example fn or None, data or None, det fn or None)
         self._terms = {}
         self._num_examples = {}
-        for (name, (fn, _, det)), data in zip(given.items(), converted):
+        for (name, (fn, _, det)), data in zip(given.items(), term_data_list):
             if data is not None:
                 self._num_examples[name] = _num_examples(data, name)
             self._terms[name] = (fn, data, det)
+
+        self._joint = None
+        if terms is not None:
+            n_joint = _num_examples(joint_data, "terms")
+            ex_struct = jax.tree.map(
+                lambda a: jax.ShapeDtypeStruct(a.shape[1:], a.dtype), joint_data
+            )
+            joint_struct = _parse_joint_output(
+                jax.eval_shape(terms, self._x_struct(), ex_struct)
+            )
+            joint_keys = tuple(k for k in _TERMS if k in joint_struct)
+            for k in joint_keys:
+                if self._terms[k][0] is not None:
+                    raise ValueError(
+                        f"{k} cannot be given in both terms and {k}/{k}_data"
+                    )
+                self._num_examples[k] = n_joint
+            self._joint = (terms, joint_data, joint_keys)
+
         if not self._num_examples:
             raise ValueError(
                 "no term has data: use jaddle_convex.JaddleCP for a deterministic "
@@ -147,20 +230,53 @@ class JaddleCPStochastic:
         """A copy with ``fn`` applied to every data leaf (once per leaf the
         terms share)."""
         out = copy.copy(self)
-        mapped = _map_shared(fn, [data for _, data, _ in self._terms.values()])
+        trees = [data for _, data, _ in self._terms.values()]
+        if self._joint is not None:
+            trees.append(self._joint[1])
+        mapped = _map_shared(fn, trees)
+        n_terms = len(self._terms)
         out._terms = {
             name: (f, data, det)
-            for (name, (f, _, det)), data in zip(self._terms.items(), mapped)
+            for (name, (f, _, det)), data in zip(self._terms.items(), mapped[:n_terms])
+        }
+        if self._joint is not None:
+            out._joint = (self._joint[0], mapped[n_terms], self._joint[2])
+        return out
+
+    def _subsample(self, max_samples):
+        """A copy whose data trees are deterministically subsampled to at most
+        ``max_samples`` evenly-spaced examples per dataset (returns ``self``
+        when every dataset is already within ``max_samples``)."""
+        if max(self._num_examples.values()) <= max_samples:
+            return self
+        idx_cache = {}
+
+        def take(leaf):
+            n = leaf.shape[0]
+            if n <= max_samples:
+                return leaf
+            if n not in idx_cache:
+                idx_cache[n] = jax.device_put(
+                    np.linspace(0, n - 1, max_samples, dtype=np.int64)
+                )
+            return leaf[idx_cache[n]]
+
+        out = self._with_data(take)
+        out._num_examples = {
+            k: min(n, max_samples) for k, n in self._num_examples.items()
         }
         return out
 
     def _data(self):
         """Each term's data, by term name (terms with data only)."""
-        return {
+        d = {
             name: data
             for name, (_, data, _) in self._terms.items()
             if data is not None
         }
+        if self._joint is not None:
+            d["terms"] = self._joint[1]
+        return d
 
     @contextlib.contextmanager
     def _bound(self, values):
@@ -170,56 +286,129 @@ class JaddleCPStochastic:
         compiled programs' arguments, so the data is passed to them rather
         than embedded as constants."""
         terms = self._terms
+        joint = self._joint
         self._terms = {
             name: (fn, values[name] if data is not None else None, det)
             for name, (fn, data, det) in terms.items()
         }
+        if joint is not None:
+            self._joint = (joint[0], values["terms"], joint[2])
         try:
             yield
         finally:
             self._terms = terms
+            self._joint = joint
 
     def _consts(self):
-        return jc._Consts(bind=self._bound, values=self._data())
+        """Deduplicated array leaves passed as a single set of arguments to
+        compiled programs, so shared arrays become one XLA buffer parameter."""
+        data = self._data()
+        unique = []
+        seen = {}
+        specs = {}
+        for key, tree in data.items():
+            leaves, treedef = jax.tree.flatten(tree)
+            idxs = []
+            for leaf in leaves:
+                lid = id(leaf)
+                if lid not in seen:
+                    seen[lid] = len(unique)
+                    unique.append(leaf)
+                idxs.append(seen[lid])
+            specs[key] = (treedef, tuple(idxs))
+
+        @contextlib.contextmanager
+        def bind_unique(unique_vals):
+            rebuilt = {
+                key: jax.tree.unflatten(treedef, [unique_vals[i] for i in idxs])
+                for key, (treedef, idxs) in specs.items()
+            }
+            with self._bound(rebuilt):
+                yield
+
+        return jc._Consts(bind=bind_unique, values=tuple(unique))
 
     # --- evaluation ---------------------------------------------------------
+
+    def _empty(self, name, dtype):
+        return jnp.zeros((), dtype) if name == "objective" else jnp.zeros(0, dtype)
+
+    def _combine(self, name, x, data_part, det):
+        parts = []
+        if det is not None:
+            parts.append(det(x))
+        if data_part is not None:
+            parts.append(data_part)
+        if not parts:
+            return self._empty(name, x.dtype)
+        return parts[0] if len(parts) == 1 else parts[0] + parts[1]
 
     def _value(self, name, x, mean_of):
         """Term ``name`` at ``x``: its deterministic part plus ``mean_of``
         (a function of the per-example fn and its data) of the rest."""
         fn, data, det = self._terms[name]
-        parts = []
-        if det is not None:
-            parts.append(det(x))
+        data_part = None
         if fn is not None:
-            parts.append(mean_of(fn, data))
-        if not parts:
-            if name == "objective":
-                return jnp.zeros((), x.dtype)
-            return jnp.zeros(0, x.dtype)
-        return parts[0] if len(parts) == 1 else parts[0] + parts[1]
+            data_part = mean_of(fn, data)
+        elif self._joint is not None and name in self._joint[2]:
+            jfn, jdata, _ = self._joint
+            data_part = mean_of(
+                lambda p, ex: _parse_joint_output(jfn(p, ex))[name], jdata
+            )
+        return self._combine(name, x, data_part, det)
 
     def _full_mean(self, chunk):
         """``mean_of`` for the exact mean over all the data, in chunks of
-        ``chunk`` examples (``None``: all at once)."""
+        ``chunk`` examples (``None``: all at once). Uses ``lax.scan`` over
+        contiguous ``dynamic_slice_in_dim`` windows with ``jax.checkpoint`` so
+        there are zero O(N) HLO constants, O(chunk) activation memory under
+        reverse-mode AD, and full forward-mode / ``vmap`` compatibility."""
 
         def mean_of(fn, data, x):
             n = _num_examples(data, "")
             if chunk is None or chunk >= n:
-                return jnp.mean(_per_example(fn, x, data), axis=0)
-            # Pad to whole chunks with copies of example 0 at weight 0.
-            n_chunks = -(-n // chunk)
-            positions = np.arange(n_chunks * chunk)
-            idx = np.where(positions < n, positions, 0).reshape(n_chunks, chunk)
-            weights = (positions < n).reshape(n_chunks, chunk)
+                vals = _per_example(fn, x, data)
+                return jax.tree.map(lambda v: jnp.mean(v, axis=0), vals)
 
-            def chunk_sum(args):
-                i, w = args
-                values = _per_example(fn, x, _gather(data, i))
-                return jnp.tensordot(w.astype(values.dtype), values, axes=1)
+            n_full = n // chunk
+            rem = n % chunk
+            idx_dtype = jnp.int64 if n >= 2**31 else jnp.int32
+            ex_struct = jax.tree.map(
+                lambda a: jax.ShapeDtypeStruct(a.shape[1:], a.dtype), data
+            )
+            acc0 = jax.tree.map(
+                lambda s: jnp.zeros(s.shape, s.dtype),
+                jax.eval_shape(fn, x, ex_struct),
+            )
 
-            sums = jax.lax.map(chunk_sum, (jnp.asarray(idx), jnp.asarray(weights)))
-            return jnp.sum(sums, axis=0) / n
+            @jax.checkpoint
+            def chunk_sum(start):
+                batch = _slice_chunk(data, start, chunk)
+                vals = _per_example(fn, x, batch)
+                return jax.tree.map(lambda v: jnp.sum(v, axis=0), vals)
+
+            def scan_body(carry, _):
+                acc, start = carry
+                s = chunk_sum(start)
+                acc = jax.tree.map(jnp.add, acc, s)
+                return (acc, start + chunk), None
+
+            (total, _), _ = jax.lax.scan(
+                scan_body,
+                (acc0, jnp.asarray(0, dtype=idx_dtype)),
+                None,
+                length=n_full,
+            )
+            if rem > 0:
+
+                @jax.checkpoint
+                def rem_sum():
+                    batch = _slice_chunk(data, n_full * chunk, rem)
+                    vals = _per_example(fn, x, batch)
+                    return jax.tree.map(lambda v: jnp.sum(v, axis=0), vals)
+
+                total = jax.tree.map(jnp.add, total, rem_sum())
+            return jax.tree.map(lambda v: v / n, total)
 
         return mean_of
 
@@ -254,48 +443,205 @@ class JaddleCPStochastic:
             dual_bound=self.dual_bound,
             residuals=self.residuals,
         )
+        if self._joint is not None:
+
+            def fused_lagrangian_map(x):
+                jfn, jdata, _ = self._joint
+                joint_vals = mean(
+                    lambda p, ex: _parse_joint_output(jfn(p, ex)), jdata, x
+                )
+                out = {}
+                for name in _TERMS:
+                    fn, data, det = self._terms[name]
+                    if name in joint_vals:
+                        data_part = joint_vals[name]
+                    elif fn is not None:
+                        data_part = mean(fn, data, x)
+                    else:
+                        data_part = None
+                    out[name] = self._combine(name, x, data_part, det)
+                return out["objective"], out["constraints_ineq"], out["constraints_eq"]
+
+            cp._lagrangian_map = fused_lagrangian_map
+        if eval_chunk_size is None and self.residuals is None and self.dual_bound is None:
+            cp._batch_metrics = True
         # For jaddle_convex.solve: pass the data to its compiled programs.
         cp._consts = self._consts()
         return cp
 
-    def oracle(self, batch_size):
-        """A ``jaddle_convex.GradientOracle`` of minibatch estimates: each
-        sample draws ``min(batch_size, N)`` examples per term, uniformly with
-        replacement, so every estimate is unbiased."""
-        sizes = {
-            name: min(int(batch_size), n) for name, n in self._num_examples.items()
-        }
+    def oracle(self, batch_size, sampling="iid"):
+        """A ``jaddle_convex.GradientOracle`` of minibatch estimates.
+
+        Terms sharing underlying data arrays share one drawn sample per step.
+        ``sampling="iid"`` (default) draws ``min(batch_size, N)`` examples
+        uniformly with replacement; ``sampling="blocks"`` draws a uniformly
+        random cyclic contiguous window of length ``min(batch_size, N)``
+        (zero-copy contiguous slice for 99%+ of steps, exact unbiased mean for
+        any ``N`` and ``batch_size``; assumes the dataset is not sorted)."""
+        if sampling not in _SAMPLINGS:
+            raise ValueError(
+                f"sampling must be one of {_SAMPLINGS}, got {sampling!r}"
+            )
+        batch_size = int(batch_size)
+
+        # Active data sources: separate terms plus optional joint "terms".
+        sources = []
+        for name in _TERMS:
+            _, data, _ = self._terms[name]
+            if data is not None:
+                sources.append((name, data, self._num_examples[name]))
+        if self._joint is not None:
+            jdata = self._joint[1]
+            sources.append(("terms", jdata, _num_examples(jdata, "terms")))
+
+        # Group sources that share at least one array leaf (and have equal N)
+        # so they share a single minibatch draw per iteration.
+        groups = []  # list of (group_key, n, size, leaf_ids_set)
+        source_group = {}
+        for src_name, data, n in sources:
+            leaf_ids = {id(leaf) for leaf in jax.tree.leaves(data)}
+            matched = None
+            for g_idx, (g_key, g_n, _, g_leaves) in enumerate(groups):
+                if g_n == n and (leaf_ids & g_leaves):
+                    matched = g_key
+                    groups[g_idx] = (g_key, g_n, min(batch_size, g_n), g_leaves | leaf_ids)
+                    break
+            if matched is None:
+                matched = src_name
+                groups.append((matched, n, min(batch_size, n), leaf_ids))
+            source_group[src_name] = matched
+
+        group_meta = {g_key: (g_n, g_size) for g_key, g_n, g_size, _ in groups}
+        group_keys = [g_key for g_key, _, _, _ in groups]
 
         def draw(key):
-            keys = jax.random.split(key, len(_TERMS))
-            return {
-                name: jax.random.randint(
-                    k, (sizes[name],), 0, self._num_examples[name]
-                )
-                for name, k in zip(_TERMS, keys)
-                if name in sizes
-            }
+            keys = jax.random.split(key, len(group_keys))
+            sample = {}
+            for g_key, k in zip(group_keys, keys):
+                n, size = group_meta[g_key]
+                if sampling == "iid":
+                    sample[g_key] = jax.random.randint(k, (size,), 0, n)
+                else:
+                    idx_dtype = jnp.int64 if n >= 2**31 else jnp.int32
+                    if size >= n:
+                        sample[g_key] = jnp.asarray(0, dtype=idx_dtype)
+                    else:
+                        sample[g_key] = jax.random.randint(
+                            k, (), 0, n, dtype=idx_dtype
+                        )
+            return sample
 
-        def value(name, x, sample):
-            return self._value(
-                name,
-                x,
-                lambda fn, data: jnp.mean(
-                    _per_example(fn, x, _gather(data, sample[name])), axis=0
-                ),
-            )
+        def take(data, src_name, sample):
+            g_key = source_group[src_name]
+            n, size = group_meta[g_key]
+            s = sample[g_key]
+            if sampling == "iid":
+                return _gather(data, s)
+            if size >= n:
+                return data
+
+            def contiguous(start):
+                return _slice_chunk(data, start, size)
+
+            def wrapped(start):
+                idx = (start + jnp.arange(size, dtype=start.dtype)) % n
+                return _gather(data, idx)
+
+            return jax.lax.cond(s <= n - size, contiguous, wrapped, s)
+
+        def eval_data_parts(x, sample, include_obj=True):
+            joint_vals = {}
+            if self._joint is not None:
+                jfn, jdata, jkeys = self._joint
+                if include_obj or any(k != "objective" for k in jkeys):
+                    batch = take(jdata, "terms", sample)
+                    vals = _per_example(
+                        lambda p, ex: _parse_joint_output(jfn(p, ex)), x, batch
+                    )
+                    joint_vals = jax.tree.map(lambda v: jnp.mean(v, axis=0), vals)
+            parts = {}
+            target_names = _TERMS if include_obj else ("constraints_eq", "constraints_ineq")
+            for name in target_names:
+                fn, data, _ = self._terms[name]
+                if name in joint_vals:
+                    parts[name] = joint_vals[name]
+                elif fn is not None:
+                    batch = take(data, name, sample)
+                    parts[name] = jnp.mean(_per_example(fn, x, batch), axis=0)
+                else:
+                    parts[name] = None
+            return parts
 
         def constraints(x, sample):
-            return (
-                value("constraints_ineq", x, sample),
-                value("constraints_eq", x, sample),
+            parts = eval_data_parts(x, sample, include_obj=False)
+            ineq = self._combine(
+                "constraints_ineq", x, parts["constraints_ineq"], self._terms["constraints_ineq"][2]
             )
+            eq = self._combine(
+                "constraints_eq", x, parts["constraints_eq"], self._terms["constraints_eq"][2]
+            )
+            return ineq, eq
 
         def lagrangian_map(x, sample):
-            return (value("objective", x, sample),) + constraints(x, sample)
+            parts = eval_data_parts(x, sample, include_obj=True)
+            obj = self._combine("objective", x, parts["objective"], self._terms["objective"][2])
+            ineq = self._combine(
+                "constraints_ineq", x, parts["constraints_ineq"], self._terms["constraints_ineq"][2]
+            )
+            eq = self._combine(
+                "constraints_eq", x, parts["constraints_eq"], self._terms["constraints_eq"][2]
+            )
+            return obj, ineq, eq
+
+        has_det = any(det is not None for _, _, det in self._terms.values())
+        if has_det:
+            m_eq = self.num_eq_constraints()
+            m_ineq = self.num_ineq_constraints()
+
+            def _zero_for(name, dtype):
+                if name == "objective":
+                    return jnp.zeros((), dtype)
+                return jnp.zeros(
+                    (m_eq if name == "constraints_eq" else m_ineq,), dtype
+                )
+
+            def lagrangian_map_stoch(x, sample):
+                parts = eval_data_parts(x, sample, include_obj=True)
+                obj = (
+                    parts["objective"]
+                    if parts["objective"] is not None
+                    else _zero_for("objective", x.dtype)
+                )
+                ineq = (
+                    parts["constraints_ineq"]
+                    if parts["constraints_ineq"] is not None
+                    else _zero_for("constraints_ineq", x.dtype)
+                )
+                eq = (
+                    parts["constraints_eq"]
+                    if parts["constraints_eq"] is not None
+                    else _zero_for("constraints_eq", x.dtype)
+                )
+                return obj, ineq, eq
+
+            def lagrangian_map_det(x):
+                _, _, det_obj = self._terms["objective"]
+                _, _, det_ineq = self._terms["constraints_ineq"]
+                _, _, det_eq = self._terms["constraints_eq"]
+                obj = det_obj(x) if det_obj is not None else _zero_for("objective", x.dtype)
+                ineq = det_ineq(x) if det_ineq is not None else _zero_for("constraints_ineq", x.dtype)
+                eq = det_eq(x) if det_eq is not None else _zero_for("constraints_eq", x.dtype)
+                return obj, ineq, eq
+        else:
+            lagrangian_map_stoch = None
+            lagrangian_map_det = None
 
         return jc.GradientOracle(
-            draw=draw, lagrangian_map=lagrangian_map, constraints=constraints
+            draw=draw,
+            lagrangian_map=lagrangian_map,
+            constraints=constraints,
+            lagrangian_map_stoch=lagrangian_map_stoch,
+            lagrangian_map_det=lagrangian_map_det,
         )
 
     # --- shapes and start point ------------------------------------------------
@@ -316,7 +662,15 @@ class JaddleCPStochastic:
         return self.num_eq_constraints() + self.num_ineq_constraints()
 
     def initial_solution(self):
-        return self.full_cp().initial_solution()
+        dtype = self._x_struct().dtype
+        tracing = jc._is_tracing(self.lower_bounds, self.upper_bounds)
+        m_eq = self.num_eq_constraints()
+        m_ineq = self.num_ineq_constraints()
+        return SaddleState(
+            primal=jc._dev_zeros((self.num_variables,), dtype, tracing),
+            dual_ineq=jc._dev_zeros((m_ineq,), dtype, tracing),
+            dual_eq=jc._dev_zeros((m_eq,), dtype, tracing),
+        )
 
 
 def _scaled_oracle(oracle, sigma, e_eq, e_ineq):
@@ -331,8 +685,27 @@ def _scaled_oracle(oracle, sigma, e_eq, e_ineq):
         obj, ineq, eq = oracle.lagrangian_map(x, sample)
         return sigma * obj, e_ineq * ineq, e_eq * eq
 
+    lmap_stoch = getattr(oracle, "lagrangian_map_stoch", None)
+    lmap_det = getattr(oracle, "lagrangian_map_det", None)
+    if lmap_stoch is not None and lmap_det is not None:
+
+        def scaled_stoch(x, sample):
+            obj, ineq, eq = lmap_stoch(x, sample)
+            return sigma * obj, e_ineq * ineq, e_eq * eq
+
+        def scaled_det(x):
+            obj, ineq, eq = lmap_det(x)
+            return sigma * obj, e_ineq * ineq, e_eq * eq
+    else:
+        scaled_stoch = None
+        scaled_det = None
+
     return jc.GradientOracle(
-        draw=oracle.draw, lagrangian_map=lagrangian_map, constraints=constraints
+        draw=oracle.draw,
+        lagrangian_map=lagrangian_map,
+        constraints=constraints,
+        lagrangian_map_stoch=scaled_stoch,
+        lagrangian_map_det=scaled_det,
     )
 
 
@@ -344,6 +717,20 @@ def _is_positive_int(value):
     )
 
 
+def _auto_batch_size(scp, device=None):
+    if device is not None:
+        platform = getattr(device, "platform", "cpu")
+    else:
+        leaves = jax.tree.leaves(scp._data())
+        if leaves and hasattr(leaves[0], "devices"):
+            devs = leaves[0].devices()
+            platform = next(iter(devs)).platform if devs else jax.default_backend()
+        else:
+            platform = jax.default_backend()
+    base = 256 if platform == "cpu" else 1280
+    return min(base, max(scp.num_examples.values()))
+
+
 @jo._with_local_settings
 def solve(
     scp: JaddleCPStochastic,
@@ -352,8 +739,9 @@ def solve(
     max_seconds=None,
     initial_solution=None,
     initial_opt_state=None,
-    batch_size=256,
+    batch_size="auto",
     variance_reduction="svrg",
+    sampling="iid",
     step_decay="auto",
     seed=0,
     eval_chunk_size=None,
@@ -385,6 +773,7 @@ def solve(
     diag_clamp=10.0,
     gradient_scaling=True,
     gradient_scaling_probes=16,
+    gradient_scaling_samples=4096,
     precompile=True,
     device=None,
     precision=None,
@@ -400,52 +789,45 @@ def solve(
     so the adaptive step's line search measures the Lipschitz constant of a
     single sampled operator. Everything evaluated between epochs uses the
     full problem: the convergence test (the same three residuals as
-    ``jaddle_convex.solve``), the restart merits, the initial primal weight,
-    the gradient scales and the verbose log. A ``"certificate"`` stop is
-    therefore a certificate for the full problem.
+    ``jaddle_convex.solve``), the restart merits, and the verbose log. A
+    ``"certificate"`` stop is therefore a certificate for the full problem.
 
     Arguments not listed here are as in ``jaddle_convex.solve``.
 
     Args:
         scp: The problem.
-        batch_size: Examples drawn per term and iteration, uniformly with
-            replacement (default 256; a term with fewer examples draws that
-            many).
-        variance_reduction: ``"svrg"`` (default) or ``None``. With SVRG each
-            epoch evaluates the full Lagrangian map at its start point z̃ (one
-            pass over the data), and each iteration uses
-            ``F_s(z) - F_s(z̃) + F(z̃)``: unbiased, with a variance that
-            vanishes as the iterates approach z̃, so the iterates can converge
-            to the tolerances at a fixed step. It costs one extra minibatch
-            VJP per iteration. ``None`` uses the plain minibatch gradient
-            ``F_s(z)``, whose noise only a decaying step overcomes (see
-            ``step_decay``).
+        batch_size: Examples drawn per term and iteration, or ``"auto"``
+            (default: 256 on CPU, 1280 on GPU/TPU, capped at ``max N``).
+        variance_reduction: ``"svrg"`` (default), ``"vreg"`` or ``None``.
+            With ``"svrg"`` each epoch evaluates the full Lagrangian map at
+            its start point z̃ and each iteration uses
+            ``F_s(z) - F_s(z̃) + F(z̃)`` (3 minibatch VJPs per extragradient
+            step). ``"vreg"`` uses Alacaoglu–Malitsky (2022) variance-reduced
+            extragradient, whose look-ahead reuses the cached full anchor
+            gradient ``F(z̃)`` and costs 2 minibatch VJPs per step (requires
+            ``update_mode="extragradient"``). ``None`` uses plain minibatch
+            gradients ``F_s(z)``.
+        sampling: ``"iid"`` (default, uniform with replacement) or
+            ``"blocks"`` (uniformly random cyclic contiguous window of
+            length ``min(batch_size, N)``: exact unbiased mean, zero-copy
+            sequential memory reads for 99%+ of steps; assumes the data is
+            not sorted).
         step_decay: Shrinks each update by ``1 / sqrt(1 + i / step_decay)``
-            after ``i`` iterations in all (not reset by restarts), leaving its
-            exploration alone ("explore aggressively, update conservatively",
-            Hsieh et al. 2020): the adaptive schemes move that fraction of the
-            way to the line-searched point, whose step and Lipschitz test are
-            unchanged; the fixed-step extragradient scales its corrector
-            gradient and alternating both of its gradients. This averages out
-            the minibatch noise that ``variance_reduction=None`` leaves.
-            ``None`` disables it. ``"auto"`` (default) is ``None`` with SVRG
-            and ``iterations_per_epoch`` without.
-        update_mode: As in ``jaddle_convex.solve``, but the default is
-            ``"extragradient"``. It is contractive, so minibatch noise does not
-            build up; ``"alternating"`` and ``"pdhg"`` are not, and can
-            diverge when the constraints are sampled (constraints given only
-            by ``*_det`` parts are fine).
+            after ``i`` iterations in all (not reset by restarts). ``"auto"``
+            (default) is ``None`` with ``"svrg"``/``"vreg"`` and
+            ``iterations_per_epoch`` with ``None``.
+        update_mode: As in ``jaddle_convex.solve``, default
+            ``"extragradient"``.
         seed: Seed of the minibatch sampling; a solve is reproducible for a
             given seed.
         eval_chunk_size: Examples evaluated at a time in the full-problem
             passes (``None``, the default: all at once). Set it when one pass
             over all the data does not fit in device memory.
         iterations_per_epoch: Iterations per epoch. ``None`` (default) is
-            about one pass over the largest term's data,
-            ``ceil(max N / batch_size)``, and at least 100. Each epoch also
-            costs one or two full-problem passes for its metrics (and one for
-            the SVRG anchor), so an epoch much shorter than a data pass
-            spends most of its time on them.
+            ``max(100, ceil(max N / batch_size))``.
+        gradient_scaling_samples: Maximum number of evenly-spaced examples
+            used to estimate ``gradient_scaling`` and initial primal weight
+            ``k_init`` (default 4096; ``None`` uses the full dataset).
 
     Returns:
         dict: As ``jaddle_convex.solve``: ``"solution"`` (a ``SaddleState`` in
@@ -462,12 +844,31 @@ def solve(
             f"scp must be a JaddleCPStochastic, got {type(scp).__name__}: "
             "use jaddle_convex.solve for a JaddleCP"
         )
-    if not _is_positive_int(batch_size):
-        raise ValueError(f"batch_size must be a positive int, got {batch_size!r}")
+    if batch_size == "auto":
+        batch_size = _auto_batch_size(scp, device=device)
+    elif not _is_positive_int(batch_size):
+        raise ValueError(
+            f"batch_size must be a positive int or 'auto', got {batch_size!r}"
+        )
     if variance_reduction not in _VARIANCE_REDUCTIONS:
         raise ValueError(
             f"variance_reduction must be one of {_VARIANCE_REDUCTIONS}, "
             f"got {variance_reduction!r}"
+        )
+    if variance_reduction == "vreg" and update_mode != "extragradient":
+        raise ValueError(
+            "variance_reduction='vreg' requires update_mode='extragradient'"
+        )
+    if sampling not in _SAMPLINGS:
+        raise ValueError(
+            f"sampling must be one of {_SAMPLINGS}, got {sampling!r}"
+        )
+    if gradient_scaling_samples is not None and not _is_positive_int(
+        gradient_scaling_samples
+    ):
+        raise ValueError(
+            "gradient_scaling_samples must be a positive int or None, "
+            f"got {gradient_scaling_samples!r}"
         )
     if iterations_per_epoch is None:
         largest = max(scp.num_examples.values())
@@ -478,12 +879,13 @@ def solve(
             f"got {iterations_per_epoch!r}"
         )
     svrg = variance_reduction == "svrg"
+    vreg = variance_reduction == "vreg"
     if isinstance(step_decay, str):
         if step_decay != "auto":
             raise ValueError(
                 f"step_decay must be 'auto', None or a number > 0, got {step_decay!r}"
             )
-        step_decay = None if svrg else iterations_per_epoch
+        step_decay = None if (svrg or vreg) else iterations_per_epoch
     if step_decay is not None and not step_decay > 0:
         raise ValueError(
             f"step_decay must be 'auto', None or a number > 0, got {step_decay!r}"
@@ -514,25 +916,82 @@ def solve(
         print("----------------------------------------------")
 
     full = scp.full_cp(eval_chunk_size)
-    oracle = scp.oracle(batch_size)
+    oracle = (
+        scp.oracle(batch_size)
+        if sampling == "iid"
+        else scp.oracle(batch_size, sampling=sampling)
+    )
     # The data goes to the compiled programs as an argument, not a constant.
     consts = scp._consts()
-    if initial_solution is None:
-        initial_solution = full.initial_solution()
+    default_init = initial_solution is None
+    if default_init:
+        initial_solution = scp.initial_solution()
+
+    m_eq = initial_solution.dual_eq.shape[0]
+    m_ineq = initial_solution.dual_ineq.shape[0]
+    m_total = m_eq + m_ineq
+
+    sub_scp = (
+        scp
+        if gradient_scaling_samples is None
+        else scp._subsample(gradient_scaling_samples)
+    )
+    need_k_init = k_scaling and k_init is None and m_total > 0
 
     solve_cp, from_scaled, obj_scale = full, None, 1.0
     if gradient_scaling:
-        x0 = projection_box(
+        sub_full = full if sub_scp is scp else sub_scp.full_cp(eval_chunk_size)
+        sub_consts = consts if sub_scp is scp else sub_scp._consts()
+
+        def _setup_scales_and_k(x_init, lb, ub):
+            x0 = projection_box(x_init, lb, ub)
+            sigma, e = jc._gradient_scales(sub_full, x0, gradient_scaling_probes)
+            if not need_k_init:
+                return sigma, e, jnp.asarray(1.0, x_init.dtype)
+            zero = jnp.zeros_like(x_init)
+            _, c_raw = jax.value_and_grad(sub_full.objective)(zero)
+            c = sigma * c_raw
+            b = e * jnp.concatenate(
+                [sub_full.constraints_eq(zero), sub_full.constraints_ineq(zero)]
+            )
+            norm_c2 = jc._dot(c, c)
+            norm_b2 = jc._dot(b, b)
+            ratio = jnp.sqrt(norm_c2 / jnp.where(norm_b2 > 0, norm_b2, 1.0))
+            k0 = jnp.where(
+                (norm_c2 > 0) & (norm_b2 > 0), jnp.clip(ratio, k_lo, k_hi), 1.0
+            )
+            return sigma, e, k0
+
+        sigma, e, k_est = jc._jit_bound(_setup_scales_and_k, sub_consts)(
             initial_solution.primal, full.lower_bounds, full.upper_bounds
         )
-        sigma, e = jc._jit_bound(
-            lambda x: jc._gradient_scales(full, x, gradient_scaling_probes), consts
-        )(x0)
+        if need_k_init:
+            k_init = k_est
         solve_cp, to_scaled, from_scaled, _ = jc._gradient_scaled_from(full, sigma, e)
-        m_eq = scp.num_eq_constraints()
         oracle = _scaled_oracle(oracle, sigma, e[:m_eq], e[m_eq:])
-        initial_solution = to_scaled(initial_solution)
+        if not default_init:
+            initial_solution = to_scaled(initial_solution)
         obj_scale = float(sigma)
+    elif need_k_init and sub_scp is not scp:
+        sub_full = sub_scp.full_cp(eval_chunk_size)
+        sub_consts = sub_scp._consts()
+
+        def _k_init_sub(zero):
+            _, c = jax.value_and_grad(sub_full.objective)(zero)
+            b = jnp.concatenate(
+                [sub_full.constraints_eq(zero), sub_full.constraints_ineq(zero)]
+            )
+            norm_c2 = jc._dot(c, c)
+            norm_b2 = jc._dot(b, b)
+            ratio = jnp.sqrt(norm_c2 / jnp.where(norm_b2 > 0, norm_b2, 1.0))
+            return jnp.where(
+                (norm_c2 > 0) & (norm_b2 > 0), jnp.clip(ratio, k_lo, k_hi), 1.0
+            )
+
+        zero = jc._dev_zeros(
+            initial_solution.primal.shape, initial_solution.primal.dtype, False
+        )
+        k_init = jc._jit_bound(_k_init_sub, sub_consts)(zero)
 
     def decay_fn(global_i):
         return 1.0 / jnp.sqrt(1.0 + global_i / float(step_decay))
@@ -573,6 +1032,7 @@ def solve(
         oracle=oracle,
         key=jax.random.PRNGKey(seed),
         svrg=svrg,
+        vreg=vreg,
         step_decay=None if step_decay is None else decay_fn,
         consts=consts,
     )
