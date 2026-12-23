@@ -4293,6 +4293,7 @@ def solve_with_presolve(
     reduced_solver=None,
     run_crossover=False,
     polish=False,
+    repair=True,
     **solve_kwargs,
 ):
     """
@@ -4338,9 +4339,18 @@ def solve_with_presolve(
     Postsolve rebuilds eliminated rows' and columns' duals from the reduced
     ones, which is exact at a vertex but can enlarge a first-order solution's
     small dual errors (neos-1593097 at 1e-6: some runs certified on the
-    original, one had dual residual 6.6e-5). Such a point is returned as it
-    is, with ``"converged"`` False and the residuals in ``"certificate"``;
-    no further solve is attempted on the original LP.
+    original, one had dual residual 6.6e-5).
+
+    ``repair=True`` (default) then runs ``solve()`` on the original LP, warm
+    from the postsolved point, when the reduced solve met its tolerances but
+    that point misses them on the original. It usually takes a few epochs
+    (ns1830653 at 1e-4: 3, against 12 from a cold start). It stops at what is
+    left of ``max_seconds`` and ``max_epochs``, and in any case after
+    ``max(50, 2 * epochs)`` epochs, with ``epochs`` the reduced solve's. The
+    repaired point is returned only if it certifies; otherwise, or with
+    ``repair=False``, the postsolved point is returned as it is, with
+    ``"converged"`` False and its residuals in ``"certificate"``. There is no
+    repair with ``run_crossover=True``, which returns a vertex.
 
     ``run_crossover=True`` returns a vertex instead: ``crossover()`` takes
     the reduced solve's point to an optimal basic solution of the reduced
@@ -4365,7 +4375,11 @@ def solve_with_presolve(
       original model, ``col_value``, ``col_dual``, ``row_value``, ``row_dual``.
     * ``"certificate"``: ``evaluate_lp_certificate`` of the original LP at
       the postsolved point (l2 norm, PDLP dual residual, as ``solve()``
-      tests).
+      tests), or at the repaired point.
+    * ``"repair"``: ``None`` when no repair ran, else its ``"epochs"``,
+      ``"seconds"``, ``"stop_reason"`` and ``"repaired"``, whether its point
+      certified and is the one returned. ``"epochs"`` and
+      ``"solve_seconds"`` stay the reduced solve's.
     * ``"converged"``: whether that certificate meets the requested
       tolerances, i.e. whether the point is certified for the problem as
       given; ``"reduced_converged"`` is the reduced solve's own verdict and
@@ -4384,6 +4398,7 @@ def solve_with_presolve(
       (then ``"converged"`` is False), and ``"presolve_solved"`` when it reduces
       the problem to nothing.
     """
+    entry_time = time.time()
     _require_no_cones(model, "solve_with_presolve")
     import highspy
     from jaddle import highs_helpers as hh
@@ -4458,6 +4473,7 @@ def solve_with_presolve(
             "highs_solution": None,
             "certificate": None,
             "presolve": presolve,
+            "repair": None,
             "epochs": 0,
         }
 
@@ -4562,28 +4578,75 @@ def solve_with_presolve(
     )
     lp_check = __pad_empty_blocks(to_jaddle_sparse(lp_original))
 
-    # The point padded to lp_check's rows (an empty block has one zero row).
-    certificate = evaluate_lp_certificate(
-        lp_check,
-        solution.primal,
-        jnp.zeros(lp_check.n_eq).at[: solution.dual_eq.size].set(solution.dual_eq),
-        jnp.zeros(lp_check.A_ineq.shape[0])
-        .at[: solution.dual_ineq.size]
-        .set(solution.dual_ineq),
-        norm=solve_kwargs.get("termination_norm", "l2"),
-        dual_residual=solve_kwargs.get("dual_residual", "pdlp"),
-    )
-    certificate = {key: float(value) for key, value in certificate.items()}
-    # Judged with solve()'s test, on the problem as given.
-    original_certified = bool(
-        certificate["relative_primal_feasibility_residual"]
-        <= solve_kwargs.get("primal_feasibility_tolerance", 1e-3)
-        and certificate["relative_dual_feasibility_residual"]
-        <= solve_kwargs.get("dual_feasibility_tolerance", 1e-3)
-        and np.isfinite(certificate["duality_gap"])
-        and certificate[_GAP_TEST_KEYS[solve_kwargs.get("gap_test", "pdlp")]]
-        <= solve_kwargs.get("dual_gap_tolerance", 1e-3)
-    )
+    def certify(point):
+        """The original LP's certificate at ``point`` (padded to lp_check's
+        rows: an empty block has one zero row), and whether it passes
+        ``solve()``'s test on the problem as given."""
+        values = evaluate_lp_certificate(
+            lp_check,
+            point.primal,
+            jnp.zeros(lp_check.n_eq).at[: point.dual_eq.size].set(point.dual_eq),
+            jnp.zeros(lp_check.A_ineq.shape[0])
+            .at[: point.dual_ineq.size]
+            .set(point.dual_ineq),
+            norm=solve_kwargs.get("termination_norm", "l2"),
+            dual_residual=solve_kwargs.get("dual_residual", "pdlp"),
+        )
+        values = {key: float(value) for key, value in values.items()}
+        return values, bool(
+            values["relative_primal_feasibility_residual"]
+            <= solve_kwargs.get("primal_feasibility_tolerance", 1e-3)
+            and values["relative_dual_feasibility_residual"]
+            <= solve_kwargs.get("dual_feasibility_tolerance", 1e-3)
+            and np.isfinite(values["duality_gap"])
+            and values[_GAP_TEST_KEYS[solve_kwargs.get("gap_test", "pdlp")]]
+            <= solve_kwargs.get("dual_gap_tolerance", 1e-3)
+        )
+
+    certificate, original_certified = certify(solution)
+    repaired = None
+    if (
+        repair
+        and not run_crossover
+        and result["converged"]
+        # primal_stop asks for a primal point only: nothing to certify.
+        and result["stop_reason"] != "primal_stall"
+        and not original_certified
+    ):
+        point, repaired = _repair_postsolved(
+            lp_check, solution, result["epochs"], entry_time, solve_kwargs
+        )
+        if point is not None:
+            point = SaddleState(
+                primal=point.primal,
+                dual_ineq=point.dual_ineq[: solution.dual_ineq.size],
+                dual_eq=point.dual_eq[: solution.dual_eq.size],
+            )
+            repaired_certificate, repaired["repaired"] = certify(point)
+            if repaired["repaired"]:
+                solution, certificate = point, repaired_certificate
+                original_certified = True
+                A = sp.csc_matrix(
+                    (
+                        original.a_matrix_.value_,
+                        original.a_matrix_.index_,
+                        original.a_matrix_.start_,
+                    ),
+                    shape=(original.num_row_, original.num_col_),
+                )
+                x = np.asarray(point.primal, dtype=np.float64)
+                row_dual = hh.jaddle_duals_to_highs(
+                    np.asarray(point.dual_eq, dtype=np.float64),
+                    np.asarray(point.dual_ineq, dtype=np.float64),
+                    np.asarray(original.row_lower_),
+                    np.asarray(original.row_upper_),
+                )
+                highs_solution = {
+                    "col_value": x,
+                    "col_dual": np.asarray(original.col_cost_) - A.T @ row_dual,
+                    "row_value": A @ x,
+                    "row_dual": row_dual,
+                }
     if maximise:
         # HiGHS's duals of a maximisation are minus those of min -objective.
         highs_solution["col_dual"] = -highs_solution["col_dual"]
@@ -4600,8 +4663,58 @@ def solve_with_presolve(
         highs_solution=highs_solution,
         certificate=certificate,
         presolve=presolve,
+        repair=repaired,
     )
     return result
+
+
+# ``solve()`` arguments ``solve_with_presolve``'s repair leaves out: they belong
+# to the reduced LP, or would end the repair early or off the optimum.
+_REPAIR_DROPPED_KWARGS = frozenset(
+    {
+        "initial_solution",
+        "initial_opt_state",
+        "k_init",
+        "reference_objective",
+        "primal_stop",
+        "vertex_bias",
+        "bound_target",
+        "max_epochs",
+        "max_seconds",
+    }
+)
+
+
+def _repair_postsolved(lp, solution, reduced_epochs, entry_time, solve_kwargs):
+    """``solve_with_presolve``'s repair: ``solve()`` on the original ``lp``
+    from the postsolved ``solution``, within what is left of the caller's
+    budgets. Returns ``(point, report)``, with ``point`` ``None`` when there
+    was no budget left or the solve did not converge."""
+    report = {"epochs": 0, "seconds": 0.0, "stop_reason": None, "repaired": False}
+    accepted = inspect.signature(solve).parameters
+    kwargs = {
+        key: value
+        for key, value in solve_kwargs.items()
+        if key in accepted and key not in _REPAIR_DROPPED_KWARGS
+    }
+    max_epochs = max(50, 2 * int(reduced_epochs))
+    if solve_kwargs.get("max_epochs"):
+        max_epochs = min(max_epochs, solve_kwargs["max_epochs"] - int(reduced_epochs))
+        if max_epochs <= 0:
+            return None, {**report, "stop_reason": "max_epochs"}
+    if solve_kwargs.get("max_seconds") is not None:
+        left = solve_kwargs["max_seconds"] - (time.time() - entry_time)
+        if left <= 0:
+            return None, {**report, "stop_reason": "time_limit"}
+        kwargs["max_seconds"] = left
+    start = time.time()
+    result = solve(lp, initial_solution=solution, max_epochs=max_epochs, **kwargs)
+    report.update(
+        epochs=result["epochs"],
+        seconds=time.time() - start,
+        stop_reason=result["stop_reason"],
+    )
+    return (result["solution"] if result["converged"] else None), report
 
 
 def crossover(lp, solution, highs_options=None, host=False):
@@ -5690,7 +5803,11 @@ def solve_concurrent(
 
     legs = {
         "pdlp": lambda: solve_with_presolve(
-            model, highs_options, cancel=cancel, **solve_kwargs
+            model,
+            highs_options,
+            cancel=cancel,
+            # The race is decided on the reduced solve.
+            **{"repair": False, **solve_kwargs},
         ),
         "ipm": lambda: _highs_ipm_leg(ipm),
     }

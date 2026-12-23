@@ -9,6 +9,16 @@
   starts its tree from that basis. `result["lean_feed"]["shared_root"]`
   reports the wait and the crossover.
 
+- `jl.solve_with_presolve(repair=True)` (the default): when the reduced solve
+  meets its tolerances but the postsolved point misses them on the original
+  LP, `solve()` runs on the original LP from that point, for at most
+  `max(50, 2 * epochs)` epochs and what is left of `max_seconds` and
+  `max_epochs`. Its point is returned if it certifies. `result["repair"]`
+  reports it. At 1e-4 it certified neos-578379, neos-1593097, ns1830653 and
+  neos-498623 in 1 to 3 epochs; leo1, whose cost presolve rescales by 3e9,
+  still does not certify. Off in `solve_concurrent`, which is decided on the
+  reduced solve. `repair=False` gives the old behaviour.
+
 ### Changed
 
 - `js.solve(variance_reduction=None)`: `step_decay` now shrinks the

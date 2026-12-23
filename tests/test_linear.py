@@ -1154,6 +1154,63 @@ def test_solve_with_presolve_polish():
         jl.solve_with_presolve(lp, polish=True, reduced_solver=jl.solve)
 
 
+def loose_solver(lp, **kwargs):
+    """``solve()`` at a loose tolerance that claims the requested one, so that
+    the postsolved point misses it on the original LP."""
+    loose = {key: 1e-2 for key in PRESOLVE_TOL}
+    return {**jl.solve(lp, **{**kwargs, **loose}), "converged": True}
+
+
+@pytest.mark.parametrize("maximise", [False, True])
+def test_solve_with_presolve_repairs_the_postsolved_point(tmp_path, maximise):
+    lp = reducible_lp()
+    path = str(tmp_path / "model.mps")
+    write_mps(lp, path, maximise=maximise, offset=3.0)
+    options = dict(reduced_solver=loose_solver, **PRESOLVE_TOL)
+
+    plain = jl.solve_with_presolve(path, repair=False, **options)
+    assert plain["reduced_converged"] and not plain["converged"]
+    assert plain["repair"] is None
+
+    result = jl.solve_with_presolve(path, **options)
+    assert result["converged"] and result["reduced_converged"]
+    assert result["repair"]["repaired"]
+    assert result["repair"]["stop_reason"] == "certificate"
+    assert result["repair"]["epochs"] > 0
+    # The reduced solve's own report is unchanged.
+    assert result["epochs"] == plain["epochs"]
+    exact = jl.solve_with_presolve(path, **PRESOLVE_TOL)
+    assert exact["repair"] is None
+    assert abs(result["objective"] - exact["objective"]) < 1e-5
+    s = result["solution"]
+    assert s.dual_eq.shape == exact["solution"].dual_eq.shape
+    assert s.dual_ineq.shape == exact["solution"].dual_ineq.shape
+    for key, value in exact["highs_solution"].items():
+        np.testing.assert_allclose(
+            result["highs_solution"][key], value, atol=1e-4, err_msg=key
+        )
+
+
+def test_solve_with_presolve_repair_budget_and_crossover():
+    lp = reducible_lp()
+    options = dict(reduced_solver=loose_solver, **PRESOLVE_TOL)
+    plain = jl.solve_with_presolve(lp, repair=False, **options)
+    # No epochs left for the repair: the postsolved point comes back as it is.
+    result = jl.solve_with_presolve(lp, max_epochs=plain["epochs"], **options)
+    assert not result["converged"]
+    assert result["repair"] == {
+        "epochs": 0,
+        "seconds": 0.0,
+        "stop_reason": "max_epochs",
+        "repaired": False,
+    }
+    np.testing.assert_array_equal(result["solution"].primal, plain["solution"].primal)
+    # A crossover's vertex is never replaced.
+    vertex = jl.solve_with_presolve(lp, run_crossover=True, **options)
+    assert vertex["repair"] is None
+    assert vertex["basis"] is not None
+
+
 def test_solve_with_presolve_reduced_to_empty():
     result = jl.solve_with_presolve(toy_lp())
     assert result["stop_reason"] == "presolve_solved"
