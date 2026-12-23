@@ -11,6 +11,16 @@
 
 ### Changed
 
+- `js.solve(variance_reduction=None)`: `step_decay` now shrinks the
+  extragradient look-ahead step as well as the update. The two gradients of
+  an iteration share a minibatch, so a look-ahead of fixed length left a bias
+  that never faded: on a logistic regression with sampled constraints the
+  residuals stayed near 3e-2 however long it ran, and now fall below 1e-2 in
+  100 epochs. SVRG and `"vreg"` use no decay by default and are unaffected.
+- `js.solve`: no two iterations draw their minibatch from the same key. After
+  rejected steps, about 5% of an epoch's minibatches used to be repeated in
+  the next one. A seed gives a different (still repeatable) run than before.
+
 - Faster native dual simplex (`jaddle._native.simplex`), most of all on LPs
   with many more rows than columns. Dense triangular solves visit only the
   positions with work to do, factorization peels singletons directly and

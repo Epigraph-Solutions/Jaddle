@@ -812,8 +812,10 @@ def solve(
             length ``min(batch_size, N)``: exact unbiased mean, zero-copy
             sequential memory reads for 99%+ of steps; assumes the data is
             not sorted).
-        step_decay: Shrinks each update by ``1 / sqrt(1 + i / step_decay)``
-            after ``i`` iterations in all (not reset by restarts). ``"auto"``
+        step_decay: Shrinks each step by ``1 / sqrt(1 + i / step_decay)``
+            after ``i`` iterations in all (not reset by restarts); for
+            ``"extragradient"``, the look-ahead step as well as the update
+            (with ``"vreg"``, the update alone). ``"auto"``
             (default) is ``None`` with ``"svrg"``/``"vreg"`` and
             ``iterations_per_epoch`` with ``None``.
         update_mode: As in ``jaddle_convex.solve``, default

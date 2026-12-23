@@ -1307,8 +1307,12 @@ unbiased, and its variance vanishes as the iterates approach `z̃`, so the
 solver converges to the tolerances at a fixed step. It costs one extra
 minibatch gradient per iteration. `variance_reduction=None` uses the plain
 minibatch gradient, whose noise only a decaying step overcomes: `step_decay`
-then shrinks each update by `1 / sqrt(1 + i / step_decay)` while leaving its
-exploration step alone.
+then shrinks each step by `1 / sqrt(1 + i / step_decay)`, the extragradient
+look-ahead included. The two gradients of an iteration share a minibatch, so a
+look-ahead of fixed length would leave a bias that never fades.
+`variance_reduction="vreg"` takes its look-ahead from the stored full gradient
+instead, for two minibatch gradients per iteration rather than three; it often
+needs more epochs.
 
 **Update scheme.** The default `update_mode` is `"extragradient"`, which is
 contractive, so minibatch noise does not build up. `"alternating"` and
@@ -1328,9 +1332,10 @@ compile, and terms given the same array share one device copy of it.
 
 | Argument | Default | Purpose |
 |---|---|---|
-| `batch_size` | `256` | Examples drawn per term and iteration. A term with fewer examples draws that many. |
-| `variance_reduction` | `"svrg"` | `"svrg"` or `None` (plain minibatch gradients). |
-| `step_decay` | `"auto"` | Update shrinkage for noisy gradients. `"auto"` is off with SVRG and `iterations_per_epoch` without; `None` disables it. |
+| `batch_size` | `"auto"` | Examples drawn per term and iteration (`"auto"`: 256 on a CPU, 1280 on a GPU or TPU). A term with fewer examples draws that many. |
+| `variance_reduction` | `"svrg"` | `"svrg"`, `"vreg"` or `None` (plain minibatch gradients). |
+| `sampling` | `"iid"` | `"iid"` draws examples uniformly with replacement; `"blocks"` reads a random contiguous window, which is faster but assumes the data is not sorted. |
+| `step_decay` | `"auto"` | Step shrinkage for noisy gradients. `"auto"` is off with variance reduction and `iterations_per_epoch` without; `None` disables it. |
 | `update_mode` | `"extragradient"` | As for `jc.solve`, but see above. |
 | `iterations_per_epoch` | `None` | About one pass over the largest term's data in batches, and at least 100. |
 | `eval_chunk_size` | `None` | Examples per chunk in the full-problem passes (`None`: all at once). |

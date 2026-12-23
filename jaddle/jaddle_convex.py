@@ -526,12 +526,15 @@ def _make_epoch_fn(
             dual_eq=-raw.dual_eq,
         )
 
-    def make_ctx(stoch, sample_i, anchor):
+    def make_ctx(stoch, step_idx, anchor):
+        # ``stoch`` is the epoch's own key and its first global iteration. The
+        # samples are keyed by the step within the epoch, rejected steps
+        # included, so no two steps of a solve share a sample's key.
         if oracle is None:
             return None, None
-        key, offset = stoch
-        global_i = sample_i + offset
-        sample = oracle.draw(jax.random.fold_in(key, global_i))
+        key, first_i = stoch
+        global_i = first_i + step_idx
+        sample = oracle.draw(jax.random.fold_in(key, step_idx))
         correction = None
         if svrg:
             z_anchor, F_anchor_base = anchor
@@ -911,8 +914,7 @@ def _make_epoch_fn(
                         H_x,
                         H_y,
                     ) = carry
-                    sample_i = start_iter + step_idx if oracle is not None else local_i
-                    ctx, factor = make_ctx(stoch, sample_i, anchor)
+                    ctx, factor = make_ctx(stoch, step_idx, anchor)
                     if cache_gd:
                         F_x = _grad_primal_y(x, y)
                         F_y = gd_y
@@ -1124,10 +1126,9 @@ def _make_epoch_fn(
 
                 def eg_step(carry, step_idx):
                     local_i, global_i, x, y, eta, sum_x, sum_y, tw, H_x, H_y = carry
-                    sample_i = start_iter + step_idx
-                    key, offset = stoch
-                    global_s = sample_i + offset
-                    sample = oracle.draw(jax.random.fold_in(key, global_s))
+                    key, first_i = stoch
+                    global_s = first_i + step_idx
+                    sample = oracle.draw(jax.random.fold_in(key, step_idx))
                     factor = None if step_decay is None else step_decay(global_s)
 
                     xb = alpha * x + p_pull * wx
@@ -1223,12 +1224,17 @@ def _make_epoch_fn(
 
                 def eg_step(carry, step_idx):
                     local_i, global_i, x, y, eta, sum_x, sum_y, tw, H_x, H_y = carry
-                    sample_i = start_iter + step_idx if oracle is not None else local_i
-                    ctx, factor = make_ctx(stoch, sample_i, anchor)
+                    ctx, factor = make_ctx(stoch, step_idx, anchor)
 
+                    # step_decay shrinks the look-ahead too: both gradients
+                    # share a sample, so a look-ahead of fixed length biases
+                    # the corrector by a term that never vanishes.
+                    eta_step = eta
+                    if factor is not None:
+                        eta_step = eta * jnp.asarray(factor, eta.dtype)
                     gx, gy = _grad_xy(x, y, ctx)
-                    tau = eta * t_over_k if diag_on else eta * inv_k
-                    sigma = eta * s_times_k if diag_on else eta * k0
+                    tau = eta_step * t_over_k if diag_on else eta_step * inv_k
+                    sigma = eta_step * s_times_k if diag_on else eta_step * k0
                     xh = projection_primal(x - tau * gx)
                     yh = jnp.maximum(y - sigma * gy, y_lb)
                     gxh, gyh = _grad_xy(xh, yh, ctx)
@@ -1264,11 +1270,6 @@ def _make_epoch_fn(
                     )
                     x_new = jnp.where(accept, x_cand, x)
                     y_new = jnp.where(accept, y_cand, y)
-                    if factor is not None:
-                        fx = jnp.asarray(factor, x_new.dtype)
-                        fy = jnp.asarray(factor, y_new.dtype)
-                        x_new = x + fx * (x_new - x)
-                        y_new = y + fy * (y_new - y)
 
                     if average:
                         w_raw = (
@@ -1343,8 +1344,7 @@ def _make_epoch_fn(
             ) = carry
 
             opt_state, k = unpack_k(opt_state)
-            sample_i = start_iter + step_idx if oracle is not None else i
-            ctx, factor = make_ctx(stoch, sample_i, anchor)
+            ctx, factor = make_ctx(stoch, step_idx, anchor)
 
             if update_mode == "alternating":
                 grad_primal_start = decay_grad(grad_primal_only(state, ctx), factor)
@@ -1441,7 +1441,7 @@ def _make_epoch_fn(
                     dual_eq=state.dual_eq,
                 )
             else:
-                g = grad(state, ctx)
+                g = decay_grad(grad(state, ctx), factor)
                 scaled_g = scale_by_k(g, k) if k_scaling else g
                 la_updates, _ = opt_update(scaled_g, opt_state, state)
                 state_half = optax.apply_updates(state, la_updates)
@@ -1874,7 +1874,7 @@ def _device_solver(
                 c["total_weight"],
                 **(dict(diag=diag, accum=accum) if diag_adapt else {}),
                 **(
-                    dict(stoch=(c["key"], c["restart_i_offset"]))
+                    dict(stoch=(jax.random.fold_in(c["key"], c["count"]), c["i"]))
                     if oracle is not None
                     else {}
                 ),

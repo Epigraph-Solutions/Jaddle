@@ -213,6 +213,74 @@ def test_plain_sgda_with_step_decay():
     )
 
 
+def sampled_correlation(n=8000, d=30, seed=0):
+    """Logistic regression with a bound on the score's correlation with a
+    noisy copy of the first feature: every term is sampled, and the features
+    span a decade of scales."""
+    rng = np.random.default_rng(seed)
+    X = rng.standard_normal((n, d)) * np.logspace(0, -1, d)
+    w = rng.standard_normal(d)
+    y = np.where(X @ w + rng.standard_normal(n) > 0, 1.0, -1.0)
+    z = np.sign(X[:, 0] + rng.standard_normal(n))
+
+    def terms(p, ex):
+        s = ex["x"] @ p
+        return {
+            "objective": jnp.logaddexp(0.0, -ex["y"] * s),
+            "constraints_ineq": jnp.array([ex["z"] * s - 0.05, -ex["z"] * s - 0.05]),
+        }
+
+    return js.JaddleCPStochastic(
+        num_variables=d,
+        lower_bounds=jnp.full(d, -10.0),
+        upper_bounds=jnp.full(d, 10.0),
+        terms=terms,
+        terms_data=dict(x=X, y=y, z=z),
+        objective_det=lambda p: 1e-3 * p @ p,
+    )
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_plain_minibatches_with_sampled_constraints(seed):
+    """step_decay shrinks the look-ahead step too: at full length it left a
+    bias that held this problem's residuals above 2e-2."""
+    scp = sampled_correlation()
+    result = solve(
+        scp,
+        variance_reduction=None,
+        seed=seed,
+        batch_size=80,
+        iterations_per_epoch=100,
+        max_epochs=100,
+        **TOLS,
+    )
+    residuals = jc._kkt_residuals(scp.full_cp(), result["solution"])[1:]
+    assert max(float(r) for r in residuals) < 1e-2
+
+
+@pytest.mark.parametrize("variance_reduction", ["svrg", "vreg", None])
+def test_no_two_steps_share_a_minibatch_key(monkeypatch, variance_reduction):
+    scp = fair_logistic(n=500)
+    oracle = scp.oracle(64)
+    keys = []
+
+    def draw(key):
+        jax.debug.callback(lambda k: keys.append(tuple(np.asarray(k).tolist())), key)
+        return oracle.draw(key)
+
+    monkeypatch.setattr(scp, "oracle", lambda batch_size: oracle._replace(draw=draw))
+    result = solve(
+        scp,
+        variance_reduction=variance_reduction,
+        iterations_per_epoch=100,
+        max_epochs=6,
+        **TOLS,
+    )
+    jax.effects_barrier()
+    assert len(keys) == 100 * result["epochs"]
+    assert len(set(keys)) == len(keys)
+
+
 def test_eval_chunk_size_and_precision():
     scp = simplex_least_squares(n=500)
     result = solve(scp, eval_chunk_size=128, precision="float32", **LOOSE)
@@ -481,8 +549,13 @@ def test_vreg_converges():
     # Also with sampled constraints and joint terms.
     scp_fair = fair_logistic_joint(n=2000)
     expected_fair = jc.solve(scp_fair.full_cp(), **TOLS)
+    # At LOOSE the stopping point is 0.002 to 0.04 from the solution, depending
+    # on the seed.
     res_fair = solve(
-        scp_fair, variance_reduction="vreg", iterations_per_epoch=50, **LOOSE
+        scp_fair,
+        variance_reduction="vreg",
+        iterations_per_epoch=50,
+        **{key: 1e-4 for key in LOOSE},
     )
     assert res_fair["stop_reason"] == "certificate"
     np.testing.assert_allclose(
