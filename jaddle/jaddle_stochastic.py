@@ -846,7 +846,8 @@ def solve(
             ``max(100, ceil(max N / batch_size))``.
         gradient_scaling_samples: Maximum number of evenly-spaced examples
             used to estimate the ``gradient_scaling`` and
-            ``variable_scaling`` scales and the initial primal weight ``k_init`` (default 4096; ``None`` uses the full dataset).
+            ``variable_scaling`` scales and the initial primal weight
+            ``k_init`` (default 4096; ``None`` uses the full dataset).
 
     Returns:
         dict: As ``jaddle_convex.solve``: ``"solution"`` (a ``SaddleState`` in
