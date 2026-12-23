@@ -1004,3 +1004,84 @@ def test_quadratic_program_per_call_precision():
         assert abs(result["objective"] - ref["objective"]) < 1e-3 * (
             1 + abs(ref["objective"])
         )
+
+
+@pytest.mark.parametrize("average", [True, False])
+def test_halpern_update_mode(average):
+    cp, expected = simplex_problem()
+    result = solve(cp, update_mode="halpern", restarts=True, average=average)
+    assert result["converged"]
+    assert result["stop_reason"] == "certificate"
+    np.testing.assert_allclose(result["solution"].primal, expected, atol=1e-5)
+
+
+def test_fista_box_constrained_qp_and_guard():
+    import scipy.sparse as sp
+
+    # Ill-conditioned 1D Laplacian box QP (m == 0): FISTA solves cleanly and
+    # matches extragradient, and update_mode='fista' rejects constrained CPs.
+    n = 100
+    rng = np.random.default_rng(0)
+    Q = sp.diags(
+        [-np.ones(n - 1), 2.01 * np.ones(n), -np.ones(n - 1)], [-1, 0, 1], format="csr"
+    )
+    c = rng.standard_normal(n)
+    tols = dict(
+        primal_feasibility_tolerance=1e-6,
+        dual_feasibility_tolerance=1e-6,
+        dual_gap_tolerance=1e-6,
+    )
+    ref = jc.quadratic_program(
+        Q=Q, c=c, lower_bounds=np.zeros(n), update_mode="extragradient",
+        max_epochs=300, iterations_per_epoch=200, **tols
+    )
+    fista = jc.quadratic_program(
+        Q=Q, c=c, lower_bounds=np.zeros(n), update_mode="fista",
+        max_epochs=300, iterations_per_epoch=200, **tols
+    )
+    auto = jc.quadratic_program(
+        Q=Q, c=c, lower_bounds=np.zeros(n), update_mode="pdhg",
+        max_epochs=300, iterations_per_epoch=200, **tols
+    )
+    assert ref["converged"] and fista["converged"] and auto["converged"]
+    np.testing.assert_allclose(fista["solution"].primal, ref["solution"].primal, atol=1e-4)
+    np.testing.assert_allclose(auto["solution"].primal, fista["solution"].primal, atol=1e-12)
+
+    cp, _ = simplex_problem()
+    with pytest.raises(ValueError, match="without equality or inequality"):
+        solve(cp, update_mode="fista")
+
+
+def test_adaptive_k_theta_and_cupdlp_restarts():
+    cp, expected = simplex_problem()
+    result = solve(
+        cp,
+        update_mode="pdhg",
+        k_theta="adaptive",
+        necessary_decay=0.8,
+        artificial_restart_fraction=0.36,
+    )
+    assert result["converged"]
+    np.testing.assert_allclose(result["solution"].primal, expected, atol=1e-5)
+
+
+def test_qp_pdhg_matvec_count():
+    # Stacked A + cached dual gradient + direct _grad_primal: 1 initial A@x
+    # before the scan + 3 BCOO matvecs inside the scan body (Q@x, A^T@y, A@x+).
+    import scipy.sparse as sp
+
+    rng = np.random.default_rng(0)
+    n = 1000
+    Q = sp.diags(rng.uniform(1.0, 2.0, n), format="csr")
+    A_eq = sp.random(200, n, density=0.01, format="csr", random_state=rng)
+    A_ineq = sp.random(200, n, density=0.01, format="csr", random_state=rng)
+    _, _, _, _, _, _, _, mats = jc._scale_qp(Q, n, A_eq, A_ineq, None, None, 0, 0)
+    cp = jc._scaled_qp_cp(mats, jnp.ones(n), jnp.ones(200), jnp.ones(200), 1.0, 1.0)
+    run_ep = jc._make_epoch_fn(
+        cp, jo.gd(1.0), update_mode="pdhg", k_scaling=True, adaptive_step=True, diag=False
+    )
+    st = cp.initial_solution()
+    opt = (jo.gd(1.0).init(st), jc._init_k_slot(1.0, 1.0, st, "pdhg"))
+    jaxpr = jax.make_jaxpr(lambda s, a, o: run_ep(1, 1, s, a, o, 0.0))(st, st, opt)
+    # 1 epoch-init A@x + 3 per-step (Q@x, A^T@y, A@x+) = 4 total (down from 7).
+    assert str(jaxpr).count("bcoo_dot_general") == 4

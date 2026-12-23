@@ -6,7 +6,7 @@ import optax
 from typing import Any, NamedTuple
 import copy
 import time
-from jaddle.jaddle_basic_types import JaddleCP, SaddleState, _dot, _wide
+from jaddle.jaddle_basic_types import JaddleCP, SaddleState, _dot, _wide, spmv
 import jaddle.jaddle_optimisers as jo
 from jaddle import jaddle_export as _export
 import numpy as np
@@ -20,21 +20,54 @@ _CHUNK_TARGET_SECONDS = 1.0
 _LOG_CAP = 64
 _EVT_CAP = 64
 
-_ADAPTIVE_MODES = ("alternating", "extragradient", "pdhg")
+_ADAPTIVE_MODES = ("alternating", "extragradient", "pdhg", "halpern", "fista")
 # Adaptive modes whose line search validates each step one iteration late.
-_LAGGED_MODES = ("alternating", "pdhg")
+_LAGGED_MODES = ("alternating", "pdhg", "halpern")
 
 
 def _dual_stack(state):
     return jnp.concatenate([state.dual_eq, state.dual_ineq])
 
 
-def _kkt_residuals(cp, state):
-    """The generic convergence measures of ``cp`` at ``state``, in ``cp``'s
-    own units: ``(objective, primal_grad_norm, constraint_bound,
-    complementarity_slack)`` -- the ∞-norm projected-gradient (stationarity)
-    residual, the largest constraint violation, and the largest |λ g| relative
-    to ``1 + |objective|``."""
+def _is_tracing(*vals):
+    return any(isinstance(x, jax.core.Tracer) for v in vals for x in jax.tree.leaves(v))
+
+
+def _default_int_dtype():
+    return jnp.int64 if jax.config.jax_enable_x64 else jnp.int32
+
+
+def _default_float_dtype():
+    return jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+
+
+def _dev_zeros(shape, dtype, tracing):
+    if tracing:
+        return jnp.zeros(shape, dtype)
+    return jax.device_put(np.zeros(shape, dtype=np.dtype(dtype)))
+
+
+def _dev_ones(shape, dtype, tracing):
+    if tracing:
+        return jnp.ones(shape, dtype)
+    return jax.device_put(np.ones(shape, dtype=np.dtype(dtype)))
+
+
+def _dev_full(shape, fill_value, dtype, tracing):
+    if tracing:
+        return jnp.full(shape, fill_value, dtype)
+    return jax.device_put(np.full(shape, fill_value, dtype=np.dtype(dtype)))
+
+
+def _dev_scalar(value, dtype, tracing):
+    if tracing:
+        return jnp.asarray(value, dtype)
+    return jax.device_put(np.asarray(value, dtype=np.dtype(dtype)))
+
+
+def _kkt_residuals_with_raw(cp, state):
+    """Like ``_kkt_residuals``, also returning the raw saddle operator
+    ``SaddleState(∇ₓL, g_ineq(x), g_eq(x))`` from the same VJP."""
 
     def lagrangian_with_obj(s):
         # (lagrangian, objective) as (value, aux), so value_and_grad gets the
@@ -70,7 +103,22 @@ def _kkt_residuals(cp, state):
         else jnp.zeros(())
     ) / (1.0 + jnp.abs(objective_value))
     constraint_bound = jnp.maximum(max_ineq_violation, max_eq_violation)
-    return objective_value, primal_grad_norm, constraint_bound, complementarity_slack
+    return (
+        objective_value,
+        primal_grad_norm,
+        constraint_bound,
+        complementarity_slack,
+        gradient,
+    )
+
+
+def _kkt_residuals(cp, state):
+    """The generic convergence measures of ``cp`` at ``state``, in ``cp``'s
+    own units: ``(objective, primal_grad_norm, constraint_bound,
+    complementarity_slack)`` -- the ∞-norm projected-gradient (stationarity)
+    residual, the largest constraint violation, and the largest |λ g| relative
+    to ``1 + |objective|``."""
+    return _kkt_residuals_with_raw(cp, state)[:4]
 
 
 class _Consts(NamedTuple):
@@ -179,13 +227,14 @@ def _gradient_scaled(cp, x0, probes, consts=None):
     own (or the generic ``_kkt_residuals``) at the unscaled point, so the
     convergence test keeps the original problem's units. ``consts`` (a
     ``_Consts``) is passed to the scales' program as an argument."""
-    x0 = projection_box(x0, cp.lower_bounds, cp.upper_bounds)
     # A CP from ``load_cp`` carries its scales as an exported function: its
     # own callables have no forward mode or batching, which the scales need.
     scales_fn = getattr(cp, "gradient_scales", None)
     if scales_fn is None:
         scales_fn = lambda x: _gradient_scales(cp, x, probes)
-    sigma, e = _jit_bound(scales_fn, consts)(x0)
+    sigma, e = _jit_bound(
+        lambda x, lb, ub: scales_fn(projection_box(x, lb, ub)), consts
+    )(x0, cp.lower_bounds, cp.upper_bounds)
     return _gradient_scaled_from(cp, sigma, e)
 
 
@@ -213,11 +262,24 @@ def _gradient_scaled_from(cp, sigma, e):
             dual_eq=sigma * state.dual_eq / e_eq,
         )
 
+    orig_residuals = getattr(cp, "residuals", None)
+    orig_residuals_with_obj = getattr(cp, "_residuals_with_obj", None)
+
     def residuals(state):
         original = from_scaled(state)
-        if getattr(cp, "residuals", None) is not None:
-            return cp.residuals(original)
+        if orig_residuals is not None:
+            return orig_residuals(original)
         return _kkt_residuals(cp, original)[1:]
+
+    def residuals_with_obj(state):
+        original = from_scaled(state)
+        if orig_residuals_with_obj is not None:
+            obj, pgn, cb, cs = orig_residuals_with_obj(original)
+            return sigma * obj, pgn, cb, cs
+        if orig_residuals is not None:
+            return sigma * cp.objective(original.primal), *orig_residuals(original)
+        obj, pgn, cb, cs = _kkt_residuals(cp, original)
+        return sigma * obj, pgn, cb, cs
 
     dual_bound = None
     if cp.dual_bound is not None:
@@ -237,6 +299,23 @@ def _gradient_scaled_from(cp, sigma, e):
         dual_bound=dual_bound,
         residuals=residuals,
     )
+    scaled_cp._residuals_with_obj = residuals_with_obj
+    if orig_residuals is None and orig_residuals_with_obj is None:
+
+        def residuals_with_raw(state):
+            original = from_scaled(state)
+            obj, pgn, cb, cs, raw = _kkt_residuals_with_raw(cp, original)
+            scaled_raw = SaddleState(
+                primal=sigma * raw.primal,
+                dual_ineq=e_ineq * raw.dual_ineq,
+                dual_eq=e_eq * raw.dual_eq,
+            )
+            return sigma * obj, pgn, cb, cs, scaled_raw
+
+        scaled_cp._residuals_with_raw = residuals_with_raw
+    orig_stacked = getattr(cp, "_constraints_stacked", None)
+    if orig_stacked is not None:
+        scaled_cp._constraints_stacked = lambda x: e * orig_stacked(x)
     return scaled_cp, to_scaled, from_scaled, sigma
 
 
@@ -255,19 +334,49 @@ def _init_k_slot(k, eta, state, update_mode):
     #   - k-scaling only (eta None):        k
     #   - adaptive extragradient:           (k, eta)
     #   - adaptive pdhg / alternating:      (k, eta, z_prev, F_prev, valid)
-    # pdhg and alternating validate each step one iteration late: z_prev is
-    # the iterate the current one was stepped from (at step eta), F_prev the
-    # saddle operator there. valid=False (fresh start / restart) skips the check once.
+    #   - adaptive halpern:                 (k, eta, z_prev, F_prev, valid, anchor)
+    #   - adaptive fista (m == 0):          (k, eta, y_mom, x_prev, y_prev, g_prev, t_mom, valid)
+    # pdhg, alternating and halpern validate each step one iteration late:
+    # z_prev is the iterate the current one was stepped from (at step eta),
+    # F_prev the saddle operator there. valid=False (fresh start / restart)
+    # skips the check once.
+    tracing = _is_tracing(k, eta, state)
     dtype = _wide(state.primal.dtype)  # scalars at least float32
-    k = jnp.asarray(k, dtype)
+    k = k.astype(dtype) if isinstance(k, jax.Array) else _dev_scalar(k, dtype, tracing)
     if eta is None:
         return k
-    eta = jnp.asarray(eta, dtype)
+    eta = (
+        eta.astype(dtype)
+        if isinstance(eta, jax.Array)
+        else _dev_scalar(eta, dtype, tracing)
+    )
+    if update_mode == "fista":
+        p_shape, p_dtype = state.primal.shape, state.primal.dtype
+        z = _dev_zeros(p_shape, p_dtype, tracing)
+        return (
+            k,
+            eta,
+            state.primal,
+            state.primal,
+            state.primal,
+            z,
+            _dev_scalar(1.0, dtype, tracing),
+            _dev_scalar(False, jnp.bool_, tracing),
+        )
     if update_mode not in _LAGGED_MODES:
         return (k, eta)
-    zeros = jax.tree.map(jnp.zeros_like, state)
-    zeros2 = jax.tree.map(jnp.zeros_like, state)
-    return (k, eta, zeros, zeros2, jnp.asarray(False))
+
+    def _zeros_like_state(s):
+        return jax.tree.map(
+            lambda a: _dev_zeros(a.shape, a.dtype, tracing), s
+        )
+
+    zeros = _zeros_like_state(state)
+    zeros2 = _zeros_like_state(state)
+    valid = _dev_scalar(False, jnp.bool_, tracing)
+    if update_mode == "halpern":
+        return (k, eta, zeros, zeros2, valid, state, state)
+    return (k, eta, zeros, zeros2, valid)
 
 
 class GradientOracle(NamedTuple):
@@ -296,7 +405,7 @@ class _SampleContext(NamedTuple):
 def _make_epoch_fn(
     cp: JaddleCP,
     optimiser,
-    weight_function=lambda _: 1.0,
+    weight_function=None,
     average=True,
     update_mode="alternating",
     k_scaling=False,
@@ -310,66 +419,24 @@ def _make_epoch_fn(
     # total_weight)`, which runs one epoch of `max_iter` iterations and returns
     # (i, state, average_state, opt_state, total_weight). With `diag`
     # (diag_adapt, adaptive step only) it also takes `diag=(t, s)` and
-    # `accum=(H_x, H_y)` keywords and returns the updated `accum` last: the
-    # steps become tau = eta/k * t, sigma = eta*k * s, the line search measures
-    # in that metric, and each accepted step adds its eta-normalised squared
-    # movement (Δ/eta)² to the accumulators `solve` turns into the next
-    # diagonal at a restart. It is a plain
-    # traceable function, not jitted: `solve` calls it inside its device-side
-    # epoch loop (`run_chunk`), which is jitted as a whole. `max_iter` must be a
-    # Python int (it is the scan length).
+    # `accum=(H_x, H_y)` keywords and returns the updated `accum` last.
     #
-    # Per-iteration adaptive step size (Malitsky-Tam local-Lipschitz line
-    # search). With `adaptive_step` the extragradient scheme replaces
-    # the optimiser's fixed learning rate with a single scalar base step eta,
-    # line-searched every iteration: the look-ahead and corrector already
-    # evaluate grad twice, so the local Lipschitz estimate
-    #     L_hat = ‖g_half - g‖_w / ‖z_half - z‖_w
-    # (w = the k-weighted norm) comes free, and the step is admissible while
-    # eta · L_hat <= 1/sqrt(2). The primal/dual steps are tau=eta/k, sigma=eta*k.
-    # eta is packed alongside k in the k-slot of opt_state. Requires k_scaling
-    # (it needs k). pdhg and alternating share the one-iteration-late line
-    # search below; alternating (theta = 0) is not contractive in the last
-    # iterate, so its guarantees are for the average, and the line search only
-    # keeps its step within the local Lipschitz bound.
-    #
-    # With an `oracle` (a GradientOracle) the gradients are stochastic:
-    # run_epoch then also takes `stoch=(key, offset)`, and iteration i (the
-    # restart-shifted index) draws its sample from fold_in(key, i + offset),
-    # i + offset being the global, never-reset iteration count. `cp` is still
-    # the full problem; with `svrg` each epoch evaluates its exact Lagrangian
-    # map at the epoch's start point z̃ and every gradient becomes
-    # F_s(z) - F_s(z̃) + F(z̃). `step_decay(global_i)` (a factor in (0, 1])
-    # shrinks each update but not its exploration ("explore aggressively,
-    # update conservatively", Hsieh et al. 2020): the adaptive schemes move
-    # that fraction of the way to the line-searched point, whose step, trial
-    # and Lipschitz test are unchanged (so eta does not grow to undo it); the
-    # fixed-step extragradient scales its corrector gradient, and alternating
-    # both of its gradients.
+    # Inside `run_epoch`, adaptive modes keep duals as a single contiguous
+    # vector `y = [dual_eq; dual_ineq]`, hoist epoch-constant metric factors
+    # (`inv_k`, `t/k`, `s*k`, `k/t`, `1/(k*s)`) outside `lax.scan`, reuse
+    # squared displacements between the line search and `diag_adapt`,
+    # accumulate `average_state` as an unnormalised weighted sum divided once
+    # at epoch end, and in deterministic `pdhg` / `alternating` carry the
+    # constraint residuals from `grad_dual_only` into the next step so XLA DCE
+    # eliminates redundant forward `A @ x` evaluations for linear constraints.
     if adaptive_step and not k_scaling:
         raise ValueError("adaptive_eta requires k_scaling (primal weight k)")
     diag_on = bool(diag)
-    # k-scaling is an orthogonal option (any update_mode): a primal weight k
-    # rescales the primal/dual gradients by (1/k, k) before opt_update, so the
-    # dual/primal step ratio is k**2. When on, k is packed into opt_state and
-    # rebalanced at each restart in `solve` (PDLP-style); constant within an
-    # epoch.
+    stacked_fn = getattr(cp, "_constraints_stacked", None)
+    grad_primal_fn = getattr(cp, "_grad_primal", None)
 
     def projection_primal(primal_state):
         return projection_box(primal_state, cp.lower_bounds, cp.upper_bounds)
-
-    # Hand-written saddle gradient of the Lagrangian
-    #   L = obj(x) + d_ineq·g_ineq(x) + d_eq·g_eq(x).
-    # Its structure lets each half be computed independently:
-    #   - dual partials are just the constraint residuals g(x) — a forward eval,
-    #     no autodiff;
-    #   - the primal partial is grad(obj)(x) + J_ineqᵀ·d_ineq + J_eqᵀ·d_eq,
-    #     a single VJP of the constraint map against the duals plus the objective
-    #     gradient.
-    # The negation on the dual partials (descent on x / ascent on the duals) is
-    # folded into the returned dual fields. Splitting `grad` into one-sided
-    # variants lets the alternating/extragradient schemes pay for only the half
-    # they actually consume.
 
     def constraints(primal, ctx=None):
         if ctx is not None:
@@ -381,13 +448,6 @@ def _make_epoch_fn(
         return (cp.constraints_ineq(primal), cp.constraints_eq(primal))
 
     def lagrangian_map(primal):
-        # Stacks the objective and both constraint maps into one function so a
-        # single reverse pass covers all of them. The primal partial of the
-        # Lagrangian is the VJP of this map seeded with cotangents
-        # (1.0, dual_ineq, dual_eq): the 1.0 on the objective output reproduces
-        # grad(obj), and the dual cotangents reproduce Jᵀ·dual — in one
-        # traversal of the user's graph instead of grad(obj) + a separate
-        # constraints VJP.
         return (
             cp.objective(primal),
             cp.constraints_ineq(primal),
@@ -395,8 +455,6 @@ def _make_epoch_fn(
         )
 
     def raw_saddle(state, ctx=None):
-        # (primal partial, constraint residuals) in one fused VJP: of the full
-        # map, or (ctx) of the sampled one plus the SVRG correction.
         one = jnp.ones((), state.primal.dtype)
         fn = lagrangian_map
         if ctx is not None:
@@ -410,29 +468,23 @@ def _make_epoch_fn(
         return SaddleState(primal=primal_grad, dual_ineq=res_ineq, dual_eq=res_eq)
 
     def grad_primal_only(state, ctx=None):
-        # Primal partial only: grad(obj) + Jᵀ·dual, via one fused VJP. The
-        # objective/residual outputs are produced by the VJP's forward pass and
-        # discarded here.
         if ctx is not None:
             return raw_saddle(state, ctx).primal
         one = jnp.ones((), state.primal.dtype)
+        if stacked_fn is not None:
+            y = _dual_stack(state)
+            _, vjp_fn = jax.vjp(lambda p: (cp.objective(p), stacked_fn(p)), state.primal)
+            (primal_grad,) = vjp_fn((one, y))
+            return primal_grad
         _, vjp_fn = jax.vjp(lagrangian_map, state.primal)
         (primal_grad,) = vjp_fn((one, state.dual_ineq, state.dual_eq))
         return primal_grad
 
     def grad_dual_only(state, ctx=None):
-        # Dual partials only: the (negated) constraint residuals. A plain
-        # forward eval — no objective gradient, no VJP.
         res_ineq, res_eq = constraints(state.primal, ctx)
         return -res_ineq, -res_eq
 
     def grad(state, ctx=None):
-        # Full saddle gradient in a single reverse pass: one fused VJP over
-        # (objective, constraints_ineq, constraints_eq) seeded with
-        # (1.0, dual_ineq, dual_eq). The forward pass yields the objective value
-        # (discarded) and the residuals (reused for the dual partials), so the
-        # whole saddle gradient costs one VJP instead of grad(obj) + a separate
-        # constraints VJP.
         raw = raw_saddle(state, ctx)
         return SaddleState(
             primal=raw.primal,
@@ -440,13 +492,11 @@ def _make_epoch_fn(
             dual_eq=-raw.dual_eq,
         )
 
-    def make_ctx(stoch, i, anchor):
-        # The iteration's sample context (None without an oracle) and its
-        # step-decay factor (None without a decay).
+    def make_ctx(stoch, sample_i, anchor):
         if oracle is None:
             return None, None
         key, offset = stoch
-        global_i = i + offset
+        global_i = sample_i + offset
         sample = oracle.draw(jax.random.fold_in(key, global_i))
         correction = None
         if svrg:
@@ -455,15 +505,6 @@ def _make_epoch_fn(
             correction = jax.tree.map(lambda a, b: a - b, F_anchor, F_s)
         factor = None if step_decay is None else step_decay(global_i)
         return _SampleContext(sample, correction), factor
-
-    def damp(new, old, factor):
-        # old + factor * (new - old): a convex combination, so it stays
-        # feasible.
-        if factor is None:
-            return new
-        return jax.tree.map(
-            lambda a, b: b + jnp.asarray(factor, a.dtype) * (a - b), new, old
-        )
 
     def decay_grad(g, factor):
         if factor is None:
@@ -488,18 +529,12 @@ def _make_epoch_fn(
         )
 
     def scale_by_k(gradient, k):
-        # Primal weight split: (1/k, k) on (primal, dual) gradients.
         return SaddleState(
             primal=gradient.primal / k,
             dual_ineq=gradient.dual_ineq * k,
             dual_eq=gradient.dual_eq * k,
         )
 
-    # When k-scaling is on, k is carried as the last element of opt_state. These
-    # helpers keep the step bodies agnostic to whether k is packed or not. In
-    # adaptive_step mode the packed k-slot is a (k, eta) pair so the
-    # per-iteration step size eta rides alongside the primal weight k; otherwise
-    # it is just k (or absent when k_scaling is off).
     def unpack_k(opt_state):
         if k_scaling:
             if adaptive_step:
@@ -525,54 +560,69 @@ def _make_epoch_fn(
         diag=None,
         accum=None,
         stoch=None,
+        global_iter=None,
+        svrg_anchor=None,
     ):
-        if diag_on:
-            t, s = diag
-            m_eq = state.dual_eq.shape[0]
-            s_eq, s_ineq = s[:m_eq], s[m_eq:]
+        m_eq = state.dual_eq.shape[0]
+        m_ineq = state.dual_ineq.shape[0]
+        global_start = start_iter if global_iter is None else global_iter
 
-        # SVRG anchor: the epoch's start point and the full problem's raw
-        # saddle map there (one exact pass per epoch).
-        anchor = (state, raw_saddle(state)) if (oracle is not None and svrg) else None
+        def _to_state(x, y):
+            return SaddleState(primal=x, dual_ineq=y[m_eq:], dual_eq=y[:m_eq])
 
-        # --- Adaptive extragradient step (Malitsky-Tam line search) ---
-        # Mirrors the linear solver's adaptive extragradient path. Each
-        # iteration takes a raw look-ahead + corrector at base step eta,
-        # estimates the local Lipschitz constant from the two gradient
-        # evaluations, and shrinks eta below eta_bar = (1/sqrt2)/L_hat if the
-        # trial overshot. No optimiser learning rate is consumed here — eta
-        # is the only step control.
+        def _grad_dual_y(primal, ctx=None):
+            if ctx is not None:
+                res_ineq, res_eq = constraints(primal, ctx)
+                return jnp.concatenate([-res_eq, -res_ineq])
+            if stacked_fn is not None:
+                return -stacked_fn(primal)
+            return jnp.concatenate([-cp.constraints_eq(primal), -cp.constraints_ineq(primal)])
+
+        def _grad_primal_y(x, y, ctx=None):
+            if ctx is not None:
+                return raw_saddle(_to_state(x, y), ctx).primal
+            if grad_primal_fn is not None:
+                return grad_primal_fn(x, y)
+            one = jnp.ones((), x.dtype)
+            if stacked_fn is not None:
+                _, vjp_fn = jax.vjp(lambda p: (cp.objective(p), stacked_fn(p)), x)
+                (primal_grad,) = vjp_fn((one, y))
+                return primal_grad
+            _, vjp_fn = jax.vjp(lagrangian_map, x)
+            (primal_grad,) = vjp_fn((one, y[m_eq:], y[:m_eq]))
+            return primal_grad
+
+        def _grad_xy(x, y, ctx=None):
+            if ctx is not None:
+                raw = raw_saddle(_to_state(x, y), ctx)
+                return raw.primal, jnp.concatenate([-raw.dual_eq, -raw.dual_ineq])
+            one = jnp.ones((), x.dtype)
+            if stacked_fn is not None:
+                (_, res), vjp_fn = jax.vjp(lambda p: (cp.objective(p), stacked_fn(p)), x)
+                (primal_grad,) = vjp_fn((one, y))
+                return primal_grad, -res
+            raw = raw_saddle(_to_state(x, y), None)
+            return raw.primal, jnp.concatenate([-raw.dual_eq, -raw.dual_ineq])
+
+        # SVRG anchor: reuse end-of-epoch full VJP when available, else compute once.
+        if oracle is not None and svrg:
+            if svrg_anchor is not None:
+                anchor_F0, anchor_valid0 = svrg_anchor
+                F_anchor = jax.lax.cond(
+                    anchor_valid0, lambda s: anchor_F0, raw_saddle, state
+                )
+            else:
+                F_anchor = raw_saddle(state)
+            anchor = (state, F_anchor)
+        else:
+            anchor = None
+
+        scan_xs = jnp.arange(max_iter, dtype=start_iter.dtype) if oracle is not None else None
+
         if adaptive_step:
             _MT = 1.0 / jnp.sqrt(2.0)
 
-            # Local Lipschitz estimates are taken in the k-weighted geometry
-            # the steps live in (tau = eta/k, sigma = eta*k): displacements
-            # in the M-norm k‖dx‖² + ‖dy‖²/k, operator differences in the
-            # dual M⁻¹-norm ‖dg_x‖²/k + k‖dg_y‖².
-            # Under diag_adapt the weights become per-coordinate:
-            # T = (eta/k) diag(t), Σ = eta k diag(s).
-            def _znorm2(p, de, di, k):
-                if diag_on:
-                    return k * _dot(p, p / t) + (1.0 / k) * (
-                        _dot(de, de / s_eq) + _dot(di, di / s_ineq)
-                    )
-                return k * _dot(p, p) + (1.0 / k) * (
-                    _dot(de, de) + _dot(di, di)
-                )
-
-            def _gnorm2(p, de, di, k):
-                if diag_on:
-                    return (1.0 / k) * _dot(p, p * t) + k * (
-                        _dot(de, de * s_eq) + _dot(di, di * s_ineq)
-                    )
-                return (1.0 / k) * _dot(p, p) + k * (
-                    _dot(de, de) + _dot(di, di)
-                )
-
             def _advance_eta(eta_bar, eta0, ip1):
-                # Advance eta for the next iterate (growth allowed once the
-                # step is accepted). When eta_bar is +inf the step did not
-                # move: hold eta rather than letting growth run to NaN.
                 eta_next = jnp.minimum(
                     (1.0 - ip1 ** (-0.3)) * eta_bar,
                     (1.0 + ip1 ** (-0.6)) * eta0,
@@ -581,301 +631,557 @@ def _make_epoch_fn(
                 eta_next = jnp.where(jnp.isfinite(eta_next), eta_next, eta0)
                 return jnp.maximum(eta_next, 1e-12)
 
-            def _line_search(trial, eta, ip1, keep):
-                # Branch-free line search: one trial per iteration. If it
-                # overshot its admissible bound (eta > eta_bar), the trial
-                # is discarded — the outputs fall back to `keep` (the
-                # unchanged iterate) — and eta shrinks to just under
-                # eta_bar, so the next iteration retries from the same point.
-                # A retry loop (lax.while_loop) would force a device->host
-                # sync on its predicate every iteration, which dominates the
-                # per-iteration cost on GPU for cheap problems (~8x/epoch on
-                # isotonic n=10k); a rejection here only costs one iteration.
-                out, eta_bar = trial(eta)
-                accept = eta <= eta_bar
-                out = jax.tree.map(lambda a, b: jnp.where(accept, a, b), out, keep)
-                eta_next = jnp.where(
-                    accept,
-                    _advance_eta(eta_bar, eta, ip1),
-                    jnp.maximum(
-                        jnp.minimum((1.0 - ip1 ** (-0.3)) * eta_bar, eta), 1e-12
-                    ),
-                )
-                return out, eta_next, accept
+            def _shrink_eta(eta_bar, eta0, ip1):
+                eta_s = jnp.minimum((1.0 - ip1 ** (-0.3)) * eta_bar, eta0)
+                eta_s = jnp.where(jnp.isfinite(eta_s), eta_s, eta0)
+                return jnp.maximum(eta_s, 1e-12)
 
-            def _accumulate(i, new_state, average_state, total_weight, accept):
-                # Rejected trials leave the iterate unchanged and carry zero
-                # averaging weight.
+            # --- Adaptive-Lipschitz FISTA with O'Donoghue-Candes restart (m == 0) ---
+            if update_mode == "fista":
+                inner0, (k0, eta0, y_mom0, x_prev0, y_prev0, g_prev0, t_mom0, valid0) = opt_state
+                grad_obj = jax.grad(cp.objective)
+                if diag_on:
+                    t_diag = diag[0]
+                    inv_t = 1.0 / t_diag
+                    H_x0, H_y0 = accum
+                else:
+                    t_diag = inv_t = H_x0 = H_y0 = None
                 if average:
-                    w = jnp.where(accept, weight_function(i), 0.0)
-                    total_weight = total_weight + w
-                    frac = jnp.where(total_weight > 0, w / total_weight, 0.0)
-                    average_state = optax.incremental_update(
-                        new_state, average_state, frac
-                    )
-                return average_state, total_weight
+                    avg_x0 = average_state.primal
+                    sum_x0 = total_weight * avg_x0
+                else:
+                    avg_x0 = sum_x0 = None
 
-            if update_mode in _LAGGED_MODES:
-                # --- Adaptive nonlinear PDHG (cuPDLP-style, as in jl.solve) ---
-                #   x+ = P(x - tau ∇ₓL(x, y))
-                #   y+ = P(y + sigma (c(x+) + theta (c(x+) - c(x))))
-                # With theta = 1 ("pdhg") the dual reads the constraint values
-                # extrapolated in c-space, which is the LP solver's A @ x_bar
-                # when c is affine. With theta = 0 ("alternating") it reads
-                # c(x+): alternating GDA, as the LP solver's "alternating". One VJP
-                # (whose forward pass yields c(x)) plus one constraint-only
-                # forward per iteration, versus two VJPs for extragradient.
-                #
-                # The local Lipschitz estimate of the whole saddle operator
-                # F = (∇ₓL, -c) needs F(z+), which only the next iteration's VJP
-                # produces, so each step is validated one iteration late: if
-                # eta_prev · L_hat > _PDHG_RHO the previous step is rolled back
-                # (to the carried z_prev, whose F is carried too) and retried
-                # with a shrunk eta. Averaging lags by one step accordingly: an
-                # iterate joins the average once it has been validated.
-                _PDHG_RHO = 1.0
-
-                inner0, (k0, eta0, z_prev0, F_prev0, valid0) = opt_state
-
-                def step(carry, _):
+                def fista_step(carry, _):
                     (
-                        i,
-                        state,
-                        average_state,
+                        local_i,
+                        global_i,
+                        x,
+                        y_mom,
+                        t_mom,
                         eta,
-                        z_prev,
-                        F_prev,
+                        x_prev,
+                        y_prev,
+                        g_prev,
                         valid,
-                        total_weight,
-                    ) = carry[:8]
-                    ip1 = jnp.asarray(i + 1, eta.dtype)
-                    k = k0
-                    ctx, factor = make_ctx(stoch, i, anchor)
-                    F = grad(state, ctx)
-                    if ctx is not None:
-                        # The carried F_prev was drawn on the previous
-                        # sample: re-evaluate it on this one, so that L_hat
-                        # measures a single sampled operator.
-                        F_prev = grad(z_prev, ctx)
-
-                    # Validate the step z_prev -> state, taken at step eta.
-                    dg2 = _gnorm2(
-                        F.primal - F_prev.primal,
-                        F.dual_eq - F_prev.dual_eq,
-                        F.dual_ineq - F_prev.dual_ineq,
-                        k,
-                    )
-                    dz2 = _znorm2(
-                        state.primal - z_prev.primal,
-                        state.dual_eq - z_prev.dual_eq,
-                        state.dual_ineq - z_prev.dual_ineq,
-                        k,
-                    )
-                    eta_bar = jnp.where(
-                        dg2 > 0.0, _PDHG_RHO * jnp.sqrt(dz2 / dg2), jnp.inf
-                    )
+                        sum_x,
+                        tw,
+                        H_x,
+                    ) = carry
+                    g = grad_obj(y_mom)
+                    dy = y_mom - y_prev
+                    dg = g - g_prev
+                    dy2 = dy * dy
+                    dg2_v = dg * dg
+                    if diag_on:
+                        dz2 = _dot(dy2, inv_t)
+                        dg2 = _dot(dg2_v, t_diag)
+                    else:
+                        dz2 = jnp.sum(dy2.astype(_wide(dy2.dtype)))
+                        dg2 = jnp.sum(dg2_v.astype(_wide(dg2_v.dtype)))
+                    eta_bar = jnp.where(dg2 > 0.0, jnp.sqrt(dz2 / dg2), jnp.inf)
                     accept = (eta <= eta_bar) | ~valid
+                    g_ip1 = jnp.asarray(global_i + 1, eta.dtype)
                     eta_use = jnp.where(
                         valid,
                         jnp.where(
                             accept,
-                            _advance_eta(eta_bar, eta, ip1),
-                            jnp.maximum(
-                                jnp.minimum((1.0 - ip1 ** (-0.3)) * eta_bar, eta),
-                                1e-12,
-                            ),
+                            _advance_eta(eta_bar, eta, g_ip1),
+                            _shrink_eta(eta_bar, eta, g_ip1),
                         ),
                         eta,
                     )
-                    # A validated step joins the average (the very first
-                    # iterate of an epoch after a reset has no step behind it,
-                    # and was averaged by the caller as the restart point).
-                    average_state, total_weight = _accumulate(
-                        i, state, average_state, total_weight, accept & valid
-                    )
-                    base, F_base = jax.tree.map(
-                        lambda a, b: jnp.where(accept, a, b),
-                        (state, F),
-                        (z_prev, F_prev),
-                    )
+                    acc_valid = accept & valid
+                    if average:
+                        w_raw = eta if weight_function is None else weight_function(local_i)
+                        w = jnp.where(acc_valid, w_raw, 0.0)
+                        tw = tw + w
+                        sum_x = sum_x + w * x
+                    if diag_on:
+                        dx_acc = x - x_prev
+                        inv_eta2 = jnp.where(acc_valid, 1.0 / (eta * eta), 0.0)
+                        H_x = H_x + inv_eta2 * (dx_acc * dx_acc)
 
-                    tau = eta_use / k
-                    sigma_eq = sigma_ineq = eta_use * k
-                    if diag_on:
-                        tau = tau * t
-                        sigma_eq, sigma_ineq = sigma_eq * s_eq, sigma_ineq * s_ineq
-                    x_new = projection_primal(base.primal - tau * F_base.primal)
-                    gd_ineq, gd_eq = grad_dual_only(
-                        SaddleState(
-                            primal=x_new,
-                            dual_ineq=base.dual_ineq,
-                            dual_eq=base.dual_eq,
-                        ),
-                        ctx,
+                    x_base = jnp.where(accept, x, x_prev)
+                    y_base = jnp.where(accept, y_mom, y_prev)
+                    g_base = jnp.where(accept, g, g_prev)
+                    t_base = jnp.where(accept, t_mom, jnp.asarray(1.0, t_mom.dtype))
+
+                    tau = eta_use * t_diag if diag_on else eta_use
+                    x_new = projection_primal(y_base - tau * g_base)
+                    restart_mom = _dot(y_base - x_new, x_new - x_base) > 0.0
+                    one_t = jnp.asarray(1.0, t_mom.dtype)
+                    t_next = jnp.where(
+                        restart_mom,
+                        one_t,
+                        0.5 * (one_t + jnp.sqrt(one_t + 4.0 * t_base * t_base)),
                     )
-                    if update_mode == "pdhg":
-                        gd_ineq = 2.0 * gd_ineq - F_base.dual_ineq
-                        gd_eq = 2.0 * gd_eq - F_base.dual_eq
-                    dual_ineq = projection_non_negative(
-                        base.dual_ineq - sigma_ineq * gd_ineq
-                    )
-                    dual_eq = base.dual_eq - sigma_eq * gd_eq
-                    cand = damp(
-                        SaddleState(primal=x_new, dual_ineq=dual_ineq, dual_eq=dual_eq),
-                        base,
-                        factor,
-                    )
-                    out = (
-                        i + 1,
-                        cand,
-                        average_state,
+                    beta = jnp.where(restart_mom, jnp.asarray(0.0, t_mom.dtype), (t_base - one_t) / t_next)
+                    y_next = projection_primal(x_new + beta * (x_new - x_base))
+
+                    inc = accept.astype(local_i.dtype)
+                    return (
+                        local_i + inc,
+                        global_i + inc,
+                        x_new,
+                        y_next,
+                        t_next,
                         eta_use,
-                        base,
-                        F_base,
+                        x_base,
+                        y_base,
+                        g_base,
                         jnp.asarray(True),
-                        total_weight,
+                        sum_x,
+                        tw,
+                        H_x,
+                    ), None
+
+                init_f = (
+                    start_iter,
+                    global_start,
+                    state.primal,
+                    y_mom0,
+                    t_mom0,
+                    eta0,
+                    x_prev0,
+                    y_prev0,
+                    g_prev0,
+                    valid0,
+                    sum_x0,
+                    total_weight,
+                    H_x0,
+                )
+                out_f, _ = jax.lax.scan(fista_step, init_f, None, length=max_iter)
+                (
+                    i_end,
+                    _,
+                    x_end,
+                    y_mom_end,
+                    t_mom_end,
+                    eta_end,
+                    x_prev_end,
+                    y_prev_end,
+                    g_prev_end,
+                    valid_end,
+                    sum_x_end,
+                    tw_end,
+                    H_x_end,
+                ) = out_f
+                state_out = SaddleState(x_end, state.dual_ineq, state.dual_eq)
+                if average:
+                    has_w = tw_end > 0.0
+                    inv_w = jnp.where(has_w, 1.0 / jnp.where(has_w, tw_end, 1.0), 0.0)
+                    avg_out = SaddleState(
+                        jnp.where(has_w, sum_x_end * inv_w, avg_x0),
+                        average_state.dual_ineq,
+                        average_state.dual_eq,
                     )
+                else:
+                    avg_out = average_state
+                opt_out = (
+                    inner0,
+                    (k0, eta_end, y_mom_end, x_prev_end, y_prev_end, g_prev_end, t_mom_end, valid_end),
+                )
+                res = (i_end, state_out, avg_out, opt_out, tw_end)
+                return res + ((H_x_end, H_y0),) if diag_on else res
+
+            # Common setup for dual-bearing adaptive modes (alternating, pdhg, halpern, extragradient)
+            y0 = _dual_stack(state)
+            y_lb = jnp.concatenate(
+                [
+                    jnp.full(m_eq, -jnp.inf, dtype=y0.dtype),
+                    jnp.zeros(m_ineq, dtype=y0.dtype),
+                ]
+            )
+            if average:
+                avg_x0 = average_state.primal
+                avg_y0 = _dual_stack(average_state)
+                sum_x0 = total_weight * avg_x0
+                sum_y0 = total_weight * avg_y0
+            else:
+                avg_x0 = avg_y0 = sum_x0 = sum_y0 = None
+
+            if update_mode in _LAGGED_MODES:
+                # --- Adaptive nonlinear PDHG / alternating / Halpern PDHG ---
+                _PDHG_RHO = 1.0
+                is_halpern = update_mode == "halpern"
+                if is_halpern:
+                    inner0, (k0, eta0, z_prev0, F_prev0, valid0, anchor0, z_dyn0) = opt_state
+                    anchor_x = anchor0.primal
+                    anchor_y = _dual_stack(anchor0)
+                    x0_dyn = z_dyn0.primal
+                    y0_dyn = _dual_stack(z_dyn0)
+                    hx0 = state.primal
+                    hy0 = y0
+                else:
+                    inner0, (k0, eta0, z_prev0, F_prev0, valid0) = opt_state
+                    anchor_x = anchor_y = None
+                    x0_dyn = state.primal
+                    y0_dyn = y0
+                    hx0 = hy0 = None
+
+                inv_k = 1.0 / k0
+                if diag_on:
+                    t, s = diag
+                    t_over_k = t * inv_k
+                    s_times_k = s * k0
+                    k_inv_t = k0 / t
+                    inv_k_inv_s = inv_k / s
+                    H_x0, H_y0 = accum
+                else:
+                    t_over_k = s_times_k = k_inv_t = inv_k_inv_s = H_x0 = H_y0 = None
+
+                z_prev_x0 = z_prev0.primal
+                z_prev_y0 = _dual_stack(z_prev0)
+                F_prev_x0 = F_prev0.primal
+                F_prev_y0 = _dual_stack(F_prev0)
+                # In deterministic alternating/pdhg, cand_x == x_new so the
+                # dual gradient computed at the end of step k is exact at the
+                # start of step k+1; carrying it lets XLA DCE drop A @ x from
+                # the primal VJP for linear constraints.
+                cache_gd = (oracle is None) and (not is_halpern)
+                gd_y0 = _grad_dual_y(state.primal) if cache_gd else None
+
+                def step(carry, step_idx):
+                    (
+                        local_i,
+                        global_i,
+                        x,
+                        y,
+                        hx,
+                        hy,
+                        eta,
+                        z_prev_x,
+                        z_prev_y,
+                        F_prev_x,
+                        F_prev_y,
+                        valid,
+                        gd_y,
+                        sum_x,
+                        sum_y,
+                        tw,
+                        H_x,
+                        H_y,
+                    ) = carry
+                    sample_i = start_iter + step_idx if oracle is not None else local_i
+                    ctx, factor = make_ctx(stoch, sample_i, anchor)
+                    if cache_gd:
+                        F_x = _grad_primal_y(x, y)
+                        F_y = gd_y
+                    else:
+                        F_x, F_y = _grad_xy(x, y, ctx)
+                        if ctx is not None:
+                            F_prev_x, F_prev_y = _grad_xy(z_prev_x, z_prev_y, ctx)
+
+                    dx = x - z_prev_x
+                    dy = y - z_prev_y
+                    dx2 = dx * dx
+                    dy2 = dy * dy
+                    dg_x = F_x - F_prev_x
+                    dg_y = F_y - F_prev_y
+                    dg_x2 = dg_x * dg_x
+                    dg_y2 = dg_y * dg_y
                     if diag_on:
-                        # Squared movement of the step validated here,
-                        # z_prev -> state, normalised by the eta it ran at
-                        # (zero when it was rolled back).
-                        H_x, H_y = carry[8]
-                        w = jnp.where(accept & valid, 1.0 / eta, 0.0)
-                        dx = (state.primal - z_prev.primal) * w
-                        dy = (
-                            jnp.concatenate(
-                                [
-                                    state.dual_eq - z_prev.dual_eq,
-                                    state.dual_ineq - z_prev.dual_ineq,
-                                ]
-                            )
-                            * w
+                        dz2 = _dot(dx2, k_inv_t) + _dot(dy2, inv_k_inv_s)
+                        dg2 = _dot(dg_x2, t_over_k) + _dot(dg_y2, s_times_k)
+                    else:
+                        dz2 = k0 * jnp.sum(dx2.astype(_wide(dx2.dtype))) + inv_k * jnp.sum(
+                            dy2.astype(_wide(dy2.dtype))
                         )
-                        out = out + ((H_x + dx * dx, H_y + dy * dy),)
-                    return out, None
+                        dg2 = inv_k * jnp.sum(dg_x2.astype(_wide(dg_x2.dtype))) + k0 * jnp.sum(
+                            dg_y2.astype(_wide(dg_y2.dtype))
+                        )
+
+                    eta_bar = jnp.where(
+                        dg2 > 0.0, _PDHG_RHO * jnp.sqrt(dz2 / dg2), jnp.inf
+                    )
+                    accept = (eta <= eta_bar) | ~valid
+                    g_ip1 = jnp.asarray(global_i + 1, eta.dtype)
+                    eta_use = jnp.where(
+                        valid,
+                        jnp.where(
+                            accept,
+                            _advance_eta(eta_bar, eta, g_ip1),
+                            _shrink_eta(eta_bar, eta, g_ip1),
+                        ),
+                        eta,
+                    )
+                    acc_valid = accept & valid
+                    if average:
+                        w_raw = eta if weight_function is None else weight_function(local_i)
+                        w = jnp.where(acc_valid, w_raw, 0.0)
+                        tw = tw + w
+                        ax_src = hx if is_halpern else x
+                        ay_src = hy if is_halpern else y
+                        sum_x = sum_x + w * ax_src
+                        sum_y = sum_y + w * ay_src
+                    if diag_on:
+                        inv_eta2 = jnp.where(acc_valid, 1.0 / (eta * eta), 0.0)
+                        H_x = H_x + inv_eta2 * dx2
+                        H_y = H_y + inv_eta2 * dy2
+
+                    base_x = jnp.where(accept, x, z_prev_x)
+                    base_y = jnp.where(accept, y, z_prev_y)
+                    F_base_x = jnp.where(accept, F_x, F_prev_x)
+                    F_base_y = jnp.where(accept, F_y, F_prev_y)
+
+                    tau = eta_use * t_over_k if diag_on else eta_use * inv_k
+                    sigma = eta_use * s_times_k if diag_on else eta_use * k0
+                    x_new = projection_primal(base_x - tau * F_base_x)
+                    gd_new_y = _grad_dual_y(x_new, ctx)
+                    gd_use = (
+                        2.0 * gd_new_y - F_base_y
+                        if update_mode in ("pdhg", "halpern")
+                        else gd_new_y
+                    )
+                    y_new = jnp.maximum(base_y - sigma * gd_use, y_lb)
+
+                    if is_halpern:
+                        # Feasible Halpern PDHG: dynamic iterate z blends anchor
+                        # with T(z) (staying inside the box), while reported /
+                        # averaged iterate tracks the feasible operator output T(z).
+                        lam = 1.0 / (jnp.asarray(local_i, eta.dtype) + 1.0)
+                        one_m_lam = 1.0 - lam
+                        cand_x = lam * anchor_x + one_m_lam * x_new
+                        cand_y = lam * anchor_y + one_m_lam * y_new
+                        hx_next = x_new
+                        hy_next = y_new
+                    else:
+                        cand_x, cand_y = x_new, y_new
+                        hx_next = hy_next = None
+
+                    if factor is not None:
+                        fx = jnp.asarray(factor, cand_x.dtype)
+                        fy = jnp.asarray(factor, cand_y.dtype)
+                        cand_x = base_x + fx * (cand_x - base_x)
+                        cand_y = base_y + fy * (cand_y - base_y)
+                        if is_halpern:
+                            hx_next = base_x + fx * (hx_next - base_x)
+                            hy_next = base_y + fy * (hy_next - base_y)
+
+                    inc = accept.astype(local_i.dtype)
+                    return (
+                        local_i + inc,
+                        global_i + inc,
+                        cand_x,
+                        cand_y,
+                        hx_next,
+                        hy_next,
+                        eta_use,
+                        base_x,
+                        base_y,
+                        F_base_x,
+                        F_base_y,
+                        jnp.asarray(True),
+                        gd_new_y if cache_gd else None,
+                        sum_x,
+                        sum_y,
+                        tw,
+                        H_x,
+                        H_y,
+                    ), None
 
                 init = (
                     start_iter,
-                    state,
-                    average_state,
+                    global_start,
+                    x0_dyn,
+                    y0_dyn,
+                    hx0,
+                    hy0,
                     eta0,
-                    z_prev0,
-                    F_prev0,
+                    z_prev_x0,
+                    z_prev_y0,
+                    F_prev_x0,
+                    F_prev_y0,
                     valid0,
+                    gd_y0,
+                    sum_x0,
+                    sum_y0,
                     total_weight,
+                    H_x0,
+                    H_y0,
                 )
-                if diag_on:
-                    init = init + (accum,)
-                out, _ = jax.lax.scan(step, init, None, length=max_iter)
+                out, _ = jax.lax.scan(step, init, scan_xs, length=max_iter)
                 (
-                    i,
-                    state,
-                    average_state,
-                    eta,
-                    z_prev,
-                    F_prev,
-                    valid,
-                    total_weight,
-                ) = out[:8]
-                opt_state = (inner0, (k0, eta, z_prev, F_prev, valid))
-                return (i, state, average_state, opt_state, total_weight) + out[8:]
-
-            def _trial(eta, state, k, g, ctx):
-                tau = eta / k
-                sigma_eq = sigma_ineq = eta * k
-                if diag_on:
-                    tau = tau * t
-                    sigma_eq, sigma_ineq = sigma_eq * s_eq, sigma_ineq * s_ineq
-                xh = projection_primal(state.primal - tau * g.primal)
-                yh_ineq = projection_non_negative(
-                    state.dual_ineq - sigma_ineq * g.dual_ineq
-                )
-                yh_eq = state.dual_eq - sigma_eq * g.dual_eq
-                state_half = SaddleState(primal=xh, dual_ineq=yh_ineq, dual_eq=yh_eq)
-                g_half = grad(state_half, ctx)
-                # Corrector from the ORIGINAL state using the look-ahead grad.
-                x_new = projection_primal(state.primal - tau * g_half.primal)
-                dual_ineq = projection_non_negative(
-                    state.dual_ineq - sigma_ineq * g_half.dual_ineq
-                )
-                dual_eq = state.dual_eq - sigma_eq * g_half.dual_eq
-                cand = SaddleState(primal=x_new, dual_ineq=dual_ineq, dual_eq=dual_eq)
-
-                # Local Lipschitz estimate, measured on the look-ahead
-                # displacement.
-                dg2 = _gnorm2(
-                    g_half.primal - g.primal,
-                    g_half.dual_eq - g.dual_eq,
-                    g_half.dual_ineq - g.dual_ineq,
-                    k,
-                )
-                dz2 = _znorm2(
-                    xh - state.primal,
-                    yh_eq - state.dual_eq,
-                    yh_ineq - state.dual_ineq,
-                    k,
-                )
-                eta_bar = jnp.where(dg2 > 0.0, _MT * jnp.sqrt(dz2 / dg2), jnp.inf)
-                return cand, eta_bar
-
-            def step(carry, _):
-                i, state, average_state, opt_state, total_weight = carry[:5]
-                opt_state, k, eta = unpack_k(opt_state)
-                ip1 = jnp.asarray(i + 1, eta.dtype)
-                ctx, factor = make_ctx(stoch, i, anchor)
-
-                g = grad(state, ctx)
-                new_state, eta_next, accept = _line_search(
-                    lambda eta_t: _trial(eta_t, state, k, g, ctx), eta, ip1, state
-                )
-                new_state = damp(new_state, state, factor)
-                opt_state = pack_k(opt_state, k, eta_next)
-                average_state, total_weight = _accumulate(
-                    i, new_state, average_state, total_weight, accept
-                )
-                out = (i + 1, new_state, average_state, opt_state, total_weight)
-
-                if diag_on:
-                    # Squared movement of the accepted step (zero when the
-                    # line search rejected it), normalised by the eta it ran at.
-                    H_x, H_y = carry[5]
-                    inv_eta = 1.0 / eta
-                    dx = (new_state.primal - state.primal) * inv_eta
-                    dy = (
-                        jnp.concatenate(
-                            [
-                                new_state.dual_eq - state.dual_eq,
-                                new_state.dual_ineq - state.dual_ineq,
-                            ]
-                        )
-                        * inv_eta
+                    i_end,
+                    _,
+                    x_end,
+                    y_end,
+                    hx_end,
+                    hy_end,
+                    eta_end,
+                    z_prev_x_end,
+                    z_prev_y_end,
+                    F_prev_x_end,
+                    F_prev_y_end,
+                    valid_end,
+                    _,
+                    sum_x_end,
+                    sum_y_end,
+                    tw_end,
+                    H_x_end,
+                    H_y_end,
+                ) = out
+                state_out = _to_state(hx_end, hy_end) if is_halpern else _to_state(x_end, y_end)
+                if average:
+                    has_w = tw_end > 0.0
+                    inv_w = jnp.where(has_w, 1.0 / jnp.where(has_w, tw_end, 1.0), 0.0)
+                    avg_out = _to_state(
+                        jnp.where(has_w, sum_x_end * inv_w, avg_x0),
+                        jnp.where(has_w, sum_y_end * inv_w, avg_y0),
                     )
-                    out = out + ((H_x + dx * dx, H_y + dy * dy),)
-                return out, None
+                else:
+                    avg_out = average_state
+                z_prev_out = _to_state(z_prev_x_end, z_prev_y_end)
+                F_prev_out = _to_state(F_prev_x_end, F_prev_y_end)
+                if is_halpern:
+                    z_dyn_out = _to_state(x_end, y_end)
+                    opt_out = (
+                        inner0,
+                        (k0, eta_end, z_prev_out, F_prev_out, valid_end, anchor0, z_dyn_out),
+                    )
+                else:
+                    opt_out = (inner0, (k0, eta_end, z_prev_out, F_prev_out, valid_end))
+                res = (i_end, state_out, avg_out, opt_out, tw_end)
+                return res + ((H_x_end, H_y_end),) if diag_on else res
 
-            init = (start_iter, state, average_state, opt_state, total_weight)
+            # --- Adaptive extragradient (Malitsky-Tam line search) ---
+            inner0, (k0, eta0) = opt_state
+            inv_k = 1.0 / k0
             if diag_on:
-                init = init + (accum,)
-            out, _ = jax.lax.scan(step, init, None, length=max_iter)
-            return out
+                t, s = diag
+                t_over_k = t * inv_k
+                s_times_k = s * k0
+                k_inv_t = k0 / t
+                inv_k_inv_s = inv_k / s
+                H_x0, H_y0 = accum
+            else:
+                t_over_k = s_times_k = k_inv_t = inv_k_inv_s = H_x0 = H_y0 = None
 
-        def step(carry, _):
+            def eg_step(carry, step_idx):
+                local_i, global_i, x, y, eta, sum_x, sum_y, tw, H_x, H_y = carry
+                sample_i = start_iter + step_idx if oracle is not None else local_i
+                ctx, factor = make_ctx(stoch, sample_i, anchor)
+
+                gx, gy = _grad_xy(x, y, ctx)
+                tau = eta * t_over_k if diag_on else eta * inv_k
+                sigma = eta * s_times_k if diag_on else eta * k0
+                xh = projection_primal(x - tau * gx)
+                yh = jnp.maximum(y - sigma * gy, y_lb)
+                gxh, gyh = _grad_xy(xh, yh, ctx)
+
+                x_cand = projection_primal(x - tau * gxh)
+                y_cand = jnp.maximum(y - sigma * gyh, y_lb)
+
+                dxh = xh - x
+                dyh = yh - y
+                dgx = gxh - gx
+                dgy = gyh - gy
+                dxh2 = dxh * dxh
+                dyh2 = dyh * dyh
+                dgx2 = dgx * dgx
+                dgy2 = dgy * dgy
+                if diag_on:
+                    dz2 = _dot(dxh2, k_inv_t) + _dot(dyh2, inv_k_inv_s)
+                    dg2 = _dot(dgx2, t_over_k) + _dot(dgy2, s_times_k)
+                else:
+                    dz2 = k0 * jnp.sum(dxh2.astype(_wide(dxh2.dtype))) + inv_k * jnp.sum(
+                        dyh2.astype(_wide(dyh2.dtype))
+                    )
+                    dg2 = inv_k * jnp.sum(dgx2.astype(_wide(dgx2.dtype))) + k0 * jnp.sum(
+                        dgy2.astype(_wide(dgy2.dtype))
+                    )
+                eta_bar = jnp.where(dg2 > 0.0, _MT * jnp.sqrt(dz2 / dg2), jnp.inf)
+                accept = eta <= eta_bar
+                g_ip1 = jnp.asarray(global_i + 1, eta.dtype)
+                eta_next = jnp.where(
+                    accept,
+                    _advance_eta(eta_bar, eta, g_ip1),
+                    _shrink_eta(eta_bar, eta, g_ip1),
+                )
+                x_new = jnp.where(accept, x_cand, x)
+                y_new = jnp.where(accept, y_cand, y)
+                if factor is not None:
+                    fx = jnp.asarray(factor, x_new.dtype)
+                    fy = jnp.asarray(factor, y_new.dtype)
+                    x_new = x + fx * (x_new - x)
+                    y_new = y + fy * (y_new - y)
+
+                if average:
+                    w_raw = eta if weight_function is None else weight_function(local_i)
+                    w = jnp.where(accept, w_raw, 0.0)
+                    tw = tw + w
+                    sum_x = sum_x + w * x_new
+                    sum_y = sum_y + w * y_new
+                if diag_on:
+                    inv_eta2 = jnp.where(accept, 1.0 / (eta * eta), 0.0)
+                    dx = x_new - x
+                    dy = y_new - y
+                    H_x = H_x + inv_eta2 * (dx * dx)
+                    H_y = H_y + inv_eta2 * (dy * dy)
+
+                inc = accept.astype(local_i.dtype)
+                return (
+                    local_i + inc,
+                    global_i + inc,
+                    x_new,
+                    y_new,
+                    eta_next,
+                    sum_x,
+                    sum_y,
+                    tw,
+                    H_x,
+                    H_y,
+                ), None
+
+            init_eg = (
+                start_iter,
+                global_start,
+                state.primal,
+                y0,
+                eta0,
+                sum_x0,
+                sum_y0,
+                total_weight,
+                H_x0,
+                H_y0,
+            )
+            out_eg, _ = jax.lax.scan(eg_step, init_eg, scan_xs, length=max_iter)
+            i_end, _, x_end, y_end, eta_end, sum_x_end, sum_y_end, tw_end, H_x_end, H_y_end = out_eg
+            state_out = _to_state(x_end, y_end)
+            if average:
+                has_w = tw_end > 0.0
+                inv_w = jnp.where(has_w, 1.0 / jnp.where(has_w, tw_end, 1.0), 0.0)
+                avg_out = _to_state(
+                    jnp.where(has_w, sum_x_end * inv_w, avg_x0),
+                    jnp.where(has_w, sum_y_end * inv_w, avg_y0),
+                )
+            else:
+                avg_out = average_state
+            opt_out = (inner0, (k0, eta_end))
+            res = (i_end, state_out, avg_out, opt_out, tw_end)
+            return res + ((H_x_end, H_y_end),) if diag_on else res
+
+        # --- Fixed-step alternating / extragradient (with Optax optimiser) ---
+        if average:
+            sum_state0 = jax.tree.map(lambda a: total_weight * a, average_state)
+        else:
+            sum_state0 = None
+
+        def step(carry, step_idx):
             (
                 i,
                 state,
-                average_state,
+                sum_state,
                 opt_state,
                 total_weight,
             ) = carry
 
             opt_state, k = unpack_k(opt_state)
-            ctx, factor = make_ctx(stoch, i, anchor)
+            sample_i = start_iter + step_idx if oracle is not None else i
+            ctx, factor = make_ctx(stoch, sample_i, anchor)
 
             if update_mode == "alternating":
-                # Only the primal half of the start gradient and the dual
-                # half of the post-primal gradient are ever consumed, so
-                # compute just those: a VJP+obj-grad for the primal, and a
-                # plain residual eval for the dual (no VJP, no obj grad).
                 grad_primal_start = decay_grad(grad_primal_only(state, ctx), factor)
                 if k_scaling:
                     grad_primal_start = grad_primal_start / k
@@ -920,10 +1226,7 @@ def _make_epoch_fn(
                     dual_eq=state.dual_eq,
                 )
             else:
-                # extragradient
-                # --- Look-ahead gradient ---
                 g = grad(state, ctx)
-
                 scaled_g = scale_by_k(g, k) if k_scaling else g
                 la_updates, _ = opt_update(scaled_g, opt_state, state)
                 state_half = optax.apply_updates(state, la_updates)
@@ -933,7 +1236,6 @@ def _make_epoch_fn(
                     dual_eq=state_half.dual_eq,
                 )
 
-                # Corrector: gradient at look-ahead point, applied from original state
                 g_half = decay_grad(grad(state_half, ctx), factor)
                 scaled_g_half = scale_by_k(g_half, k) if k_scaling else g_half
                 corr_updates, opt_state = opt_update(scaled_g_half, opt_state, state)
@@ -946,32 +1248,31 @@ def _make_epoch_fn(
 
             opt_state = pack_k(opt_state, k)
 
-            # `average` is a Python-static bool, so branch on it at trace
-            # time rather than threading a per-step lax.cond (which would
-            # force XLA to evaluate the predicate and the running-mean AXPY
-            # every iteration even when averaging is off — the same class of
-            # issue fixed at the epoch level for the metrics path).
             if average:
-                w = weight_function(i)
+                w = 1.0 if weight_function is None else weight_function(i)
                 total_weight = total_weight + w
-                average_state = optax.incremental_update(
-                    state, average_state, w / total_weight
-                )
+                sum_state = jax.tree.map(lambda s, x: s + w * x, sum_state, state)
 
             return (
                 i + 1,
                 state,
-                average_state,
+                sum_state,
                 opt_state,
                 total_weight,
             ), None
 
-        (i, state, average_state, opt_state, total_weight), _ = jax.lax.scan(
+        (i, state, sum_state, opt_state, total_weight), _ = jax.lax.scan(
             step,
-            (start_iter, state, average_state, opt_state, total_weight),
-            None,
+            (start_iter, state, sum_state0, opt_state, total_weight),
+            scan_xs,
             length=max_iter,
         )
+        if average:
+            has_w = total_weight > 0.0
+            inv_w = jnp.where(has_w, 1.0 / jnp.where(has_w, total_weight, 1.0), 0.0)
+            average_state = jax.tree.map(
+                lambda s, a: jnp.where(has_w, s * inv_w, a), sum_state, average_state
+            )
 
         return i, state, average_state, opt_state, total_weight
 
@@ -981,8 +1282,6 @@ def _make_epoch_fn(
 def _check_settings(optimiser, adaptive_eta, step_size, update_mode, k_scale):
     """Resolve and validate the settings ``solve()`` and ``make_solver`` share.
     Returns ``(optimiser, step_size, adaptive_step, k_scaling, k_lo, k_hi)``."""
-    # adaptive_eta switches the line search; step_size is the starting eta
-    # either way (the fixed step's learning rate when it is off).
     if adaptive_eta is not None and not isinstance(adaptive_eta, (bool, np.bool_)):
         raise ValueError(
             f"adaptive_eta must be True, False or None, got {adaptive_eta!r}; "
@@ -992,8 +1291,6 @@ def _check_settings(optimiser, adaptive_eta, step_size, update_mode, k_scale):
         raise ValueError(f"step_size must be a float > 0, got {step_size!r}")
     adaptive_step = bool(adaptive_eta)
 
-    # The adaptive step replaces the optimiser's update, so an explicit
-    # optimiser would be silently ignored.
     if optimiser is not None and adaptive_step:
         raise ValueError(
             "optimiser is used only by the fixed-step scheme: pass adaptive_eta=False"
@@ -1001,13 +1298,10 @@ def _check_settings(optimiser, adaptive_eta, step_size, update_mode, k_scale):
     if optimiser is None:
         optimiser = jo.gd(step_size)
 
-    valid_update_modes = ["alternating", "extragradient", "pdhg"]
+    valid_update_modes = ["alternating", "extragradient", "pdhg", "halpern", "fista"]
     if update_mode not in valid_update_modes:
         raise ValueError(f"update_mode must be one of {valid_update_modes}")
 
-    # Per-iteration adaptive step size (Malitsky-Tam line search). Every mode
-    # supports it; it needs the primal weight k, hence k_scale. pdhg has no
-    # fixed-step (optimiser) form here, so it requires the line search.
     if adaptive_step:
         if update_mode not in _ADAPTIVE_MODES:
             raise ValueError(
@@ -1015,11 +1309,9 @@ def _check_settings(optimiser, adaptive_eta, step_size, update_mode, k_scale):
             )
         if k_scale is None:
             raise ValueError("adaptive_eta requires k_scale (primal weight k)")
-    elif update_mode == "pdhg":
-        raise ValueError("update_mode='pdhg' requires adaptive_eta=True")
+    elif update_mode in ("pdhg", "halpern", "fista"):
+        raise ValueError(f"update_mode={update_mode!r} requires adaptive_eta=True")
 
-    # ``k_scale`` is the public knob for primal-weight scaling: ``None`` disables
-    # it, otherwise it sets a symmetric clamp band ``[1/k_scale, k_scale]``.
     k_scaling = k_scale is not None
     if k_scaling:
         k_lo, k_hi = 1.0 / k_scale, k_scale
@@ -1055,6 +1347,8 @@ def _device_solver(
     epochs_per_restart,
     restart_multiplier,
     restart_decay,
+    necessary_decay=0.8,
+    artificial_restart_fraction=0.36,
     iterations_per_epoch_decay,
     iterations_per_epoch_min,
     diag_adapt=False,
@@ -1074,64 +1368,40 @@ def _device_solver(
     Returns ``(build_chunk, carry)``: ``build_chunk(ipe)`` gives the jitted
     ``run_chunk(carry, n_epochs)`` for an epoch length, and ``carry`` is the
     initial loop state.
-
-    With a ``GradientOracle`` the iterations use its stochastic gradients
-    (sampled from the PRNG ``key``, with ``svrg`` variance reduction and
-    ``step_decay`` damping, see ``_make_epoch_fn``), while ``cp``, the full
-    problem, still drives the metrics, the convergence test and the restarts.
-
-    ``consts`` (a ``_Consts``: arrays ``cp``'s and ``oracle``'s functions
-    read when traced) is passed to the compiled programs as an argument
-    instead of embedded in them.
     """
-    # The diagonal is learned over a restart cycle and changed only at a
-    # restart, and only the adaptive line search measures in its metric, so
-    # without restarts or with the fixed-step optimiser it does nothing (as in
-    # jaddle_linear.solve): skip its accumulators.
     diag_adapt = bool(diag_adapt and adaptive_step and restarts)
-
-    def langrangian(state):
-        return (
-            cp.objective(state.primal)
-            + state.dual_ineq @ cp.constraints_ineq(state.primal)
-            + state.dual_eq @ cp.constraints_eq(state.primal)
-        )
-
-    def grad(state):
-        gradient = jax.grad(langrangian)(state)
-        return SaddleState(
-            primal=gradient.primal,
-            dual_ineq=gradient.dual_ineq,
-            dual_eq=gradient.dual_eq,
-        )
+    if isinstance(k_theta, str):
+        if k_theta != "adaptive":
+            raise ValueError(
+                f"k_theta must be a float or 'adaptive', got {k_theta!r}"
+            )
+        adaptive_theta, theta_init = True, 0.5
+    else:
+        adaptive_theta, theta_init = False, float(k_theta)
 
     has_dual_bound = cp.dual_bound is not None
     residuals_fn = getattr(cp, "residuals", None)
+    residuals_with_obj_fn = getattr(cp, "_residuals_with_obj", None)
+    residuals_with_raw_fn = getattr(cp, "_residuals_with_raw", None)
+    can_reuse_svrg_raw = (
+        oracle is not None
+        and svrg
+        and (residuals_with_raw_fn is not None or (residuals_fn is None and residuals_with_obj_fn is None))
+    )
 
-    def compute_epoch_metrics(average_state):
-        if residuals_fn is not None:
-            objective_value = cp.objective(average_state.primal)
-            primal_grad_norm, constraint_bound, complementarity_slack = residuals_fn(
-                average_state
-            )
-        else:
-            (
-                objective_value,
-                primal_grad_norm,
-                constraint_bound,
-                complementarity_slack,
-            ) = _kkt_residuals(cp, average_state)
-
+    def _metrics_tuple(
+        objective_value,
+        primal_grad_norm,
+        complementarity_slack,
+        constraint_bound,
+        state,
+    ):
         if has_dual_bound:
-            dual_bound = cp.dual_bound(
-                average_state.dual_ineq,
-                average_state.dual_eq,
-            )
+            dual_bound = cp.dual_bound(state.dual_ineq, state.dual_eq)
             duality_gap = objective_value - dual_bound
         else:
             duality_gap = jnp.nan
         dual_gap_is_finite = has_dual_bound & jnp.isfinite(duality_gap)
-
         return (
             objective_value,
             primal_grad_norm,
@@ -1141,10 +1411,61 @@ def _device_solver(
             dual_gap_is_finite,
         )
 
-    # Its own program, except with consts: then it is traced only inside
-    # run_chunk, where they are bound to run_chunk's arguments.
-    if consts is None:
-        compute_epoch_metrics = jax.jit(compute_epoch_metrics)
+    def compute_epoch_metrics(state):
+        if residuals_with_obj_fn is not None:
+            (
+                objective_value,
+                primal_grad_norm,
+                constraint_bound,
+                complementarity_slack,
+            ) = residuals_with_obj_fn(state)
+        elif residuals_fn is not None:
+            objective_value = cp.objective(state.primal)
+            primal_grad_norm, constraint_bound, complementarity_slack = residuals_fn(
+                state
+            )
+        else:
+            (
+                objective_value,
+                primal_grad_norm,
+                constraint_bound,
+                complementarity_slack,
+            ) = _kkt_residuals(cp, state)
+        return _metrics_tuple(
+            objective_value,
+            primal_grad_norm,
+            complementarity_slack,
+            constraint_bound,
+            state,
+        )
+
+    def compute_epoch_metrics_with_raw(state):
+        if residuals_with_raw_fn is not None:
+            (
+                objective_value,
+                primal_grad_norm,
+                constraint_bound,
+                complementarity_slack,
+                raw,
+            ) = residuals_with_raw_fn(state)
+        else:
+            (
+                objective_value,
+                primal_grad_norm,
+                constraint_bound,
+                complementarity_slack,
+                raw,
+            ) = _kkt_residuals_with_raw(cp, state)
+        return (
+            _metrics_tuple(
+                objective_value,
+                primal_grad_norm,
+                complementarity_slack,
+                constraint_bound,
+                state,
+            ),
+            raw,
+        )
 
     def check_convergence(
         primal_grad_norm,
@@ -1159,37 +1480,70 @@ def _device_solver(
             & (constraint_bound <= primal_feasibility_tolerance)
         )
 
+    tracing = _is_tracing(cp.lower_bounds, cp.upper_bounds, initial_solution, key)
+
     if initial_solution is None:
-        initial_solution = cp.initial_solution()
+        if not tracing and type(cp).initial_solution is JaddleCP.initial_solution:
+            f_dtype = _default_float_dtype()
+            x_struct = jax.ShapeDtypeStruct((cp.num_variables,), f_dtype)
+            m_eq_init = jax.eval_shape(cp.constraints_eq, x_struct).shape[0]
+            m_ineq_init = jax.eval_shape(cp.constraints_ineq, x_struct).shape[0]
+            initial_solution = SaddleState(
+                primal=_dev_zeros((cp.num_variables,), f_dtype, False),
+                dual_ineq=_dev_zeros((m_ineq_init,), f_dtype, False),
+                dual_eq=_dev_zeros((m_eq_init,), f_dtype, False),
+            )
+        else:
+            initial_solution = cp.initial_solution()
 
-    # PDLP-style primal-weight initialisation. When k-scaling is on and k_init is
-    # left as None we derive it from the objective/RHS norms ||c|| / ||b||, which
-    # puts the primal/dual step ratio in the right order of magnitude before
-    # iteration 1 instead of starting symmetric. For a linear objective
-    # c = grad(obj)(0), and for constraints of the form Ax - b, evaluating at
-    # x = 0 gives -b, so b = -[c_eq(0); c_ineq(0)]. This is generic over
-    # JaddleCP/LP/JaddleLP since it only uses the objective/constraint callables.
+    tracing = tracing or _is_tracing(initial_solution)
+
+    m_eq = initial_solution.dual_eq.shape[0]
+    m_ineq = initial_solution.dual_ineq.shape[0]
+    m_total = m_eq + m_ineq
+    if update_mode == "fista":
+        if m_total > 0:
+            raise ValueError(
+                "update_mode='fista' only supports problems without equality or "
+                "inequality constraints"
+            )
+        if oracle is not None:
+            raise ValueError("update_mode='fista' does not support stochastic oracles")
+    elif (
+        m_total == 0
+        and adaptive_step
+        and oracle is None
+        and update_mode in ("alternating", "pdhg")
+    ):
+        # Pure primal minimization over a box: FISTA with O'Donoghue-Candes
+        # adaptive gradient restart has O(1/k^2) convergence at 1 grad/step.
+        update_mode = "fista"
+
+    # PDLP-style primal-weight initialisation.
     if k_scaling and k_init is None:
-        zero = jnp.zeros_like(initial_solution.primal)
+        if m_total == 0:
+            k_init = 1.0
+        else:
+            zero = _dev_zeros(
+                initial_solution.primal.shape, initial_solution.primal.dtype, tracing
+            )
+            stacked_fn = getattr(cp, "_constraints_stacked", None)
 
-        # Fuse into one JIT-compiled call: objective forward+grad and both
-        # constraint evaluations in a single function to reduce dispatch overhead.
-        def _k_init_fn(x):
-            obj, c = jax.value_and_grad(cp.objective)(x)
-            b = jnp.concatenate([cp.constraints_eq(x), cp.constraints_ineq(x)])
-            return c, b
+            def _k_init_fn(x):
+                _, c = jax.value_and_grad(cp.objective)(x)
+                b = (
+                    stacked_fn(x)
+                    if stacked_fn is not None
+                    else jnp.concatenate([cp.constraints_eq(x), cp.constraints_ineq(x)])
+                )
+                norm_c2 = _dot(c, c)
+                norm_b2 = _dot(b, b)
+                ratio = jnp.sqrt(norm_c2 / jnp.where(norm_b2 > 0, norm_b2, 1.0))
+                return jnp.where(
+                    (norm_c2 > 0) & (norm_b2 > 0), jnp.clip(ratio, k_lo, k_hi), 1.0
+                )
 
-        c, b = _jit_bound(_k_init_fn, consts)(zero)
-        norm_c2 = _dot(c, c)
-        norm_b2 = _dot(b, b)
-        # Kept on the device (no float()) so this runs under jit / vmap. As in
-        # PDLP, a zero norm (e.g. constraints with no constant term, b = 0)
-        # gives k = 1: the ratio would sit at the clamp, which under the wide
-        # default k_scale stalled isotonic regression.
-        ratio = jnp.sqrt(norm_c2 / jnp.where(norm_b2 > 0, norm_b2, 1.0))
-        k_init = jnp.where(
-            (norm_c2 > 0) & (norm_b2 > 0), jnp.clip(ratio, k_lo, k_hi), 1.0
-        )
+            k_init = _jit_bound(_k_init_fn, consts)(zero)
     elif k_init is None:
         k_init = 1.0
 
@@ -1207,25 +1561,15 @@ def _device_solver(
         opt_state = optimiser.init(initial_solution)
 
     def kkt_merit(primal_grad_norm, complementarity_slack, constraint_bound):
-        # Normalised KKT merit for the restart trigger: the maximum of the three
-        # residuals. It is only compared with itself at successive restarts, so
-        # a fixed normaliser of 1 is enough.
         return jnp.maximum(
             jnp.maximum(primal_grad_norm, complementarity_slack),
             constraint_bound,
         )
 
     def _k_of(opt_state):
-        # The k-slot is a tuple led by k in adaptive_step mode, plain k otherwise.
         return opt_state[1][0] if adaptive_step else opt_state[1]
 
-    def _rebalance_k(new_state, ref_state, k_prev, diag=None):
-        # PDLP-style primal-weight rebalance: drive k from the primal-vs-dual
-        # *movement* over the just-finished cycle (distance between iterates),
-        # not per-step gradient norms. omega = ||dy|| / ||dx|| under tau = eta/k,
-        # sigma = eta*k (matches the linear solver), blended with the current
-        # weight in log space (k_theta), then clamped. Squared norms avoid two
-        # sqrts; the ratio is preserved.
+    def _rebalance_k(new_state, ref_state, k_prev, theta_val, diag=None):
         dp = new_state.primal - ref_state.primal
         dd = jnp.concatenate(
             [
@@ -1237,52 +1581,42 @@ def _device_solver(
             move_p2 = _dot(dp, dp)
             move_d2 = _dot(dd, dd)
         else:
-            # diag_adapt: movement in the metric the cycle ran under.
             t, s = diag
             move_p2 = _dot(dp, dp / t)
             move_d2 = _dot(dd, dd / s)
-        # If either side did not move, the ratio carries no information
-        # (0/0 = NaN, or 0 / inf): keep k. (A `+ 1e-60` guard only works in
-        # float64; it is 0 in float32 and float16.)
         moved = (move_p2 > 0) & (move_d2 > 0) & jnp.isfinite(move_p2 + move_d2)
         k_target = jnp.where(
             moved, jnp.sqrt(move_d2 / jnp.where(moved, move_p2, 1.0)), k_prev
         )
-        log_k = k_theta * jnp.log(k_target) + (1.0 - k_theta) * jnp.log(k_prev)
+        log_k = theta_val * jnp.log(k_target) + (1.0 - theta_val) * jnp.log(k_prev)
         return jnp.clip(jnp.exp(log_k), k_lo, k_hi)
 
     def _select(pred, a, b):
         return jax.tree.map(lambda x, y: jnp.where(pred, x, y), a, b)
 
     def _strong(tree):
-        # Strip JAX's weak typing (from Python-scalar inputs like jnp.asarray(0))
-        # so the carry handed to run_chunk always has exactly the types run_chunk
-        # returns; otherwise the second call retraces and recompiles the chunk.
-        return jax.tree.map(
-            lambda x: jax.lax.convert_element_type(x, jnp.asarray(x).dtype), tree
-        )
+        def fix(x):
+            if x is None:
+                return None
+            if isinstance(x, jax.Array) and not getattr(
+                getattr(x, "aval", None), "weak_type", True
+            ):
+                return x
+            return jax.lax.convert_element_type(x, jnp.asarray(x).dtype)
 
-    # --- Device-resident epoch loop -------------------------------------------
-    # Epochs run in chunks: one jitted lax.while_loop (`run_chunk`) executes many
-    # epochs back to back on the device -- the iterations, the end-of-epoch
-    # metrics, the convergence test and the restart / primal-weight logic -- so
-    # the host never waits on the device between epochs. Python regains control
-    # only between chunks, to enforce max_epochs / max_seconds, print the
-    # buffered epoch log and restart messages, and catch Ctrl-C. A chunk also
-    # ends early when a restart decays `iterations_per_epoch` (the epoch length
-    # is a static scan length, so the next chunk is compiled for the new length)
-    # or when the verbose log buffers fill.
+        return jax.tree.map(fix, tree)
+
     _metric_shapes = jax.eval_shape(compute_epoch_metrics, initial_solution)
     _merit_dtype = _metric_shapes[1].dtype
+    _int_dtype = _default_int_dtype()
+    _scalar_dtype = _wide(initial_solution.primal.dtype)
 
     def _initial_metrics():
-        # +inf everywhere (and gap finiteness False) so the convergence test
-        # can't pass before the first epoch has computed real metrics.
         return tuple(
             (
-                jnp.zeros(m.shape, m.dtype)
+                _dev_zeros(m.shape, m.dtype, tracing)
                 if m.dtype == jnp.bool_
-                else jnp.full(m.shape, jnp.inf, m.dtype)
+                else _dev_full(m.shape, jnp.inf, m.dtype, tracing)
             )
             for m in _metric_shapes
         )
@@ -1306,8 +1640,6 @@ def _device_solver(
         )
 
         def epoch(c):
-            # The epoch runs on the restart-shifted index, so a restart re-zeros
-            # the iteration counter the step schedules and weights see.
             start = c["i"] - c["restart_i_offset"]
             diag, accum = c["diag"], c["accum"]
             epoch_out = run_epoch(
@@ -1318,11 +1650,15 @@ def _device_solver(
                 c["opt"],
                 c["total_weight"],
                 **(dict(diag=diag, accum=accum) if diag_adapt else {}),
-                # The shifted index plus the restart offset is the global
-                # iteration count, which keys the samples.
                 **(
                     dict(stoch=(c["key"], c["restart_i_offset"]))
                     if oracle is not None
+                    else {}
+                ),
+                global_iter=c["i"],
+                **(
+                    dict(svrg_anchor=(c["svrg_F"], c["svrg_valid"]))
+                    if can_reuse_svrg_raw
                     else {}
                 ),
             )
@@ -1332,16 +1668,21 @@ def _device_solver(
             i = shifted_i + c["restart_i_offset"]
             count = c["count"] + 1
 
-            metrics = compute_epoch_metrics(avg if average else state)
-            # `used_avg` tracks which point the metrics describe.
+            raw_avg = raw_state = None
+            if can_reuse_svrg_raw:
+                if average:
+                    metrics, raw_avg = compute_epoch_metrics_with_raw(avg)
+                else:
+                    metrics, raw_state = compute_epoch_metrics_with_raw(state)
+            else:
+                metrics = compute_epoch_metrics(avg if average else state)
+
             used_avg = jnp.asarray(bool(average))
-            # report_best: when averaging is on, the average and the last iterate
-            # are different points and either can be the better solution
-            # (averaging stabilises rotational problems but lags the last iterate
-            # when it is already contracting). Report/converge on whichever has
-            # the lower KKT merit, at the cost of a second metrics pass per epoch.
             if report_best and average:
-                state_metrics = compute_epoch_metrics(state)
+                if can_reuse_svrg_raw:
+                    state_metrics, raw_state = compute_epoch_metrics_with_raw(state)
+                else:
+                    state_metrics = compute_epoch_metrics(state)
                 iterate_better = kkt_merit(*state_metrics[1:4]) < kkt_merit(
                     *metrics[1:4]
                 )
@@ -1369,13 +1710,19 @@ def _device_solver(
                 log = jnp.where(write, log.at[n_log].set(row), log)
                 n_log = n_log + write
 
-            # --- Adaptive restart decision ---
+            # --- Adaptive restart decision (cuPDLP conditions i, ii, iii) ---
             restart_i_offset = c["restart_i_offset"]
             at_restart = c["state_at_last_restart"]
             mal = c["merit_at_last_restart"]
+            prev_merit = c["prev_epoch_merit"]
             epochs_since = c["epochs_since_restart"]
             cycle_cap = c["cycle_cap"]
             ipe_next = c["ipe"]
+            theta = c["k_theta"]
+            k_before = c["k_before"]
+            has_k_before = c["has_k_before"]
+            restarted = jnp.asarray(False)
+            restart_used_avg = used_avg
             if restarts:
                 epochs_since = epochs_since + 1
                 merit = kkt_merit(
@@ -1383,17 +1730,23 @@ def _device_solver(
                 )
 
                 cycle_exhausted = epochs_since >= cycle_cap
-                restart_used_avg = used_avg
                 restart_point = _select(used_avg, avg, state) if average else state
                 restart_merit = merit
                 if average and not report_best:
-                    # report_best is off, so the iterate's metrics were not
-                    # computed yet. Only pay for them on epochs where a restart
-                    # can actually fire (or while mal is still unseeded).
                     need = (
                         cycle_exhausted
                         | ~jnp.isfinite(mal)
                         | (merit <= restart_decay * mal)
+                        | (
+                            (merit <= necessary_decay * mal)
+                            & jnp.isfinite(prev_merit)
+                            & (merit > prev_merit)
+                        )
+                        | (
+                            bool(artificial_restart_fraction)
+                            & jnp.isfinite(c["merit_at_last_restart"])
+                            & (epochs_since >= artificial_restart_fraction * count)
+                        )
                     )
                     state_merit = jax.lax.cond(
                         need,
@@ -1408,16 +1761,54 @@ def _device_solver(
                     restart_merit = jnp.where(iterate_better, state_merit, merit)
                     restart_used_avg = ~iterate_better
 
-                mal = jnp.where(jnp.isfinite(mal), mal, restart_merit)
-                sufficient_progress = restart_merit <= restart_decay * mal
-                restarted = sufficient_progress | cycle_exhausted
+                merit_is_finite = jnp.isfinite(restart_merit)
+                mal_seeded = jnp.isfinite(c["merit_at_last_restart"])
+                mal = jnp.where(
+                    ~jnp.isfinite(mal) & merit_is_finite, restart_merit, mal
+                )
+                sufficient_progress = merit_is_finite & (
+                    restart_merit <= restart_decay * mal
+                )
+                stalling_restart = (
+                    merit_is_finite
+                    & (restart_merit <= necessary_decay * mal)
+                    & jnp.isfinite(prev_merit)
+                    & (restart_merit > prev_merit)
+                )
+                if artificial_restart_fraction:
+                    artificial_restart = (
+                        mal_seeded
+                        & (epochs_since >= artificial_restart_fraction * count)
+                        & ~(merit_is_finite & (restart_merit <= necessary_decay * mal))
+                    )
+                else:
+                    artificial_restart = jnp.asarray(False)
+                restarted = (
+                    sufficient_progress
+                    | stalling_restart
+                    | cycle_exhausted
+                    | artificial_restart
+                )
 
                 if k_scaling:
-                    k_new = _rebalance_k(restart_point, at_restart, _k_of(opt), diag)
-                    # Carry the learned step size across the restart (PDLP
-                    # convention, as in the linear solver): re-seeding forced
-                    # the adaptive rule to re-climb from eta_init after
-                    # every restart.
+                    k_prev = _k_of(opt)
+                    theta_new = theta
+                    if adaptive_theta:
+                        judge = has_k_before & merit_is_finite & jnp.isfinite(mal)
+                        improved = restart_merit < mal
+                        theta_new = jnp.where(
+                            judge,
+                            jnp.where(
+                                improved,
+                                jnp.minimum(1.0, 2.0 * theta),
+                                jnp.maximum(0.05, 0.5 * theta),
+                            ),
+                            theta,
+                        )
+                        k_prev = jnp.where(judge & ~improved, k_before, k_prev)
+                    k_new = _rebalance_k(
+                        restart_point, at_restart, k_prev, theta_new, diag
+                    )
                     k_slot = _init_k_slot(
                         k_new,
                         opt[1][1] if adaptive_step else None,
@@ -1425,15 +1816,15 @@ def _device_solver(
                         update_mode,
                     )
                     opt_restart = (optimiser.init(restart_point), k_slot)
+                    theta = jnp.where(restarted, theta_new, theta)
+                    k_before = jnp.where(restarted, k_prev, k_before)
+                    has_k_before = has_k_before | restarted
                 else:
                     k_new = jnp.asarray(jnp.nan, _merit_dtype)
                     opt_restart = optimiser.init(restart_point)
 
-                # Warm-start from the restart point; reset the optimiser state,
-                # averaging, the weight accumulator and the iteration offset.
                 opt = _select(restarted, opt_restart, opt)
                 if diag_adapt:
-                    # After k, which is judged in the metric the cycle ran under.
                     diag_new = jo.rebalance_diag(
                         restart_point, at_restart, diag, accum, diag_theta, diag_clamp
                     )
@@ -1448,16 +1839,26 @@ def _device_solver(
                 total_weight = jnp.where(restarted, 0.0, total_weight)
                 restart_i_offset = jnp.where(restarted, i - 1, restart_i_offset)
                 mal = jnp.where(restarted, restart_merit, mal)
+                prev_merit = jnp.where(
+                    restarted, jnp.asarray(jnp.inf, _merit_dtype), restart_merit
+                )
                 epochs_since = jnp.where(restarted, 0, epochs_since)
                 cycle_cap = jnp.where(
                     restarted, cycle_cap * restart_multiplier, cycle_cap
                 )
                 ipe_next = jnp.where(restarted, ipe_after_restart, ipe_next)
                 if verbose:
+                    reason_code = jnp.where(
+                        sufficient_progress,
+                        0,
+                        jnp.where(
+                            stalling_restart, 1, jnp.where(cycle_exhausted, 2, 3)
+                        ),
+                    )
                     row = jnp.stack(
                         [
                             count,
-                            jnp.where(sufficient_progress, 0, 1),
+                            reason_code,
                             restart_merit,
                             restart_used_avg,
                             k_new,
@@ -1472,6 +1873,21 @@ def _device_solver(
                     ).astype(evt.dtype)
                     evt = jnp.where(restarted, evt.at[n_evt].set(row), evt)
                     n_evt = n_evt + restarted
+
+            svrg_F = c["svrg_F"]
+            svrg_valid = c["svrg_valid"]
+            if can_reuse_svrg_raw:
+                if not average:
+                    svrg_F = raw_state
+                    svrg_valid = jnp.asarray(True)
+                elif report_best:
+                    svrg_F = _select(
+                        restarted & restart_used_avg, raw_avg, raw_state
+                    )
+                    svrg_valid = jnp.asarray(True)
+                else:
+                    svrg_F = raw_avg
+                    svrg_valid = restarted & restart_used_avg
 
             new = dict(
                 key=c["key"],
@@ -1488,8 +1904,14 @@ def _device_solver(
                 restart_i_offset=restart_i_offset,
                 total_weight=total_weight,
                 merit_at_last_restart=mal,
+                prev_epoch_merit=prev_merit,
                 epochs_since_restart=epochs_since,
                 cycle_cap=cycle_cap,
+                k_theta=theta,
+                k_before=k_before,
+                has_k_before=has_k_before,
+                svrg_F=svrg_F,
+                svrg_valid=svrg_valid,
                 ipe=ipe_next,
                 done=~check_convergence(
                     primal_grad_norm, complementarity_slack, constraint_bound
@@ -1499,7 +1921,6 @@ def _device_solver(
                 evt=evt,
                 n_evt=n_evt,
             )
-            # Keep the loop carry type-stable.
             return jax.tree.map(
                 lambda n, o: jnp.asarray(n).astype(jnp.asarray(o).dtype), new, c
             )
@@ -1525,53 +1946,70 @@ def _device_solver(
 
         return _BoundChunk(run_chunk_bound, consts.values)
 
+    p_shape, p_dtype = initial_solution.primal.shape, initial_solution.primal.dtype
+    d_dtype = initial_solution.dual_eq.dtype
     carry = _strong(
         dict(
             key=key if oracle is not None else None,
             state=initial_solution,
-            # No average buffer when averaging is off (saves a state-sized copy).
             avg=initial_solution if average else None,
-            used_avg=jnp.asarray(bool(average)),
+            used_avg=_dev_scalar(bool(average), jnp.bool_, tracing),
             opt=opt_state,
-            # diag_adapt: the diagonal metric (t, s), dual stacked [eq; ineq],
-            # and its per-cycle accumulators (H_x, H_y).
             diag=(
                 (
-                    jnp.ones_like(initial_solution.primal),
-                    jnp.ones_like(_dual_stack(initial_solution)),
+                    _dev_ones(p_shape, p_dtype, tracing),
+                    _dev_ones((m_total,), d_dtype, tracing),
                 )
                 if diag_adapt
                 else None
             ),
             accum=(
                 (
-                    jnp.zeros_like(initial_solution.primal),
-                    jnp.zeros_like(_dual_stack(initial_solution)),
+                    _dev_zeros(p_shape, p_dtype, tracing),
+                    _dev_zeros((m_total,), d_dtype, tracing),
                 )
                 if diag_adapt
                 else None
             ),
             state_at_last_restart=initial_solution,
             metrics=_initial_metrics(),
-            count=jnp.asarray(0),
-            i=jnp.asarray(1),
-            restart_i_offset=jnp.asarray(0),
-            total_weight=jnp.asarray(0.0),
-            merit_at_last_restart=jnp.asarray(jnp.inf, _merit_dtype),
-            epochs_since_restart=jnp.asarray(0),
-            cycle_cap=jnp.asarray(
-                jnp.inf if epochs_per_restart is None else float(epochs_per_restart)
+            count=_dev_scalar(0, _int_dtype, tracing),
+            i=_dev_scalar(1, _int_dtype, tracing),
+            restart_i_offset=_dev_scalar(0, _int_dtype, tracing),
+            total_weight=_dev_scalar(0.0, _scalar_dtype, tracing),
+            merit_at_last_restart=_dev_scalar(jnp.inf, _merit_dtype, tracing),
+            prev_epoch_merit=_dev_scalar(jnp.inf, _merit_dtype, tracing),
+            epochs_since_restart=_dev_scalar(0, _int_dtype, tracing),
+            cycle_cap=_dev_scalar(
+                jnp.inf if epochs_per_restart is None else float(epochs_per_restart),
+                _scalar_dtype,
+                tracing,
             ),
-            ipe=jnp.asarray(iterations_per_epoch),
-            done=jnp.asarray(False),
-            log=jnp.zeros((_LOG_CAP, 5), _merit_dtype) if verbose else None,
-            n_log=jnp.asarray(0),
+            k_theta=_dev_scalar(theta_init, _scalar_dtype, tracing),
+            k_before=_dev_scalar(1.0, _scalar_dtype, tracing),
+            has_k_before=_dev_scalar(False, jnp.bool_, tracing),
+            svrg_F=(
+                jax.tree.map(
+                    lambda a: _dev_zeros(a.shape, a.dtype, tracing), initial_solution
+                )
+                if can_reuse_svrg_raw
+                else None
+            ),
+            svrg_valid=(
+                _dev_scalar(False, jnp.bool_, tracing) if can_reuse_svrg_raw else None
+            ),
+            ipe=_dev_scalar(iterations_per_epoch, _int_dtype, tracing),
+            done=_dev_scalar(False, jnp.bool_, tracing),
+            log=(
+                _dev_zeros((_LOG_CAP, 5), _merit_dtype, tracing) if verbose else None
+            ),
+            n_log=_dev_scalar(0, _int_dtype, tracing),
             evt=(
-                jnp.zeros((_EVT_CAP, 9 if diag_adapt else 7), _merit_dtype)
+                _dev_zeros((_EVT_CAP, 9 if diag_adapt else 7), _merit_dtype, tracing)
                 if verbose
                 else None
             ),
-            n_evt=jnp.asarray(0),
+            n_evt=_dev_scalar(0, _int_dtype, tracing),
         )
     )
     return _build_chunk, carry
@@ -1600,31 +2038,38 @@ def _run_host_loop(
     verbose log (objective divided by ``obj_scale``), and returns ``solve()``'s
     result dict, with the solution mapped back by ``from_scaled`` (if set)."""
 
+    count_dtype = np.dtype(carry["count"].dtype)
+
     def _epochs_arg(n):
-        # Same type on every call, so the (possibly AOT-compiled) chunk accepts it.
-        return jnp.asarray(n, carry["count"].dtype)
+        return jax.device_put(np.asarray(n, dtype=count_dtype))
 
     chunk_fns = {}
     current_ipe = int(iterations_per_epoch)
+    from_scaled_fn = jax.jit(from_scaled) if from_scaled is not None else None
     if precompile:
-        # Compile the first chunk function ahead of time, so the first epoch
-        # doesn't pay its compile inside the timed measurement.
+        # Compile the first chunk (and unscaling if active) ahead of time so
+        # solve_seconds measures iteration time rather than XLA compilation.
         chunk_fns[current_ipe] = (
             build_chunk(current_ipe).lower(carry, _epochs_arg(1)).compile()
         )
+        if from_scaled_fn is not None:
+            from_scaled_fn = from_scaled_fn.lower(carry["state"]).compile()
 
-    # With no logging and no budgets there is nothing for the host to do between
-    # epochs, so the whole solve is one call: the loop only returns once the
-    # convergence test passes (or a restart changes iterations_per_epoch, whose
-    # new scan length needs a new compile).
-    single_call = not verbose and not max_epochs and max_seconds is None
-    chunk_epochs = _UNBOUNDED_EPOCHS if single_call else 1
+    # With no logging and no wall-clock budget, run in a single device call
+    # (run_chunk enforces max_epochs on device via `count < end`).
+    single_call = not verbose and max_seconds is None
+    chunk_epochs = (
+        (int(max_epochs) if max_epochs else _UNBOUNDED_EPOCHS) if single_call else 1
+    )
     seconds_per_epoch = None
     count = 0
     done = False
+    used_avg = bool(average)
     restarts_printed = 0
     is_converged = True
     stop_reason = "certificate"
+
+    _RESTART_REASONS = ("sufficient-progress", "stalling", "cycle-cap", "artificial")
 
     def print_chunk_log(host, epoch_time):
         nonlocal restarts_printed
@@ -1643,7 +2088,7 @@ def _run_host_loop(
                 print("----------------------------------------------")
                 continue
             restarts_printed += 1
-            reason = "sufficient-progress" if r[1] == 0 else "cycle-cap"
+            reason = _RESTART_REASONS[min(int(r[1]), len(_RESTART_REASONS) - 1)]
             which = "avg" if r[3] else "iterate"
             k_msg = f", k={float(r[4]):.3e}" if k_scaling else ""
             if diag_adapt:
@@ -1691,7 +2136,7 @@ def _run_host_loop(
 
             chunk_start = time.time()
             new_carry = run_chunk(carry, _epochs_arg(n_epochs))
-            keys = ["count", "done", "ipe"]
+            keys = ["count", "done", "ipe", "used_avg"]
             if verbose:
                 keys += ["log", "n_log", "evt", "n_evt"]
             # The one host/device synchronisation per chunk.
@@ -1703,13 +2148,14 @@ def _run_host_loop(
             count = int(host["count"])
             done = bool(host["done"])
             current_ipe = int(host["ipe"])
+            used_avg = bool(host["used_avg"])
             if single_call:
                 continue
             seconds_per_epoch = chunk_seconds / epochs_run
 
             if verbose:
                 print_chunk_log(host, seconds_per_epoch)
-                zero = jnp.zeros_like(carry["n_log"])
+                zero = jax.device_put(np.asarray(0, dtype=count_dtype))
                 carry = {**carry, "n_log": zero, "n_evt": zero}
 
             # Size the next chunk to take about _CHUNK_TARGET_SECONDS, growing
@@ -1725,13 +2171,16 @@ def _run_host_loop(
         is_converged = False
         stop_reason = "interrupted"
         count = int(carry["count"])
+        used_avg = bool(carry["used_avg"])
         print("KeyboardInterrupt received. Returning current solution.")
         print("----------------------------------------------")
 
     opt_state = carry["opt"]
-    output = _reported_point(carry, average)
-    if from_scaled is not None:
-        output = from_scaled(output)
+    # Pick avg vs state in Python from the already-synced scalar flag: avoids
+    # compiling per-shape eager jnp.where kernels inside solve_seconds.
+    output = carry["avg"] if (average and used_avg) else carry["state"]
+    if from_scaled_fn is not None:
+        output = from_scaled_fn(output)
 
     output = jax.block_until_ready(output)
     end_time = time.time()
@@ -1765,7 +2214,7 @@ def solve(
     primal_grad_norm_tolerance=1e-2,
     primal_feasibility_tolerance=1e-3,
     complementarity_slack_tolerance=1e-3,
-    weight_function=lambda _: 1.0,
+    weight_function=None,
     verbose=False,
     log_every=1,
     average=True,
@@ -1780,6 +2229,8 @@ def solve(
     epochs_per_restart=None,
     restart_multiplier=1.0,
     restart_decay=0.2,
+    necessary_decay=0.8,
+    artificial_restart_fraction=0.36,
     iterations_per_epoch_decay=1.0,
     iterations_per_epoch_min=100,
     diag_adapt=True,
@@ -1853,7 +2304,9 @@ def solve(
         complementarity_slack_tolerance: Relative complementary-slackness
             tolerance (default 1e-3).
         weight_function: Weight ``w(i)`` given to iterate ``i`` in the running
-            average (default uniform, ``lambda _: 1.0``; see also
+            average (default ``None``: step-size weighted ``w = eta`` when
+            ``adaptive_eta=True``, matching ``jaddle_linear.solve``, and
+            uniform ``1.0`` otherwise; see also
             ``jaddle_optimisers.tail_average``). Only used when
             ``average=True``.
         verbose: Print per-epoch progress (default ``False``).
@@ -1874,12 +2327,17 @@ def solve(
             primal: with ``adaptive_eta`` it is ``"pdhg"`` without the
             extrapolation, the dual reading ``c(x+)``, and with
             ``adaptive_eta=False`` the steps come from ``optimiser``),
-            ``"extragradient"`` (Korpelevich
-            two-call) or ``"pdhg"`` (cuPDLP-style PDHG with the dual reading extrapolated
-            constraint values ``2 c(x+) - c(x)``: one VJP plus one
-            constraint-only evaluation per iteration; requires
-            ``adaptive_eta=True``, and its line search validates each step one
-            iteration late, rolling it back if it overshot).
+            ``"extragradient"`` (Korpelevich two-call), ``"pdhg"`` (cuPDLP-style
+            PDHG with extrapolated constraint values ``2 c(x+) - c(x)``),
+            ``"halpern"`` (feasible Halpern-anchored PDHG, blending ``T(z)``
+            with the restart anchor at weight ``1 / (k_local + 1)``), or
+            ``"fista"`` (adaptive-Lipschitz Nesterov accelerated projected
+            gradient with O'Donoghue-Candes adaptive gradient restart for
+            unconstrained / box-constrained problems with zero constraints;
+            ``"alternating"`` and ``"pdhg"`` also dispatch to this path
+            automatically when there are no equality/inequality constraints).
+            ``"pdhg"``, ``"halpern"`` and ``"fista"`` require
+            ``adaptive_eta=True``.
         k_scale: Primal-weight (k) scaling control. ``None`` disables it;
             otherwise a float sets a symmetric clamp band
             ``[1/k_scale, k_scale]`` for ``k`` (default ``100`` →
@@ -1895,8 +2353,9 @@ def solve(
             ``k_init``.
         k_theta: Smoothing coefficient for the log-space primal-weight update at
             each restart (default 0.5 = geometric mean of the movement-based
-            target and the current weight, matching PDLP). Smaller = slower
-            adaptation. Only used when ``k_scale`` is set.
+            target and the current weight, matching PDLP), or ``"adaptive"`` for
+            ``jaddle_linear.solve``'s trust-region adaptation on ``log k``.
+            Smaller = slower adaptation. Only used when ``k_scale`` is set.
         k_init: Initial primal weight ``k``. ``None`` (default) initialises it to
             the PDLP heuristic ``||c|| / ||b||`` (objective vs RHS norms), where
             ``c = grad(objective)(0)`` and ``b = -[c_eq(0); c_ineq(0)]``, or
@@ -1943,6 +2402,15 @@ def solve(
         restart_decay: Sufficient-progress threshold (default 0.2). A restart
             fires early when the merit drops below this fraction of the merit at
             the last restart.
+        necessary_decay: Necessary-decay threshold for cuPDLP's stalling
+            restart (default 0.8). A restart fires when the merit is below
+            ``necessary_decay`` × the merit at the last restart and has risen
+            compared to the previous epoch. Set to ``0.0`` to disable.
+        artificial_restart_fraction: cuPDLP's artificial restart fraction
+            (default 0.36). Fires when the current cycle has run for at least
+            this fraction of total epochs while merit remains above
+            ``necessary_decay`` × the cycle-start merit. Set to ``0.0`` or
+            ``None`` to disable.
         iterations_per_epoch_decay: Multiplicative decay applied to
             ``iterations_per_epoch`` after each restart (default 1.0 = no
             decay). Values < 1 shrink the epoch length at each restart to spend
@@ -2052,12 +2520,25 @@ def solve(
     consts = getattr(cp, "_consts", None)
     solve_cp, from_scaled, obj_scale = cp, None, 1.0
     if gradient_scaling:
-        if initial_solution is None:
-            initial_solution = cp.initial_solution()
+        was_default_init = initial_solution is None
+        if was_default_init:
+            if type(cp).initial_solution is JaddleCP.initial_solution:
+                f_dtype = _default_float_dtype()
+                x_struct = jax.ShapeDtypeStruct((cp.num_variables,), f_dtype)
+                m_eq_i = jax.eval_shape(cp.constraints_eq, x_struct).shape[0]
+                m_ineq_i = jax.eval_shape(cp.constraints_ineq, x_struct).shape[0]
+                initial_solution = SaddleState(
+                    primal=_dev_zeros((cp.num_variables,), f_dtype, False),
+                    dual_ineq=_dev_zeros((m_ineq_i,), f_dtype, False),
+                    dual_eq=_dev_zeros((m_eq_i,), f_dtype, False),
+                )
+            else:
+                initial_solution = cp.initial_solution()
         solve_cp, to_scaled, from_scaled, sigma = _gradient_scaled(
             cp, initial_solution.primal, gradient_scaling_probes, consts
         )
-        initial_solution = to_scaled(initial_solution)
+        if not was_default_init or type(cp).initial_solution is not JaddleCP.initial_solution:
+            initial_solution = jax.jit(to_scaled)(initial_solution)
         obj_scale = float(sigma)
 
     _build_chunk, carry = _device_solver(
@@ -2086,6 +2567,8 @@ def solve(
         epochs_per_restart=epochs_per_restart,
         restart_multiplier=restart_multiplier,
         restart_decay=restart_decay,
+        necessary_decay=necessary_decay,
+        artificial_restart_fraction=artificial_restart_fraction,
         iterations_per_epoch_decay=iterations_per_epoch_decay,
         iterations_per_epoch_min=iterations_per_epoch_min,
         diag_adapt=diag_adapt,
@@ -2135,7 +2618,7 @@ def make_solver(
     primal_grad_norm_tolerance=1e-2,
     primal_feasibility_tolerance=1e-3,
     complementarity_slack_tolerance=1e-3,
-    weight_function=lambda _: 1.0,
+    weight_function=None,
     average=True,
     report_best=True,
     update_mode="alternating",
@@ -2148,6 +2631,8 @@ def make_solver(
     epochs_per_restart=None,
     restart_multiplier=1.0,
     restart_decay=0.2,
+    necessary_decay=0.8,
+    artificial_restart_fraction=0.36,
     iterations_per_epoch_min=100,
     diag_adapt=True,
     diag_theta=0.5,
@@ -2226,6 +2711,8 @@ def make_solver(
             epochs_per_restart=epochs_per_restart,
             restart_multiplier=restart_multiplier,
             restart_decay=restart_decay,
+            necessary_decay=necessary_decay,
+            artificial_restart_fraction=artificial_restart_fraction,
             iterations_per_epoch_decay=1.0,
             iterations_per_epoch_min=min(
                 iterations_per_epoch_min, iterations_per_epoch
@@ -2639,6 +3126,9 @@ def _equilibrate_kkt(Q, A, ruiz_iterations, pc_iterations):
     Q_block = sp.csr_matrix((n, n)) if low_rank else Q
     kkt = abs(sp.bmat([[Q_block, A.T], [A, None]], format="csr"))
     scale = np.ones(kkt.shape[0])
+    indptr, indices, data = kkt.indptr, kkt.indices, kkt.data
+    nonempty = np.diff(indptr) > 0
+    starts = indptr[:-1][nonempty]
     if low_rank:
         root_diag = np.sqrt(np.maximum(Q.diagonal(), 0.0))
         abs_q, abs_F = np.abs(Q.q), np.abs(Q.F)
@@ -2650,9 +3140,14 @@ def _equilibrate_kkt(Q, A, ruiz_iterations, pc_iterations):
         return s * s * abs_q + s * (abs_F @ (abs_F.T @ s))
 
     def sweep(kind):
-        scaled = kkt @ sp.diags(scale)
-        reduced = scaled.max(axis=1).toarray() if kind == "max" else scaled.sum(axis=1)
-        norms = scale * np.asarray(reduced).ravel()
+        reduced = np.zeros(kkt.shape[0])
+        if starts.size:
+            sd = data * scale[indices]
+            if kind == "max":
+                reduced[nonempty] = np.maximum.reduceat(sd, starts)
+            else:
+                reduced[nonempty] = np.add.reduceat(sd, starts)
+        norms = scale * reduced
         if low_rank:
             rows = q_rows(scale[:n], kind)
             norms[:n] = (
@@ -2745,7 +3240,57 @@ def _matvec(M, v):
         return M.q * v + jnp.matmul(M.F, Ftv, precision="highest")
     if isinstance(M, jax.Array):
         return jnp.matmul(M, v, precision="highest")
-    return M @ v
+    return spmv(M, v)
+
+
+def _scipy_to_gpu_csr(M_scipy, M_dev, dtype, force_batched=False):
+    """Build host-sorted device CSR ``(data, indices, indptr)`` for a sparse
+    GPU matrix when large enough (or batched for ``vmap`` SpMM), else ``None``."""
+    import scipy.sparse as sp
+    from jax.experimental.sparse import BCOO
+
+    if not isinstance(M_dev, BCOO):
+        return None
+    if not (
+        M_dev.nse > 0
+        and M_dev.shape[0] > 0
+        and M_dev.shape[1] > 0
+        and M_dev.indices_sorted
+        and M_dev.data.dtype.itemsize >= 4
+        and any(d.platform == "gpu" for d in M_dev.data.devices())
+    ):
+        return None
+    threshold = 750_000 if M_dev.data.dtype.itemsize == 8 else 500_000
+    if not force_batched and M_dev.nse < threshold:
+        return None
+    M_csr = sp.csr_matrix(M_scipy).sorted_indices()
+    M_csr.sum_duplicates()
+    return (
+        jax.device_put(M_csr.data.astype(np.dtype(dtype))),
+        jax.device_put(M_csr.indices.astype(np.int32)),
+        jax.device_put(M_csr.indptr.astype(np.int32)),
+    )
+
+
+def _csr_linear_matvec(A_csr, A_T_csr, shape, x):
+    """CSR SpMV with explicit transpose CSR VJP; lowers ``vmap`` to cuSPARSE
+    ``csr_matmat`` in both forward and backward passes."""
+    from jaddle.jaddle_linear import _csr_spmv
+
+    m, n = shape
+
+    @jax.custom_vjp
+    def _mv(v):
+        return _csr_spmv(A_csr[0], A_csr[1], A_csr[2], v, m, n)
+
+    def _mv_fwd(v):
+        return _mv(v), None
+
+    def _mv_bwd(_, ct):
+        return (_csr_spmv(A_T_csr[0], A_T_csr[1], A_T_csr[2], ct, n, m),)
+
+    _mv.defvjp(_mv_fwd, _mv_bwd)
+    return _mv(x)
 
 
 def _norm(v):
@@ -2756,45 +3301,78 @@ def _norm(v):
 def _scaled_qp_cp(matrices, c_s, b_eq_s, b_ineq_s, c_norm, b_norm):
     """The ``JaddleCP`` of a KKT-scaled QP, with the QP certificate (in the
     problem's own units) as its ``residuals``. ``matrices`` is
-    ``(Q_s, A_eq_s, A_eq_T, A_ineq_s, A_ineq_T, lower_s, upper_s, d, e_eq,
+    ``(Q_s, Q_csr, A_s, A_csr, A_T_csr, m_eq, lower_s, upper_s, d, e_eq,
     e_ineq)``: the scaled data and the variable and row scales. ``c_norm``
     and ``b_norm`` are the l2 norms of the unscaled ``c`` and ``b``."""
-    Q_s, A_eq_s, A_eq_T, A_ineq_s, A_ineq_T, lower_s, upper_s, d, e_eq, e_ineq = (
-        matrices
-    )
+    Q_s, Q_csr, A_s, A_csr, A_T_csr, m_eq, lower_s, upper_s, d, e_eq, e_ineq = matrices
+    b_s = jnp.concatenate([b_eq_s, b_ineq_s])
+    m_total = A_s.shape[0]
+    n = c_s.shape[0]
+
+    def _Q_mv(x):
+        if Q_csr is not None:
+            from jaddle.jaddle_linear import _csr_spmv
+
+            return _csr_spmv(Q_csr[0], Q_csr[1], Q_csr[2], x, n, n)
+        return _matvec(Q_s, x)
+
+    def _A_mv(x):
+        if m_total == 0:
+            return jnp.zeros(0, x.dtype)
+        if A_csr is not None:
+            return _csr_linear_matvec(A_csr, A_T_csr, (m_total, n), x)
+        return _matvec(A_s, x)
+
+    def _AT_mv(y, x_like):
+        if m_total == 0:
+            return jnp.zeros_like(x_like)
+        if A_T_csr is not None:
+            from jaddle.jaddle_linear import _csr_spmv
+
+            return _csr_spmv(A_T_csr[0], A_T_csr[1], A_T_csr[2], y, n, m_total)
+        if isinstance(A_s, jax.Array):
+            return jnp.matmul(A_s.T, y, precision="highest")
+        import jax.experimental.sparse as _jsp
+
+        dt = jnp.result_type(A_s.data, y)
+        if jnp.dtype(dt).itemsize < 4:
+            return _jsp.bcoo_dot_general(
+                A_s,
+                y,
+                dimension_numbers=(([0], [0]), ([], [])),
+                preferred_element_type=jnp.float32,
+            ).astype(dt)
+        return _jsp.bcoo_dot_general(
+            A_s, y, dimension_numbers=(([0], [0]), ([], []))
+        )
 
     def objective(x):
         # Q is symmetric, so the gradient is Qx + c: one product with Q,
         # where differentiating xᵀQx would take a second with Qᵀ.
-        Qx = jax.lax.stop_gradient(_matvec(Q_s, x))
+        Qx = jax.lax.stop_gradient(_Q_mv(x))
         return x @ Qx - 0.5 * jax.lax.stop_gradient(x) @ Qx + c_s @ x
 
-    def residuals(state):
-        # _qp_certificate on the scaled problem: a residual of the original
-        # is the scaled one over its row's or column's scale, and the
-        # objectives and bound terms are the same numbers in either.
+    def constraints_stacked(x):
+        return _A_mv(x) - b_s
+
+    def residuals_with_obj(state):
         x = state.primal
-        Qx = _matvec(Q_s, x)
-        reduced_cost = (
-            Qx
-            + c_s
-            + _matvec(A_eq_T, state.dual_eq)
-            + _matvec(A_ineq_T, state.dual_ineq)
-        )
+        y = _dual_stack(state)
+        Qx = _Q_mv(x)
+        reduced_cost = Qx + c_s + _AT_mv(y, x)
         at_lower = (reduced_cost > 0) & jnp.isfinite(lower_s)
         at_upper = (reduced_cost < 0) & jnp.isfinite(upper_s)
         bound_term = jnp.sum(
             reduced_cost
             * jnp.where(at_lower, lower_s, jnp.where(at_upper, upper_s, 0.0))
         )
-        dual_residual = _norm(
-            jnp.where(at_lower | at_upper, 0.0, reduced_cost) / d
-        )
+        dual_residual = _norm(jnp.where(at_lower | at_upper, 0.0, reduced_cost) / d)
+        res = _A_mv(x) - b_s
         primal_residual = _norm(
             jnp.concatenate(
                 [
-                    (_matvec(A_eq_s, x) - b_eq_s) / e_eq,
-                    jnp.maximum(_matvec(A_ineq_s, x) - b_ineq_s, 0.0) / e_ineq,
+                    res[:m_eq] / e_eq,
+                    jnp.maximum(res[m_eq:], 0.0) / e_ineq,
                 ]
             )
         )
@@ -2806,21 +3384,26 @@ def _scaled_qp_cp(matrices, c_s, b_eq_s, b_ineq_s, c_norm, b_norm):
             + bound_term
         )
         return (
+            primal_objective,
             dual_residual / (1 + jnp.maximum(c_norm, _norm(Qx / d))),
             primal_residual / (1 + b_norm),
             jnp.abs(primal_objective - dual_objective)
             / (1 + jnp.abs(primal_objective) + jnp.abs(dual_objective)),
         )
 
-    return JaddleCP(
-        num_variables=c_s.shape[0],
+    cp = JaddleCP(
+        num_variables=n,
         objective=objective,
-        constraints_eq=lambda x: _matvec(A_eq_s, x) - b_eq_s,
-        constraints_ineq=lambda x: _matvec(A_ineq_s, x) - b_ineq_s,
+        constraints_eq=lambda x: constraints_stacked(x)[:m_eq],
+        constraints_ineq=lambda x: constraints_stacked(x)[m_eq:],
         lower_bounds=lower_s,
         upper_bounds=upper_s,
-        residuals=residuals,
+        residuals=lambda state: residuals_with_obj(state)[1:],
     )
+    cp._residuals_with_obj = residuals_with_obj
+    cp._constraints_stacked = constraints_stacked
+    cp._grad_primal = lambda x, y: _Q_mv(x) + c_s + _AT_mv(y, x)
+    return cp
 
 
 def _check_low_rank(Q, n):
@@ -2846,6 +3429,7 @@ def _scale_qp(
     ruiz_iterations,
     pc_iterations,
     factor_Q=False,
+    force_batched_csr=False,
 ):
     """Check a QP's matrices and KKT-scale them. Returns the matrices as
     scipy CSR (``None`` blocks as empty ones; Q as a ``LowRankPSD`` if given
@@ -2881,6 +3465,7 @@ def _scale_qp(
 
     A_eq, A_ineq = block(A_eq), block(A_ineq)
     m_eq = A_eq.shape[0]
+    A_all = sp.vstack([A_eq, A_ineq], format="csr")
     lower = (
         np.full(n, -np.inf) if lower_bounds is None else np.asarray(lower_bounds, float)
     )
@@ -2890,7 +3475,7 @@ def _scale_qp(
 
     d, e = _equilibrate_kkt(
         Q if factor is None else factor,
-        sp.vstack([A_eq, A_ineq]),
+        A_all,
         ruiz_iterations,
         pc_iterations,
     )
@@ -2899,25 +3484,38 @@ def _scale_qp(
     # precision; the vectors, and so the iterates, are at least float32.
     matrix_dtype = jo.jaddle_dtype()
     dtype = _wide(matrix_dtype)
-    A_eq_scipy = sp.diags(e[:m_eq]) @ A_eq @ D
-    A_ineq_scipy = sp.diags(e[m_eq:]) @ A_ineq @ D
+    np_dtype = np.dtype(dtype)
+    np_mat_dtype = np.dtype(matrix_dtype)
+    if factor is None:
+        Q_scipy = D @ Q @ D
+        Q_dev = _device_matrix(Q_scipy, matrix_dtype)
+        Q_csr = _scipy_to_gpu_csr(Q_scipy, Q_dev, matrix_dtype, force_batched_csr)
+    else:
+        Q_dev = LowRankPSD(
+            *(jax.device_put(np.asarray(a, dtype=np_mat_dtype)) for a in factor.scaled(d))
+        )
+        Q_csr = None
+
+    A_scipy = sp.diags(e) @ A_all @ D
+    A_dev = _device_matrix(A_scipy, matrix_dtype)
+    A_csr = _scipy_to_gpu_csr(A_scipy, A_dev, matrix_dtype, force_batched_csr)
+    A_T_csr = (
+        _scipy_to_gpu_csr(A_scipy.T, A_dev, matrix_dtype, force_batched=True)
+        if A_csr is not None
+        else None
+    )
     matrices = (
-        (
-            _device_matrix(D @ Q @ D, matrix_dtype)
-            if factor is None
-            else LowRankPSD(
-                *(jnp.asarray(a, dtype=matrix_dtype) for a in factor.scaled(d))
-            )
-        ),
-        _device_matrix(A_eq_scipy, matrix_dtype),
-        _device_matrix(A_eq_scipy.T, matrix_dtype),
-        _device_matrix(A_ineq_scipy, matrix_dtype),
-        _device_matrix(A_ineq_scipy.T, matrix_dtype),
-        jnp.asarray(lower / d, dtype=dtype),
-        jnp.asarray(upper / d, dtype=dtype),
-        jnp.asarray(d, dtype=dtype),
-        jnp.asarray(e[:m_eq], dtype=dtype),
-        jnp.asarray(e[m_eq:], dtype=dtype),
+        Q_dev,
+        Q_csr,
+        A_dev,
+        A_csr,
+        A_T_csr,
+        m_eq,
+        jax.device_put(np.asarray(lower / d, dtype=np_dtype)),
+        jax.device_put(np.asarray(upper / d, dtype=np_dtype)),
+        jax.device_put(np.asarray(d, dtype=np_dtype)),
+        jax.device_put(np.asarray(e[:m_eq], dtype=np_dtype)),
+        jax.device_put(np.asarray(e[m_eq:], dtype=np_dtype)),
     )
     return Q, A_eq, A_ineq, lower, upper, d, e, matrices
 
@@ -3022,22 +3620,29 @@ def quadratic_program(
     b_eq = np.asarray(b_eq, dtype=np.float64) if m_eq else np.zeros(0)
     b_ineq = np.asarray(b_ineq, dtype=np.float64) if A_ineq.shape[0] else np.zeros(0)
     dtype = _wide(jo.jaddle_dtype())  # iterates at least float32
+    np_dtype = np.dtype(dtype)
     cp = _scaled_qp_cp(
         matrices,
-        jnp.asarray(d * c, dtype=dtype),
-        jnp.asarray(e[:m_eq] * b_eq, dtype=dtype),
-        jnp.asarray(e[m_eq:] * b_ineq, dtype=dtype),
+        jax.device_put(np.asarray(d * c, dtype=np_dtype)),
+        jax.device_put(np.asarray(e[:m_eq] * b_eq, dtype=np_dtype)),
+        jax.device_put(np.asarray(e[m_eq:] * b_ineq, dtype=np_dtype)),
         float(np.linalg.norm(c)),
         float(np.linalg.norm(np.concatenate([b_eq, b_ineq]))),
     )
     if initial_solution is not None:
         initial_solution = SaddleState(
-            primal=jnp.asarray(np.asarray(initial_solution.primal) / d, dtype=dtype),
-            dual_ineq=jnp.asarray(
-                np.asarray(initial_solution.dual_ineq) / e[m_eq:], dtype=dtype
+            primal=jax.device_put(
+                np.asarray(np.asarray(initial_solution.primal) / d, dtype=np_dtype)
             ),
-            dual_eq=jnp.asarray(
-                np.asarray(initial_solution.dual_eq) / e[:m_eq], dtype=dtype
+            dual_ineq=jax.device_put(
+                np.asarray(
+                    np.asarray(initial_solution.dual_ineq) / e[m_eq:], dtype=np_dtype
+                )
+            ),
+            dual_eq=jax.device_put(
+                np.asarray(
+                    np.asarray(initial_solution.dual_eq) / e[:m_eq], dtype=np_dtype
+                )
             ),
         )
     # The KKT scaling has already equilibrated the rows.
@@ -3135,6 +3740,7 @@ def make_qp_solver(
         ruiz_iterations,
         pc_iterations,
         factor_Q,
+        force_batched_csr=True,
     )
     m_eq, m_ineq = A_eq.shape[0], A_ineq.shape[0]
     dtype = _wide(jo.jaddle_dtype())  # iterates at least float32

@@ -146,8 +146,8 @@ SCRIPT = textwrap.dedent(
     # iterates) are float32.
     scaled = jc._scale_qp(qp["Q"], 3000, qp["A_eq"], qp["A_ineq"],
                           qp["lower_bounds"], qp["upper_bounds"], 10, 1)[-1]
-    assert all(m.dtype == jnp.float16 for m in scaled[:5])
-    assert all(v.dtype == jnp.float32 for v in scaled[5:])
+    assert all(m.dtype == jnp.float16 for m in (scaled[0], scaled[2]))
+    assert all(v.dtype == jnp.float32 for v in scaled[6:])
     print("OK")
     """
 )
