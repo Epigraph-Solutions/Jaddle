@@ -4,6 +4,7 @@
 /articles
 /results
 /jaddle.egg-info
+/jaddle-cognito/settings
 *.pyc
 /build
 /venv
