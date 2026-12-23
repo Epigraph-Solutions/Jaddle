@@ -1131,6 +1131,7 @@ or `max_seconds` when that may happen.
 | `restarts`, `epochs_per_restart` | `True`, `None` | Adaptive restarts (`epochs_per_restart=None` = no cycle cap). |
 | `diag_adapt`, `diag_theta`, `diag_clamp` | `True`, `0.5`, `10.0` | Per-coordinate diagonal step metric, adapted at each restart. |
 | `gradient_scaling` | `True` | Rescale the objective and constraint rows by their gradients at the start point. |
+| `variable_scaling` | `False` | Also rescale the variables, by equilibrating the Hessian and Jacobian at the start point. For variables in mismatched units; costs about 1000 gradients up front. |
 | `initial_solution`, `initial_opt_state` | `None` | Warm start. |
 | `device`, `precision` | `None`, `None` | As for `jl.solve`. Iterates are at least float32, so `"float16"` runs a general problem in float32. |
 

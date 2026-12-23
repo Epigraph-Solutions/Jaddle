@@ -222,6 +222,135 @@ def _gradient_scales(cp, x0, probes):
     return scale(_dot(grad_f, grad_f)), scale(row_norm2)
 
 
+# variable_scaling's sweeps, each of ``probes`` products with the Jacobian, its
+# transpose and the Hessian.
+_VARIABLE_SCALING_SWEEPS = 20
+
+
+def _variable_scales(cp, x0, probes):
+    """Variable scales ``d`` (``x = d * u``) that equilibrate the KKT matrix
+    ``[[σH, Jᵀ], [J, 0]]`` of ``cp`` at ``x0`` (``H`` the objective's Hessian,
+    ``J`` the constraints' Jacobian), as ``_equilibrate_kkt`` does for a QP
+    but without forming it. Each sweep sets the rows of ``J D`` and the scaled
+    objective gradient to norm 1, then divides ``d`` by the root of its
+    columns' norms, estimated from ``probes`` random products as in
+    ``_gradient_scales``. A variable in no row and without curvature keeps 1;
+    the scales are clamped to ``[1/clip, clip]``. Deterministic and
+    traceable."""
+
+    def stacked(x):
+        return jnp.concatenate([cp.constraints_eq(x), cp.constraints_ineq(x)])
+
+    def reciprocal(v):
+        return jnp.where(v > 0.0, 1.0 / jnp.where(v > 0.0, v, 1.0), 1.0)
+
+    n, dtype = x0.shape[0], x0.dtype
+    m = jax.eval_shape(stacked, x0).shape[0]
+    grad = jax.grad(cp.objective)
+    grad0 = grad(x0)
+    _, vjp = jax.vjp(stacked, x0)
+
+    def sweep(d, key):
+        key_v, key_w = jax.random.split(key)
+        V = jax.random.rademacher(key_v, (probes, n), dtype=dtype)
+        W = jax.random.rademacher(key_w, (probes, m), dtype=dtype)
+        sigma = reciprocal(jnp.linalg.norm(d * grad0))
+        HV = jax.vmap(lambda v: jax.jvp(grad, (x0,), (d * v,))[1])(V)
+        norm2 = jnp.mean((sigma * d * HV) ** 2, axis=0)
+        if m:
+            JV = jax.vmap(lambda v: jax.jvp(stacked, (x0,), (d * v,))[1])(V)
+            e = reciprocal(jnp.sqrt(jnp.mean(JV**2, axis=0)))
+            JTW = jax.vmap(lambda w: vjp(e * w)[0])(W)
+            norm2 = norm2 + jnp.mean((d * JTW) ** 2, axis=0)
+        d = d * jnp.sqrt(reciprocal(jnp.sqrt(norm2)))
+        return (
+            jnp.clip(d, 1.0 / _GRADIENT_SCALING_CLIP, _GRADIENT_SCALING_CLIP),
+            None,
+        )
+
+    keys = jax.random.split(jax.random.PRNGKey(0), _VARIABLE_SCALING_SWEEPS)
+    d, _ = jax.lax.scan(sweep, jnp.ones(n, dtype), keys)
+    return d
+
+
+def _variable_scaled(cp, d):
+    """``cp`` in the variables ``u = x / d``. Returns ``(scaled_cp, to_scaled,
+    from_scaled)``; the duals are unchanged. The scaled problem's residuals
+    are ``cp``'s own, at ``x = d * u``, so the convergence test keeps its
+    units."""
+
+    def from_scaled(state):
+        return state._replace(primal=d * state.primal)
+
+    def to_scaled(state):
+        return state._replace(primal=state.primal / d)
+
+    own_residuals = getattr(cp, "residuals", None)
+    own_with_obj = getattr(cp, "_residuals_with_obj", None)
+    own_with_raw = getattr(cp, "_residuals_with_raw", None)
+
+    def residuals_with_obj(state):
+        x = from_scaled(state)
+        if own_with_obj is not None:
+            return own_with_obj(x)
+        if own_residuals is not None:
+            return cp.objective(x.primal), *own_residuals(x)
+        return _kkt_residuals(cp, x)
+
+    scaled_cp = JaddleCP(
+        num_variables=cp.num_variables,
+        objective=lambda u: cp.objective(d * u),
+        constraints_eq=lambda u: cp.constraints_eq(d * u),
+        constraints_ineq=lambda u: cp.constraints_ineq(d * u),
+        lower_bounds=cp.lower_bounds / d,
+        upper_bounds=cp.upper_bounds / d,
+        dual_bound=cp.dual_bound,
+        residuals=lambda state: residuals_with_obj(state)[1:],
+    )
+    scaled_cp._residuals_with_obj = residuals_with_obj
+    if own_with_raw is not None or (own_residuals is None and own_with_obj is None):
+
+        def residuals_with_raw(state):
+            x = from_scaled(state)
+            if own_with_raw is not None:
+                *measures, raw = own_with_raw(x)
+            else:
+                *measures, raw = _kkt_residuals_with_raw(cp, x)
+            return *measures, raw._replace(primal=d * raw.primal)
+
+        scaled_cp._residuals_with_raw = residuals_with_raw
+    for name in ("_constraints_stacked", "_lagrangian_map"):
+        fn = getattr(cp, name, None)
+        if fn is not None:
+            setattr(scaled_cp, name, lambda u, fn=fn: fn(d * u))
+    if getattr(cp, "_batch_metrics", False):
+        scaled_cp._batch_metrics = True
+    return scaled_cp, to_scaled, from_scaled
+
+
+def _variable_scaled_at(cp, x0, probes, consts=None):
+    """``_variable_scaled`` with the scales ``_variable_scales`` gives at
+    ``x0``."""
+    if getattr(cp, "gradient_scales", None) is not None:
+        # From ``load_cp``: its callables have no forward mode, so the file
+        # holds these scales, and the gradient scales that go with them.
+        scales_fn = getattr(cp, "variable_scales", None)
+        if scales_fn is None:
+            raise ValueError(
+                "this file was saved without variable scales: save it again with "
+                "save_cp to solve it with variable_scaling=True"
+            )
+        d, sigma, e = scales_fn(projection_box(x0, cp.lower_bounds, cp.upper_bounds))
+        scaled = _variable_scaled(cp, d)
+        scaled[0].gradient_scales = lambda u: (sigma, e)
+        return scaled
+    d = _jit_bound(
+        lambda x, lb, ub: _variable_scales(cp, projection_box(x, lb, ub), probes),
+        consts,
+    )(x0, cp.lower_bounds, cp.upper_bounds)
+    return _variable_scaled(cp, d)
+
+
 def _gradient_scaled(cp, x0, probes, consts=None):
     """``cp`` with its objective and constraint rows rescaled by
     ``_gradient_scales`` at ``x0`` (the variables are untouched). Returns
@@ -305,11 +434,17 @@ def _gradient_scaled_from(cp, sigma, e):
         residuals=residuals,
     )
     scaled_cp._residuals_with_obj = residuals_with_obj
-    if orig_residuals is None and orig_residuals_with_obj is None:
+    orig_residuals_with_raw = getattr(cp, "_residuals_with_raw", None)
+    if orig_residuals_with_raw is not None or (
+        orig_residuals is None and orig_residuals_with_obj is None
+    ):
 
         def residuals_with_raw(state):
             original = from_scaled(state)
-            obj, pgn, cb, cs, raw = _kkt_residuals_with_raw(cp, original)
+            if orig_residuals_with_raw is not None:
+                obj, pgn, cb, cs, raw = orig_residuals_with_raw(original)
+            else:
+                obj, pgn, cb, cs, raw = _kkt_residuals_with_raw(cp, original)
             scaled_raw = SaddleState(
                 primal=sigma * raw.primal,
                 dual_ineq=e_ineq * raw.dual_ineq,
@@ -332,6 +467,22 @@ def _gradient_scaled_from(cp, sigma, e):
     if getattr(cp, "_batch_metrics", False):
         scaled_cp._batch_metrics = True
     return scaled_cp, to_scaled, from_scaled, sigma
+
+
+def _composed(steps):
+    """The ``(to_scaled, from_scaled)`` pairs of successive scalings as one."""
+
+    def to_scaled(state):
+        for to_step, _ in steps:
+            state = to_step(state)
+        return state
+
+    def from_scaled(state):
+        for _, from_step in reversed(steps):
+            state = from_step(state)
+        return state
+
+    return to_scaled, from_scaled
 
 
 def _reported_point(carry, average):
@@ -2501,6 +2652,7 @@ def solve(
     diag_clamp=10.0,
     gradient_scaling=True,
     gradient_scaling_probes=16,
+    variable_scaling=False,
     precompile=True,
     device=None,
     precision=None,
@@ -2702,7 +2854,7 @@ def solve(
             ``σ = 1/‖∇f(x₀)‖₂``, ``e_i = 1/‖∇g_i(x₀)‖₂``, clamped to
             ``[1e-4, 1e4]`` (a zero gradient keeps 1). The variables are not
             touched, so this fixes rows and objectives in mismatched units but
-            not variables in mismatched units. The convergence test and the
+            not variables in mismatched units (see ``variable_scaling``). The convergence test and the
             returned duals stay in the problem's own units. Default ``True``
             (``quadratic_program``, which scales its matrices itself, turns it
             off unless asked).
@@ -2710,6 +2862,16 @@ def solve(
             Jacobian has at most this many rows or columns, and otherwise
             estimated from this many random Jacobian-vector products
             (default 16).
+        variable_scaling: When ``True``, also solve in rescaled variables
+            ``x = d * u``, with ``d`` equilibrating the problem's KKT matrix
+            (the objective's Hessian and the constraints' Jacobian) at the
+            start point. For variables in mismatched units, which otherwise
+            stall the solver. It costs 20 sweeps of
+            ``gradient_scaling_probes`` Jacobian, transposed-Jacobian and
+            Hessian products (about 1000 gradients) and needs functions that
+            can be differentiated twice. The convergence test and the returned
+            solution stay in the problem's own units. Default ``False``: on a
+            well-scaled problem it gains little.
         precompile: Compile the device loop before the timed loop starts
             (default ``True``), so ``"solve_seconds"`` measures iteration time
             rather than XLA compilation. The compile still counts against
@@ -2786,7 +2948,7 @@ def solve(
     # names it, so the compiled programs take it as an argument.
     consts = getattr(cp, "_consts", None)
     solve_cp, from_scaled, obj_scale = cp, None, 1.0
-    if gradient_scaling:
+    if gradient_scaling or variable_scaling:
         was_default_init = initial_solution is None
         if was_default_init:
             if type(cp).initial_solution is JaddleCP.initial_solution:
@@ -2801,12 +2963,22 @@ def solve(
                 )
             else:
                 initial_solution = cp.initial_solution()
-        solve_cp, to_scaled, from_scaled, sigma = _gradient_scaled(
-            cp, initial_solution.primal, gradient_scaling_probes, consts
-        )
+        steps = []  # (to_scaled, from_scaled) of each scaling, in order
+        if variable_scaling:
+            solve_cp, *step = _variable_scaled_at(
+                solve_cp, initial_solution.primal, gradient_scaling_probes, consts
+            )
+            steps.append(step)
+        if gradient_scaling:
+            x0 = steps[0][0](initial_solution).primal if steps else initial_solution.primal
+            solve_cp, *step, sigma = _gradient_scaled(
+                solve_cp, x0, gradient_scaling_probes, consts
+            )
+            steps.append(step)
+            obj_scale = float(sigma)
+        to_scaled, from_scaled = _composed(steps)
         if not was_default_init or type(cp).initial_solution is not JaddleCP.initial_solution:
             initial_solution = jax.jit(to_scaled)(initial_solution)
-        obj_scale = float(sigma)
 
     _build_chunk, carry = _device_solver(
         solve_cp,
@@ -2906,6 +3078,7 @@ def make_solver(
     diag_clamp=10.0,
     gradient_scaling=True,
     gradient_scaling_probes=16,
+    variable_scaling=False,
 ):
     """
     Build a pure-JAX solve function for a family of convex problems.
@@ -2945,14 +3118,22 @@ def make_solver(
 
     def solve_fn(params, initial_solution=None):
         cp = build_cp(params)
-        from_scaled = None
-        if gradient_scaling:
-            if initial_solution is None:
-                initial_solution = cp.initial_solution()
-            cp, to_scaled, from_scaled, _ = _gradient_scaled(
+        steps = []
+        if initial_solution is None and (gradient_scaling or variable_scaling):
+            initial_solution = cp.initial_solution()
+        if variable_scaling:
+            cp, *step = _variable_scaled_at(
                 cp, initial_solution.primal, gradient_scaling_probes
             )
-            initial_solution = to_scaled(initial_solution)
+            initial_solution = step[0](initial_solution)
+            steps.append(step)
+        if gradient_scaling:
+            cp, *step, _ = _gradient_scaled(
+                cp, initial_solution.primal, gradient_scaling_probes
+            )
+            initial_solution = step[0](initial_solution)
+            steps.append(step)
+        _, from_scaled = _composed(steps)
         build_chunk, carry = _device_solver(
             cp,
             optimiser=optimiser,
@@ -2992,9 +3173,7 @@ def make_solver(
         carry = build_chunk(iterations_per_epoch)(
             carry, jnp.asarray(n_epochs, carry["count"].dtype)
         )
-        solution = _reported_point(carry, average)
-        if from_scaled is not None:
-            solution = from_scaled(solution)
+        solution = from_scaled(_reported_point(carry, average))
         return SolveCoreResult(
             solution=solution,
             converged=carry["done"],
@@ -3026,8 +3205,8 @@ def save_cp(cp, path, *, platforms=None, vjp_order=1, gradient_scaling_probes=16
 
     Exported functions have no forward-mode derivatives and no batching, so a
     loaded CP cannot be used under ``vmap``. ``solve``'s
-    ``gradient_scaling`` needs both, so the scales are exported here too,
-    from the original callables, with ``gradient_scaling_probes`` fixed at
+    ``gradient_scaling`` and ``variable_scaling`` need both, so their scales
+    are exported here too, from the original callables, with ``gradient_scaling_probes`` fixed at
     save time (the loaded CP ignores ``solve``'s value). To save a family of
     problems ``build_cp(params)``, save a solver for it with ``save_solver``.
     """
@@ -3042,6 +3221,14 @@ def save_cp(cp, path, *, platforms=None, vjp_order=1, gradient_scaling_probes=16
     def exported(fn, *args, order=vjp_order):
         return _export.serialized(fn, args, platforms, order)
 
+    def variable_scales(x0):
+        # The variable scales, and the gradient scales of the scaled problem.
+        d = _variable_scales(cp, x0, gradient_scaling_probes)
+        sigma, e = _gradient_scales(
+            _variable_scaled(cp, d)[0], x0 / d, gradient_scaling_probes
+        )
+        return d, sigma, e
+
     arrays = {
         "fn_objective": exported(cp.objective, x),
         "fn_constraints_eq": exported(cp.constraints_eq, x),
@@ -3050,6 +3237,7 @@ def save_cp(cp, path, *, platforms=None, vjp_order=1, gradient_scaling_probes=16
         "fn_gradient_scales": exported(
             lambda x0: _gradient_scales(cp, x0, gradient_scaling_probes), x, order=0
         ),
+        "fn_variable_scales": exported(variable_scales, x, order=0),
     }
     if cp.dual_bound is not None:
         arrays["fn_dual_bound"] = exported(cp.dual_bound, d_ineq, d_eq)
@@ -3096,6 +3284,7 @@ def load_cp(path):
         residuals=wrap("residuals"),
     )
     cp.gradient_scales = wrap("gradient_scales")
+    cp.variable_scales = wrap("variable_scales")
     return cp
 
 

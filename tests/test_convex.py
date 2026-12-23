@@ -210,6 +210,81 @@ def test_gradient_scales_row_norms(m, probes, exact):
         assert ratio.min() > 0.5 and ratio.max() < 2.0
 
 
+def misscaled_variables_lp():
+    """An LP whose variables are in units of 10^U(-2, 2). Returns it, the
+    units (well-scaled variables = units * x), the well-scaled problem's
+    solution and tolerances for the given one."""
+    rng = np.random.default_rng(0)
+    m, n = 30, 60
+    A = rng.standard_normal((m, n))
+    b = A @ rng.uniform(0, 1, n) + rng.uniform(0.1, 1, m)
+    c = 5 * rng.standard_normal(n)
+    units = 10.0 ** rng.uniform(-2, 2, n)
+
+    def build(units):
+        return jc.JaddleCP(
+            num_variables=n,
+            objective=lambda x: c @ (units * x),
+            constraints_eq=lambda x: jnp.zeros(0),
+            constraints_ineq=lambda x: A @ (units * x) - b,
+            lower_bounds=jnp.zeros(n),
+            upper_bounds=10 / jnp.asarray(units),
+        )
+
+    tight = {key: 1e-8 for key in TOLS}
+    reference = jc.solve(build(np.ones(n)), max_epochs=2000, **tight)
+    assert reference["converged"]
+    tols = dict(
+        primal_grad_norm_tolerance=1e-5,
+        primal_feasibility_tolerance=1e-6,
+        complementarity_slack_tolerance=1e-6,
+    )
+    return build(units), units, reference["solution"], tols
+
+
+def test_variable_scaling_fixes_misscaled_variables():
+    cp, units, expected, tols = misscaled_variables_lp()
+    # 285 epochs without the scaling, 10 with it.
+    plain = jc.solve(cp, max_epochs=100, **tols)
+    assert not plain["converged"]
+    result = jc.solve(cp, max_epochs=100, variable_scaling=True, **tols)
+    assert result["stop_reason"] == "certificate"
+    # The solution is in the given units, and the test was on them too.
+    np.testing.assert_allclose(units * result["solution"].primal, expected.primal, atol=1e-3)
+    np.testing.assert_allclose(result["solution"].dual_ineq, expected.dual_ineq, atol=1e-3)
+    residuals = jc._kkt_residuals(cp, result["solution"])[1:]
+    assert float(residuals[0]) <= 1.01 * tols["primal_grad_norm_tolerance"]
+    assert float(residuals[1]) <= 1.01 * tols["primal_feasibility_tolerance"]
+    # A warm start is in the given units as well.
+    warm = jc.solve(
+        cp,
+        max_epochs=300,
+        variable_scaling=True,
+        initial_solution=result["solution"],
+        **tols,
+    )
+    assert warm["converged"] and warm["epochs"] <= 2
+
+
+def test_variable_scales_edge_cases():
+    # A variable in no row and with no curvature keeps scale 1, and there may
+    # be no constraints at all.
+    d = jc._variable_scales(
+        jc.JaddleCP(
+            num_variables=3,
+            objective=lambda x: 1e4 * x[0] ** 2 + x[1] ** 2 + x[2],
+            constraints_eq=lambda x: jnp.zeros(0),
+            constraints_ineq=lambda x: jnp.zeros(0),
+            lower_bounds=-jnp.ones(3),
+            upper_bounds=jnp.ones(3),
+        ),
+        jnp.ones(3),
+        16,
+    )
+    assert float(d[2]) == 1.0
+    np.testing.assert_allclose(d[1] / d[0], 100.0, rtol=1e-2)
+
+
 def test_gradient_scaling_zero_gradient_row():
     # ‖x‖² <= 1 has a zero gradient at the start point x0 = 0: its scale
     # stays 1, and the solve still certifies.
@@ -334,6 +409,8 @@ def exact_scaled_projection(a, s):
         {"restarts": True, "average": True},
         {"update_mode": "extragradient", "restarts": True, "diag_adapt": True},
         {"gradient_scaling": True},
+        {"variable_scaling": True},
+        {"variable_scaling": True, "gradient_scaling": False},
     ],
 )
 def test_make_solver_matches_solve(options):
@@ -874,6 +951,24 @@ def test_save_load_cp_solves_like_original(tmp_path):
     np.testing.assert_allclose(
         result["solution"].primal, original["solution"].primal, atol=1e-6
     )
+
+
+def test_save_load_cp_variable_scaling(tmp_path):
+    cp, _, expected, tols = misscaled_variables_lp()
+    path = tmp_path / "lp.jcp"
+    jc.save_cp(cp, path)
+    loaded = jc.load_cp(path)
+    result = jc.solve(loaded, variable_scaling=True, max_epochs=300, **tols)
+    original = jc.solve(cp, variable_scaling=True, max_epochs=300, **tols)
+    assert result["converged"]
+    assert result["epochs"] == original["epochs"]
+    np.testing.assert_allclose(
+        result["solution"].primal, original["solution"].primal, rtol=1e-6, atol=1e-9
+    )
+    # A file from before the scales were saved.
+    loaded.variable_scales = None
+    with pytest.raises(ValueError, match="save it again"):
+        jc.solve(loaded, variable_scaling=True, max_epochs=1)
 
 
 def test_save_load_cp_values_and_gradients(tmp_path):

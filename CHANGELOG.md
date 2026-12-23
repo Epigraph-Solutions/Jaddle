@@ -8,6 +8,14 @@
   (`feed_lean`) waits for the first root LP, crosses it over to a vertex and
   starts its tree from that basis. `result["lean_feed"]["shared_root"]`
   reports the wait and the crossover.
+- `variable_scaling` in `jc.solve`, `jc.make_solver` and `js.solve` (off by
+  default): solves in rescaled variables that equilibrate the KKT matrix at
+  the start point, estimated from random Jacobian and Hessian products
+  without forming either. `gradient_scaling` cannot fix variables in
+  mismatched units. With each variable of the five `benchmark_convex.py`
+  problems in units of 10^U(-2, 2), none solves to 1e-5 in 400 epochs of 200
+  iterations without it and all five do with it. `save_cp` stores the scales;
+  files saved before this need saving again to use it.
 
 ### Changed
 

@@ -281,6 +281,38 @@ def test_no_two_steps_share_a_minibatch_key(monkeypatch, variance_reduction):
     assert len(set(keys)) == len(keys)
 
 
+@pytest.mark.parametrize("gradient_scaling", [True, False])
+@pytest.mark.parametrize("variance_reduction", ["svrg", "vreg"])
+def test_variable_scaling(variance_reduction, gradient_scaling):
+    """simplex_least_squares, with its variables in mismatched units."""
+    rng = np.random.default_rng(0)
+    n, m = 2000, 10
+    units = 10.0 ** np.random.default_rng(1).uniform(-2, 2, m)
+    A = rng.standard_normal((n, m))
+    b = A @ rng.dirichlet(np.ones(m)) + 0.1 * rng.standard_normal(n)
+    scp = js.JaddleCPStochastic(
+        num_variables=m,
+        lower_bounds=jnp.zeros(m),
+        upper_bounds=jnp.full(m, jnp.inf),
+        objective=lambda x, ex: 0.5 * (ex["a"] @ x - ex["b"]) ** 2,
+        objective_data=dict(a=A * units, b=b),
+        constraints_eq_det=lambda x: jnp.array([units @ x - 1.0]),
+    )
+    expected = jc.solve(simplex_least_squares().full_cp(), **TOLS)["solution"]
+    settings = dict(
+        variance_reduction=variance_reduction,
+        gradient_scaling=gradient_scaling,
+        max_epochs=150,
+        **{key: 1e-4 for key in TOLS},
+    )
+    assert not solve(scp, **settings)["converged"]
+    result = solve(scp, variable_scaling=True, **settings)
+    assert result["stop_reason"] == "certificate"
+    np.testing.assert_allclose(
+        units * result["solution"].primal, expected.primal, atol=1e-2
+    )
+
+
 def test_eval_chunk_size_and_precision():
     scp = simplex_least_squares(n=500)
     result = solve(scp, eval_chunk_size=128, precision="float32", **LOOSE)

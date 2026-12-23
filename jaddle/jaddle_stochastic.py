@@ -673,6 +673,22 @@ class JaddleCPStochastic:
         )
 
 
+def _variable_scaled_oracle(oracle, d):
+    """``oracle`` in the variables ``u = x / d`` (see
+    ``jaddle_convex._variable_scaled``)."""
+
+    def scaled(fn):
+        return None if fn is None else lambda u, *sample: fn(d * u, *sample)
+
+    return jc.GradientOracle(
+        draw=oracle.draw,
+        lagrangian_map=scaled(oracle.lagrangian_map),
+        constraints=scaled(oracle.constraints),
+        lagrangian_map_stoch=scaled(oracle.lagrangian_map_stoch),
+        lagrangian_map_det=scaled(oracle.lagrangian_map_det),
+    )
+
+
 def _scaled_oracle(oracle, sigma, e_eq, e_ineq):
     """``oracle`` for the gradient-scaled problem ``σf, e g`` (see
     ``jaddle_convex._gradient_scaled``)."""
@@ -774,6 +790,7 @@ def solve(
     gradient_scaling=True,
     gradient_scaling_probes=16,
     gradient_scaling_samples=4096,
+    variable_scaling=False,
     precompile=True,
     device=None,
     precision=None,
@@ -828,8 +845,8 @@ def solve(
         iterations_per_epoch: Iterations per epoch. ``None`` (default) is
             ``max(100, ceil(max N / batch_size))``.
         gradient_scaling_samples: Maximum number of evenly-spaced examples
-            used to estimate ``gradient_scaling`` and initial primal weight
-            ``k_init`` (default 4096; ``None`` uses the full dataset).
+            used to estimate the ``gradient_scaling`` and
+            ``variable_scaling`` scales and the initial primal weight ``k_init`` (default 4096; ``None`` uses the full dataset).
 
     Returns:
         dict: As ``jaddle_convex.solve``: ``"solution"`` (a ``SaddleState`` in
@@ -940,10 +957,27 @@ def solve(
     )
     need_k_init = k_scaling and k_init is None and m_total > 0
 
-    solve_cp, from_scaled, obj_scale = full, None, 1.0
+    solve_cp, obj_scale = full, 1.0
+    steps = []  # (to_scaled, from_scaled) of each scaling, in order
+    sub_full = full if sub_scp is scp else sub_scp.full_cp(eval_chunk_size)
+    sub_consts = consts if sub_scp is scp else sub_scp._consts()
+    if variable_scaling:
+        unscaled = sub_full
+
+        def _variable_setup(x_init, lb, ub):
+            x0 = projection_box(x_init, lb, ub)
+            return jc._variable_scales(unscaled, x0, gradient_scaling_probes)
+
+        d = jc._jit_bound(_variable_setup, sub_consts)(
+            initial_solution.primal, full.lower_bounds, full.upper_bounds
+        )
+        solve_cp, *step = jc._variable_scaled(full, d)
+        sub_full = jc._variable_scaled(sub_full, d)[0]
+        oracle = _variable_scaled_oracle(oracle, d)
+        if not default_init:
+            initial_solution = step[0](initial_solution)
+        steps.append(step)
     if gradient_scaling:
-        sub_full = full if sub_scp is scp else sub_scp.full_cp(eval_chunk_size)
-        sub_consts = consts if sub_scp is scp else sub_scp._consts()
 
         def _setup_scales_and_k(x_init, lb, ub):
             x0 = projection_box(x_init, lb, ub)
@@ -965,18 +999,17 @@ def solve(
             return sigma, e, k0
 
         sigma, e, k_est = jc._jit_bound(_setup_scales_and_k, sub_consts)(
-            initial_solution.primal, full.lower_bounds, full.upper_bounds
+            initial_solution.primal, solve_cp.lower_bounds, solve_cp.upper_bounds
         )
         if need_k_init:
             k_init = k_est
-        solve_cp, to_scaled, from_scaled, _ = jc._gradient_scaled_from(full, sigma, e)
+        solve_cp, *step, _ = jc._gradient_scaled_from(solve_cp, sigma, e)
         oracle = _scaled_oracle(oracle, sigma, e[:m_eq], e[m_eq:])
         if not default_init:
-            initial_solution = to_scaled(initial_solution)
+            initial_solution = step[0](initial_solution)
+        steps.append(step)
         obj_scale = float(sigma)
     elif need_k_init and sub_scp is not scp:
-        sub_full = sub_scp.full_cp(eval_chunk_size)
-        sub_consts = sub_scp._consts()
 
         def _k_init_sub(zero):
             _, c = jax.value_and_grad(sub_full.objective)(zero)
@@ -1051,6 +1084,6 @@ def solve(
         k_scaling=k_scaling,
         diag_adapt=bool(diag_adapt and adaptive_step and restarts),
         average=average,
-        from_scaled=from_scaled,
+        from_scaled=jc._composed(steps)[1] if steps else None,
         objective=full.objective,
     )
