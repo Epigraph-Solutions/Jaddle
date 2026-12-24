@@ -142,26 +142,26 @@ on the true costs (± one standard error):
 | Forecast | Forecast error (RMSE) | Extra price |
 |---|---|---|
 | Least squares | 3.13 | 41.1% ± 0.9% |
-| Least squares on log costs | 3.48 | 19.2% ± 1.2% |
-| **Trained on decisions** | **3.44** | **14.3% ± 1.3%** |
+| Least squares on log costs | 3.48 | 19.1% ± 1.2% |
+| **Trained on decisions** | **3.45** | **14.5% ± 1.2%** |
 | Least squares, mountain interactions | 1.68 | 6.4% ± 0.4% |
-| Trained on decisions, mountain interactions | 2.40 | 5.6% ± 0.3% |
+| Trained on decisions, mountain interactions | 2.38 | 4.5% ± 0.2% |
 
 The maps are synthetic, and made to show the effect. With two other random
-seeds, training on decisions saves 22% and 29% against least squares, and 3–4%
+seeds, training on decisions saves 22% and 28% against least squares, and 2–3%
 against least squares on log costs.
 
 The forecasts with mountain interactions have a second weight per feature for
 the mountains, and beat the others however they are trained. Training them on
-decisions adds little: over four runs with three seeds it saved between −0.4%
-and 1.6%. Training on decisions helps most when a forecast cannot describe the
-costs well; a better forecast, when there is one, is worth more.
+decisions saves another 2% with each of the three seeds. Training on decisions
+helps most when a forecast cannot describe the costs well; a better forecast,
+when there is one, is worth more.
 
-It takes about 20 seconds on an RTX 5070 Ti laptop GPU, longer the first time.
+It takes about 35 seconds on an RTX 5070 Ti laptop GPU, longer the first time.
 On a CPU the example uses a quarter of the samples and more smoothing, and
-takes about 3½ minutes. The gradients are noisier, and training on decisions
-then does less well: 19.1% for the simple forecast, level with least squares on
-log costs, and 7.4% with mountain interactions, worse than least squares.
+takes about 6½ minutes. The gradients are noisier, and training on decisions
+then does less well: 17.8% for the simple forecast, and 6.7% with mountain
+interactions, no better than least squares.
 
 ## Mixed-integer programs (`mip/`)
 

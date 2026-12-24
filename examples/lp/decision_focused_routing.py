@@ -76,9 +76,12 @@ test_features, test_cost = make_maps(num_test)
 # accident cannot cut both. As a linear program, the cables are a flow:
 #
 #     minimise    sum_m cost[cell m enters] * length[m] * x[m]
-#     subject to  flow into a cell = flow out of it    (except on the east edge)
-#                 flow into the west edge = 3
-#                 flow into a cell <= 1,   0 <= x <= 1
+#     subject to  flow into a cell - flow out of it = 0   (conservation)
+#                 flow into the west edge = 3             (entry)
+#                 flow into a cell <= 1                   (one cable per cell)
+#                 0 <= x <= 1
+#
+# Conservation leaves out the east edge, where the cables end.
 #
 # With one cable this would be a shortest path. The limit on each cell is what
 # makes the cables compete, and calls for an LP. Its vertices are whole routes,
@@ -98,6 +101,8 @@ leaves = moves[:, 0].astype(int)
 enters = np.concatenate([np.arange(rows), moves[:, 1].astype(int)])
 length = np.concatenate([np.ones(rows), moves[:, 2]])
 num_variables = len(enters)
+
+# `inflow @ x` is the flow into each cell, and `outflow @ x` the flow out of it.
 inflow = sp.csr_matrix(
     (np.ones(num_variables), (enters, np.arange(num_variables))),
     shape=(num_cells, num_variables),
@@ -106,18 +111,27 @@ outflow = sp.csr_matrix(
     (np.ones(len(moves)), (leaves, rows + np.arange(len(moves)))),
     shape=(num_cells, num_variables),
 )
-entries = sp.csr_matrix((np.arange(num_variables) < rows).astype(float))
-A_eq = sp.vstack([(inflow - outflow)[: num_cells - rows], entries]).tocsc()
-b_eq = np.concatenate([np.zeros(num_cells - rows), [cables]])
+
+# The constraints, each a matrix and its right-hand side. Cells are numbered
+# column by column, so the east edge is the last `rows` of them.
+before_east_edge = num_cells - rows
+conservation = (inflow - outflow)[:before_east_edge], np.zeros(before_east_edge)
+entry = sp.csr_matrix(np.arange(num_variables) < rows, dtype=float), [cables]
+one_cable_per_cell = inflow, np.ones(num_cells)
+
+equalities = sp.vstack([conservation[0], entry[0]]).tocsc()
+equality_values = np.concatenate([conservation[1], entry[1]])
+limits, limit_values = one_cable_per_cell[0].tocsc(), one_cable_per_cell[1]
 
 
 def routing_lp(cell_cost):
+    """The LP for one map. Only the costs differ from map to map."""
     return jl.LP(
         c=cell_cost[enters] * length,
-        A_eq=A_eq,
-        b_eq=b_eq,
-        A_ineq=inflow.tocsc(),
-        b_ineq=np.ones(num_cells),
+        A_eq=equalities,
+        b_eq=equality_values,
+        A_ineq=limits,
+        b_ineq=limit_values,
         lower_bounds=np.zeros(num_variables),
         upper_bounds=np.ones(num_variables),
     )
@@ -209,7 +223,7 @@ interaction_weights = least_squares(rich_train_inputs, train_cost)
 # real one. A CPU takes several seconds over 512 LPs, so there the example
 # smooths more and samples less. Its noisier gradients train worse forecasts: the
 # simple one still beats least squares by far, but the richer one below does not.
-steps, maps_per_step = 50, 16
+steps, maps_per_step = 100, 16
 sigma, num_samples = (0.5, 32) if jax.default_backend() == "gpu" else (1.0, 8)
 smoothed_routes = jl.make_perturbed_solution(
     routing_lp,
@@ -273,9 +287,8 @@ print(
 #
 # It is not the only way to get there. Logarithms bring most of the saving, and
 # giving the forecast the interactions it lacks does better than either. Once it
-# has them, training on decisions adds little: about 1%, which changes by as much
-# from run to run. It matters most when a forecast cannot describe the costs
-# well, and nobody knows what it is missing.
+# has them, training on decisions adds less: about 2%. It matters most when a
+# forecast cannot describe the costs well, and nobody knows what it is missing.
 forecasts = {
     "Least squares": test_inputs @ accurate_weights,
     "Least squares, log cost": np.exp(test_inputs @ log_weights),
@@ -323,7 +336,8 @@ assert regret["Trained on decisions"].mean() < 0.7 * regret["Least squares"].mea
 # %% [markdown]
 # ## Draw the Routes
 # One test map with a typical saving: the one closest to the average.
-saving = regret["Least squares"] - regret["Trained on decisions"]
+best_trained = "Trained on decisions, interactions"
+saving = regret["Least squares"] - regret[best_trained]
 shown = int(np.argmin(np.abs(saving - saving.mean())))
 
 
@@ -352,11 +366,12 @@ def draw_routes(axes, x, title):
 
 
 figure, axes = plt.subplots(2, 2, figsize=(12, 8.5), layout="constrained")
-draw_routes(axes[0, 0], routes["Least squares"][shown], "Trained for accuracy")
-draw_routes(axes[0, 1], routes["Trained on decisions"][shown], "Trained on decisions")
+draw_routes(axes[0, 0], routes["Least squares"][shown], "Least squares")
+draw_routes(axes[0, 1], routes[best_trained][shown], best_trained)
 draw_routes(axes[1, 0], best_routes[shown], "True costs known")
-for column, name in enumerate(("Mountain", "Hardness", "Vegetation")):
-    axes[1, 1].plot(path[:, column], label=name)
+names = ("Mountain", "Hardness", "Vegetation", "Mountain × hardness", "Mountain × vegetation")
+for column, name in enumerate(names):
+    axes[1, 1].plot(rich_path[:, column], label=name)
 axes[1, 1].axhline(0, color="0.6", linewidth=1)
 axes[1, 1].set_xlabel("Training step")
 axes[1, 1].set_title("The forecast's weights, from least squares on")
