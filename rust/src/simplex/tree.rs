@@ -107,6 +107,7 @@ pub fn solve_node(
         allow_refactor: true,
         strict_optimal: true,
         perturb_first: false,
+        cleanup_budget: None,
     };
 
     let out = solver.solve(&opts, is_int);
@@ -167,7 +168,11 @@ pub fn crossover(
     y_ineq: &[f64],
     max_iters: usize,
     seconds: f64,
+    cleanup_budget: Option<usize>,
 ) -> NodeSolveResult {
+    // Only a runaway cleanup should reach the default: finishing one costs
+    // less than starting over.
+    let budget = cleanup_budget.unwrap_or(10 * solver.lp.m + 1000);
     let deadline = (seconds.is_finite() && seconds >= 0.0)
         .then(|| Instant::now() + Duration::from_secs_f64(seconds));
     let opts = SolveOptions {
@@ -178,6 +183,7 @@ pub fn crossover(
         allow_refactor: true,
         strict_optimal: true,
         perturb_first: false,
+        cleanup_budget: Some(budget),
     };
     let is_int = vec![false; lower.len()];
     let out = solver.crossover(lower, upper, x, y_eq, y_ineq, &opts, &is_int);
@@ -228,6 +234,7 @@ pub fn solve_cold(
         allow_refactor: true,
         strict_optimal: true,
         perturb_first: false,
+        cleanup_budget: None,
     };
 
     let out = solver.solve_cold(lower, upper, is_int, &opts);
@@ -380,6 +387,7 @@ pub fn strong_branch(
                 // fixing or winning child bound.
                 strict_optimal: false,
                 perturb_first: false,
+                cleanup_budget: None,
             };
             let res = solver.solve(&opts, is_int);
             total_pivots += res.pivots;
@@ -632,6 +640,7 @@ fn cutoff_probe_worker(
         allow_refactor: true,
         strict_optimal: true,
         perturb_first: false,
+        cleanup_budget: None,
     };
     let root_res = solver.solve(&root_opts, is_int);
     out.pivots += root_res.pivots;
@@ -745,6 +754,7 @@ fn cutoff_probe_worker(
                     allow_refactor: true,
                     strict_optimal: false,
                     perturb_first: false,
+                    cleanup_budget: None,
                 };
                 let res = solver.solve(&side_opts, is_int);
                 out.pivots += res.pivots;
@@ -835,6 +845,10 @@ fn cutoff_probe_worker(
                         let (ye, yi) = solver.get_jaddle_duals();
                         root_y[..lp.n_eq].copy_from_slice(&ye);
                         root_y[lp.n_eq..].copy_from_slice(&yi);
+                    } else if solver.restore(&snap).is_err() {
+                        // The failed snapshot lost its factorization.
+                        out.status = "failed";
+                        break;
                     }
                 }
                 SolveStatus::TimeLimit => {

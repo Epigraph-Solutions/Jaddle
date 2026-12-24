@@ -6,8 +6,11 @@
 
 - `engine="rust"` in `jl.crossover` and `crossover_engine="rust"` in
   `jl.solve_with_presolve` (the default stays HiGHS): a primal-dual push
-  crossover in Jaddle's compiled simplex. Experimental: on 11 presolved MIPLIB
-  LPs it reached the same optima as HiGHS's, which was faster on 8 of them.
+  crossover in Jaddle's compiled simplex. Experimental: on 14 presolved MIPLIB
+  LPs each engine was faster on about half. Should it fail or stall in its
+  primal cleanup, it solves the LP from cold.
+- `benchmark_simplex.py --crossover` times it against HiGHS's from accurate,
+  noisy and all-zero points.
 - `shared_root` in `jm.solve` (off by default): the Jaddle-Simplex feed
   (`feed_lean`) waits for the first root LP, crosses it over to a vertex and
   starts its tree from that basis. `result["lean_feed"]["shared_root"]`
@@ -120,6 +123,15 @@
   rejected with a `ValueError`.
 - numba is no longer a dependency of any extra but `gpu_jump`, whose GPU
   jump chains (`jaddle._jump_cuda`) stay on numba-cuda.
+
+### Fixed
+
+- The Rust simplex could cycle on LPs with many boxed columns and tied reduced
+  costs: bound flips and steps within the tolerance counted as progress, so
+  the costs were never perturbed. Its primal cleanup prices by Devex instead
+  of largest infeasibility, which could stall for 100,000 pivots.
+- Cutoff probing panicked when a basis turned out singular while it refreshed
+  its starting point; it now carries on from the previous one.
 
 ## 0.6.0
 

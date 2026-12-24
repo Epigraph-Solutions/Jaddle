@@ -405,8 +405,8 @@ tests.
   simplex needs 47,774 pivots and 20 s from cold. `jl.solve_with_presolve(model, run_crossover=True)` runs it on the
   reduced LP and lets HiGHS's postsolve carry the basis back to the original
   model. `engine="rust"` (`crossover_engine="rust"` in `solve_with_presolve`)
-  uses the crossover of Jaddle's compiled simplex instead. It is experimental
-  and usually slower than HiGHS's.
+  uses the crossover of Jaddle's compiled simplex instead. It is experimental;
+  on 14 MIPLIB relaxations each engine was faster on about half.
 - **Defined-variable elimination.** `jaddle.presolve.eliminate_defined_variables`
   substitutes out variables defined by dense equality rows (`z = Σ aⱼxⱼ`).
   Rows of this kind hide objective structure from the scaling and can stall

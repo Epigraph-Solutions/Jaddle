@@ -4783,9 +4783,11 @@ def crossover(lp, solution, highs_options=None, host=False, engine="highs"):
 
     ``engine="rust"`` pushes the duals and then the primal values from the
     point itself, so it needs no snapped copy of the LP. From one Jaddle
-    point per LP on 11 presolved MIPLIB relaxations, both engines reached the
-    same optimum; HiGHS was faster on 8, by 1.3 to 12 times. It returns the same
-    keys, with ``"pushes"`` 0 and every pivot in ``"simplex_iterations"``.
+    point (tolerance 1e-4) per LP on 14 presolved MIPLIB relaxations, neither
+    engine was faster overall: each won on about half, HiGHS by up to 3 times
+    and Rust by up to 13, always with the same optimum. On the hardest,
+    trento1, Rust ran past 8 s where HiGHS took 6. It returns the same keys;
+    ``"pushes"`` counts the pushes that changed the basis.
     Of ``highs_options`` only ``"time_limit"`` applies, and Ctrl-C does not
     interrupt it. It raises ``RuntimeError`` in an install built without the
     compiled kernels.
@@ -4947,6 +4949,7 @@ def _rust_crossover(lp, solution, highs_options, host):
         np.asarray(solution.dual_ineq, dtype=np.float64)[: A.shape[0] - m_eq],
         seconds=float(time_limit),
     )
+    pushes = session.stats()["push_pivots"]
 
     highs_basis = None
     if status == "optimal":
@@ -4971,8 +4974,8 @@ def _rust_crossover(lp, solution, highs_options, host):
         }.get(status, "kSolveError"),
         "basis": highs_basis,
         "crossover_status": "kOk" if status == "optimal" else "kError",
-        "pushes": 0,
-        "simplex_iterations": pivots,
+        "pushes": pushes,
+        "simplex_iterations": pivots - pushes,
         "seconds": time.time() - start,
     }
 

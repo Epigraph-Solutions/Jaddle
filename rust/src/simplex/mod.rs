@@ -234,6 +234,9 @@ impl PySimplexSession {
         d.set_item("dse_rejects", st.dse_rejects)?;
         d.set_item("primal_pivots", st.primal_pivots)?;
         d.set_item("backtracks", st.backtracks)?;
+        d.set_item("push_pivots", st.push_pivots)?;
+        d.set_item("fallbacks", st.fallbacks)?;
+        d.set_item("push_drift", st.push_drift)?;
         d.set_item("last_fail", st.last_fail.map(|r| r.as_str()))?;
         Ok(d)
     }
@@ -369,10 +372,11 @@ impl PySimplexSession {
     }
 
     /// Cross an approximate primal-dual point (e.g. `jaddle_linear.solve`'s)
-    /// over to an optimal basic solution.
+    /// over to an optimal basic solution. After `cleanup_budget` primal
+    /// cleanup pivots (default `10 m + 1000`) it solves from cold instead.
     ///
     /// Returns `(status, x, y_eq, y_ineq, basis, pivots, obj)`.
-    #[pyo3(signature = (lower, upper, x, y_eq, y_ineq, max_iters=10_000_000, seconds=60.0))]
+    #[pyo3(signature = (lower, upper, x, y_eq, y_ineq, max_iters=10_000_000, seconds=60.0, cleanup_budget=None))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn crossover<'py>(
         &mut self,
@@ -384,6 +388,7 @@ impl PySimplexSession {
         y_ineq: &Bound<'py, PyAny>,
         max_iters: usize,
         seconds: f64,
+        cleanup_budget: Option<usize>,
     ) -> PyResult<(
         &'static str,
         Option<Bound<'py, PyArray1<f64>>>,
@@ -398,7 +403,17 @@ impl PySimplexSession {
         let (lo_s, up_s, x_s) = (slice(&lo), slice(&up), slice(&xv));
         let (ye_s, yi_s) = (slice(&ye), slice(&yi));
         let res = py.detach(|| {
-            tree::crossover(&mut self.solver, lo_s, up_s, x_s, ye_s, yi_s, max_iters, seconds)
+            tree::crossover(
+                &mut self.solver,
+                lo_s,
+                up_s,
+                x_s,
+                ye_s,
+                yi_s,
+                max_iters,
+                seconds,
+                cleanup_budget,
+            )
         });
         let py_basis = match res.basis {
             Some(b) => Some(Py::new(py, PyBasis { inner: b })?),

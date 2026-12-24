@@ -8,10 +8,16 @@
 #   HiGHS's optimal basis (the case branch and bound solves most);
 # - `strong`: strong branching at 20 pivots a side.
 #
+# `--crossover` instead times the Rust crossover against HiGHS's on the
+# presolved relaxation, from an interior point, from that point with 1e-4
+# relative noise (closer to what a first-order solver returns) and from an
+# all-zero point.
+#
 # Usage:
 #
 #     python benchmarks/benchmark_simplex.py model.mps other.mps.gz
 #     python benchmarks/benchmark_simplex.py --dir path/to/instances --cold-only
+#     python benchmarks/benchmark_simplex.py model.mps --crossover --seeds 3
 #     python benchmarks/benchmark_simplex.py model.mps --native old/_native.abi3.so
 #
 # Each model runs in its own process, `--jobs` at a time (keep it low: timings
@@ -145,6 +151,160 @@ def run_model(path, args):
     return out
 
 
+def run_crossover(path, args):
+    if args.native:
+        load_native(args.native)
+    import highspy
+    import numpy as np
+
+    import jaddle.jaddle_linear as jl
+    from jaddle import highs_helpers as hh
+    from jaddle._native import simplex as spx
+    from jaddle.jaddle_basic_types import SaddleState
+
+    def quiet():
+        highs = highspy.Highs()
+        highs.setOptionValue("output_flag", False)
+        return highs
+
+    limit = float(args.seconds)
+    highs = quiet()
+    highs.readModel(path)
+    relaxed = highs.getLp()
+    relaxed.integrality_ = []
+    highs = quiet()
+    highs.passModel(relaxed)
+    highs.presolve()
+    reduced = highs.getPresolvedLp()
+
+    ipm = quiet()
+    for key, value in dict(
+        presolve="off", solver="ipm", run_crossover="off", time_limit=limit
+    ).items():
+        ipm.setOptionValue(key, value)
+    ipm.passModel(reduced)
+    ipm.run()
+    # Without this check a failed run would pass off zeros as its point.
+    if ipm.getModelStatus() != highspy.HighsModelStatus.kOptimal:
+        raise RuntimeError(f"no interior point: {ipm.getModelStatus()}")
+    point = ipm.getSolution()
+
+    lp = hh.highs_to_standard_form_sparse(reduced)
+    y_eq, y_ineq = hh.highs_duals_to_jaddle(
+        np.asarray(point.row_dual),
+        np.asarray(reduced.row_lower_),
+        np.asarray(reduced.row_upper_),
+    )
+    x = np.asarray(point.col_value)
+    lower, upper = np.asarray(reduced.col_lower_), np.asarray(reduced.col_upper_)
+    rng = np.random.default_rng(0)
+
+    def noisy(v):
+        return v + 1e-4 * (1 + np.abs(v)) * rng.standard_normal(v.size)
+
+    points = {
+        "interior": (x, y_eq, y_ineq),
+        "noisy": (
+            np.clip(noisy(x), lower, upper),
+            noisy(y_eq),
+            np.where(y_ineq > 1e-6, np.maximum(noisy(y_ineq), 0), 0.0),
+        ),
+        "zero": (0 * x, 0 * y_eq, 0 * y_ineq),
+    }
+
+    model = hh.jaddle_lp_to_highs(lp)
+    A = standard_matrix(model)
+    m_eq = lp.A_eq.shape[0]
+    c = np.asarray(model.col_cost_)
+    tree = spx.TreeLp(
+        *A.shape, m_eq, c, np.asarray(model.row_upper_), A.indptr, A.indices, A.data
+    )
+    out = dict(
+        model=args.label or os.path.basename(path),
+        m=A.shape[0], n=A.shape[1], nnz=int(A.nnz), points={},
+    )
+    for name, (px, pe, pi) in points.items():
+        runs = []
+        for seed in range(max(args.seeds, 1)):
+            session = spx.SimplexSession(tree, seed) if seed else spx.SimplexSession(tree)
+            start = time.perf_counter()
+            res = session.crossover(lower, upper, px, pe, pi, seconds=limit)
+            seconds = time.perf_counter() - start
+            stats = session.stats()
+            runs.append(dict(
+                status=res[0], pivots=res[5], ms=1e3 * seconds,
+                push=stats.get("push_pivots"), cleanup=stats["primal_pivots"],
+                drift=stats.get("push_drift"), fail=stats["last_fail"],
+                fallback=stats.get("fallbacks", 0),
+                obj=float(c @ res[1]) if res[0] == "optimal" else None,
+            ))
+        row = out["points"][name] = dict(rust=runs)
+        if not args.rust_only:
+            start = time.perf_counter()
+            crossed = jl.crossover(
+                lp, SaddleState(primal=px, dual_ineq=pi, dual_eq=pe),
+                highs_options={"time_limit": limit}, host=True,
+            )
+            row["highs"] = dict(
+                status=crossed["status"], pushes=crossed["pushes"],
+                pivots=crossed["simplex_iterations"],
+                ms=1e3 * (time.perf_counter() - start), obj=crossed["objective"],
+            )
+    return out
+
+
+def standard_matrix(model):
+    import scipy.sparse as sp
+
+    matrix = model.a_matrix_
+    A = sp.csc_matrix(
+        (matrix.value_, matrix.index_, matrix.start_),
+        shape=(model.num_row_, model.num_col_),
+    )
+    A.eliminate_zeros()
+    A.sort_indices()
+    return A
+
+
+def show_crossover(r):
+    print(f"{r['model']}  m={r['m']} n={r['n']} nnz={r['nnz']}")
+    # Every optimum of the model, from any point or engine, must agree.
+    solved = [t["obj"] for p in r["points"].values() for t in p["rust"] if t["obj"] is not None]
+    solved += [
+        p["highs"]["obj"] for p in r["points"].values()
+        if p.get("highs", {}).get("status") == "kOptimal"
+    ]
+    if any(not agrees(v, solved[0]) for v in solved):
+        print("  OBJECTIVES DIFFER")
+    for name, p in r["points"].items():
+        runs = sorted(p["rust"], key=lambda t: t["ms"])
+        mid = runs[len(runs) // 2]
+        push = mid["push"] if mid["push"] is not None else "?"
+        line = (
+            f"  {name:8s} {mid['status']:10s} {mid['pivots']:7d} piv (push {push}, "
+            f"cleanup {mid['cleanup']}) {mid['ms']:8.1f} ms"
+        )
+        if len(runs) > 1:
+            line += (
+                f" [{runs[0]['ms']:.0f}-{runs[-1]['ms']:.0f}, "
+                f"{sum(t['status'] == 'optimal' for t in runs)}/{len(runs)} optimal]"
+            )
+        if mid["drift"] is not None:
+            line += f" drift {mid['drift']:.0e}"
+        if mid["fallback"]:
+            line += " FELL BACK"
+        if mid["fail"]:
+            line += f" [{mid['fail']}]"
+        if "highs" in p:
+            h = p["highs"]
+            line += (
+                f"  | HiGHS {h['status']} {h['pushes']} pushes {h['pivots']} piv "
+                f"{h['ms']:.1f} ms"
+            )
+        print(line)
+    sys.stdout.flush()
+
+
 def per_pivot(row):
     return 1e3 * row["ms"] / max(row["pivots"], 1)
 
@@ -198,6 +358,10 @@ def main():
         "--seeds", type=int, default=0, help="also solve cold with this many perturbation seeds"
     )
     parser.add_argument("--cold-only", action="store_true")
+    parser.add_argument("--crossover", action="store_true", help="time crossovers instead")
+    parser.add_argument(
+        "--rust-only", action="store_true", help="with --crossover, skip HiGHS's"
+    )
     parser.add_argument("--native", help="extension binary to load instead of the installed one")
     parser.add_argument("--json", help="also write the results to this file")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -205,7 +369,8 @@ def main():
     args = parser.parse_args()
 
     if args.worker:
-        print("RESULT " + json.dumps(run_model(args.models[0], args), default=int))
+        run = run_crossover if args.crossover else run_model
+        print("RESULT " + json.dumps(run(args.models[0], args), default=int))
         return
 
     models = list(args.models)
@@ -219,6 +384,8 @@ def main():
     command += ["--seconds", str(args.seconds), "--children", str(args.children)]
     command += ["--seeds", str(args.seeds)]
     command += ["--cold-only"] if args.cold_only else []
+    command += ["--crossover"] if args.crossover else []
+    command += ["--rust-only"] if args.rust_only else []
     command += ["--native", os.path.abspath(args.native)] if args.native else []
 
     pending = []
@@ -240,11 +407,12 @@ def main():
             lines = [t for t in item[1].stdout if t.startswith("RESULT ")]
             if lines:
                 results.append(json.loads(lines[-1][7:]))
-                show(results[-1])
+                (show_crossover if args.crossover else show)(results[-1])
             else:
                 print(f"{item[0]}  could not be run (exit code {item[1].returncode})")
-    cold = [r["cold"]["status"] for r in results]
-    print("cold statuses:", {k: cold.count(k) for k in sorted(set(cold))})
+    if not args.crossover:
+        cold = [r["cold"]["status"] for r in results]
+        print("cold statuses:", {k: cold.count(k) for k in sorted(set(cold))})
     if args.json:
         with open(args.json, "w") as f:
             json.dump(results, f, indent=1)

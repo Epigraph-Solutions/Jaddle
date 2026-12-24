@@ -47,6 +47,8 @@ const DEGENERATE_DECAY: f64 = 1.0 / 32.0;
 const DSE_ACCEPT: f64 = 0.25;
 const MAX_DSE_REJECTS: usize = 8;
 const MAX_CLEANUP_ROUNDS: usize = 4;
+/// Restart the Devex weights once an entering column's passes this.
+const MAX_DEVEX: f64 = 1e7;
 const MAX_ETA_DEFAULT: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -152,6 +154,9 @@ pub struct SolveOptions {
     pub strict_optimal: bool,
     /// Perturb costs before the first pivot (for solves far from optimal).
     pub perturb_first: bool,
+    /// Fail with `CleanupBudget` once the primal cleanup has made this many
+    /// pivots, for callers that have another way to solve the LP.
+    pub cleanup_budget: Option<usize>,
 }
 
 impl Default for SolveOptions {
@@ -164,6 +169,7 @@ impl Default for SolveOptions {
             allow_refactor: true,
             strict_optimal: true,
             perturb_first: false,
+            cleanup_budget: None,
         }
     }
 }
@@ -178,6 +184,7 @@ pub enum FailReason {
     Phase1DualInfeasible,
     CleanupDualInfeasible,
     CleanupRounds,
+    CleanupBudget,
     Residual,
     BadRho,
     FarkasUnverified,
@@ -195,6 +202,7 @@ impl FailReason {
             FailReason::Phase1DualInfeasible => "phase1_dual_infeasible",
             FailReason::CleanupDualInfeasible => "cleanup_dual_infeasible",
             FailReason::CleanupRounds => "cleanup_rounds",
+            FailReason::CleanupBudget => "cleanup_budget",
             FailReason::Residual => "residual",
             FailReason::BadRho => "bad_rho",
             FailReason::FarkasUnverified => "farkas_unverified",
@@ -215,6 +223,13 @@ pub struct SolveStats {
     pub dse_rejects: u64,
     pub primal_pivots: u64,
     pub backtracks: u64,
+    /// Crossover's pivots before its final simplex solve (also in `pivots`).
+    pub push_pivots: u64,
+    /// Crossovers that gave up and solved the LP from cold instead.
+    pub fallbacks: u64,
+    /// Largest relative error of the updated `x_B` that a recomputation found
+    /// during the last crossover's pushes.
+    pub push_drift: f64,
     pub last_fail: Option<FailReason>,
 }
 
@@ -324,6 +339,7 @@ pub struct SimplexSolver {
     flips: Vec<(usize, f64)>, // (var, scaled_delta_x)
     changed_cols: Vec<usize>, // changed columns in update_bounds_in_place
     dense_tmp: Vec<f64>,      // size m
+    devex: Vec<f64>,          // size n + m: primal cleanup's pricing weights
     y_buf: Vec<f64>,          // size m: unscaled Jaddle duals
     x_buf: Vec<f64>,          // size n: unscaled primal for zero-alloc verification
 }
@@ -378,6 +394,7 @@ impl SimplexSolver {
             flips: Vec::with_capacity(32),
             changed_cols: Vec::with_capacity(64),
             dense_tmp: vec![0.0; m],
+            devex: Vec::new(),
             y_buf: vec![0.0; m],
             x_buf: vec![0.0; n],
         }
@@ -883,6 +900,8 @@ impl SimplexSolver {
         }
         if self.lu.eta_count() > 0 {
             self.has_basis = false;
+            // Should this fail, restoring an older snapshot has to refactorize.
+            self.mutated_lu = true;
             self.lu
                 .factorize(&self.lp, &self.basic_var)
                 .map_err(|_| "singular basis on snapshot")?;
@@ -1487,6 +1506,7 @@ impl SimplexSolver {
                 allow_refactor: opts.allow_refactor,
                 strict_optimal: false,
                 perturb_first: true,
+                cleanup_budget: None,
             };
             let p1_out = self.solve(&p1_opts, is_int);
             phase1_pivots = p1_out.pivots;
@@ -1587,8 +1607,39 @@ impl SimplexSolver {
     /// basic reduced costs are all zero by then, so the duals stand. What the
     /// point's errors leave dual infeasible is shifted away and the dual
     /// simplex run, whose primal cleanup removes the shifts. Accuracy only
-    /// affects the number of pivots; `outcome.pivots` counts them all.
+    /// affects the number of pivots; `outcome.pivots` counts them all. Should
+    /// any of this fail, or the cleanup pass `opts.cleanup_budget`, the LP is
+    /// solved from cold with what is left of the limits.
+    #[allow(clippy::too_many_arguments)]
     pub fn crossover(
+        &mut self,
+        lower: &[f64],
+        upper: &[f64],
+        x: &[f64],
+        y_eq: &[f64],
+        y_ineq: &[f64],
+        opts: &SolveOptions,
+        is_int: &[bool],
+    ) -> SolveOutcome {
+        let out = self.push_and_solve(lower, upper, x, y_eq, y_ineq, opts, is_int);
+        if out.status != SolveStatus::Failed
+            || self.stats.last_fail == Some(FailReason::BadInput)
+            || out.pivots >= opts.max_iters
+        {
+            return out;
+        }
+        self.stats.fallbacks += 1;
+        let mut rest = *opts;
+        rest.max_iters = opts.max_iters - out.pivots;
+        rest.cleanup_budget = None;
+        let mut cold = self.solve_cold(lower, upper, is_int, &rest);
+        cold.pivots += out.pivots;
+        cold
+    }
+
+    /// `crossover` without its fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn push_and_solve(
         &mut self,
         lower: &[f64],
         upper: &[f64],
@@ -1612,6 +1663,7 @@ impl SimplexSolver {
         self.phase1_zero_rhs = false;
         self.last_farkas = None;
         self.stats.last_fail = None;
+        self.stats.push_drift = 0.0;
         self.good_basis.clear();
         for j in 0..n {
             let (lo, up) = (lower[j], upper[j]);
@@ -1708,6 +1760,7 @@ impl SimplexSolver {
             }
         }
         self.push_primal(&value, &between);
+        self.save_good_basis();
 
         // Scaled reduced costs of the point. A column between its bounds has
         // none: it will be basic, or end on whichever bound it is pushed to.
@@ -1719,16 +1772,82 @@ impl SimplexSolver {
             self.rc[n + i] = y * self.lp.inv_row_scale[i];
         }
 
-        // Dual push.
         let mut pivots = 0usize;
-        for p in 0..m {
-            if p & 63 == 0 && opts.deadline.is_some_and(|dl| Instant::now() >= dl) {
+        match self.push_to_vertex(&mut value, &mut between, &queue, opts, &mut pivots) {
+            Ok(()) => {
+                self.stats.refactors += 1;
+                if self.lu.factorize(&self.lp, &self.basic_var).is_ok() {
+                    self.resync_primal(&value, &between);
+                } else if self.return_to_good_basis().is_err() {
+                    return self.fail(FailReason::SingularRefactor, pivots);
+                }
+            }
+            // Pushing on would meet the same singular basis again: leave the
+            // rest to the simplex.
+            Err(SolveStatus::Failed) => {
+                if self.return_to_good_basis().is_err() {
+                    return self.fail(FailReason::SingularRefactor, pivots);
+                }
+            }
+            Err(status) => {
                 return SolveOutcome {
-                    status: SolveStatus::TimeLimit,
+                    status,
                     pivots,
                     obj: 0.0,
                     rigorous_bound: None,
-                };
+                }
+            }
+        }
+        self.recompute_duals_and_rc();
+        // The wrong slack bound cannot be flipped to, and flipping a column
+        // would throw away the point, so shift every wrong-signed cost.
+        for j in 0..n + m {
+            let d = self.dual_infeasibility(j);
+            if d > DUAL_TOL {
+                let delta = -self.rc[j];
+                self.shift_cost(j, delta);
+            }
+        }
+        self.dse.fill(1.0);
+        self.recompute_primal_and_obj();
+        self.has_basis = true;
+        let mut rest = *opts;
+        rest.max_iters = opts.max_iters.saturating_sub(pivots);
+        rest.perturb_first = false;
+        let mut out = self.solve(&rest, is_int);
+        out.pivots += pivots;
+        if out.status != SolveStatus::Optimal {
+            self.has_basis = false;
+        }
+        out
+    }
+
+    /// Crossover's dual push, then its primal push of `queue`'s `(column,
+    /// target)` pairs. `Err` gives the limit that stopped them, or `Failed` if
+    /// a basis turned out singular (`good_basis` then holds the last good one).
+    fn push_to_vertex(
+        &mut self,
+        value: &mut [f64],
+        between: &mut [bool],
+        queue: &[(usize, f64)],
+        opts: &SolveOptions,
+        pivots: &mut usize,
+    ) -> Result<(), SolveStatus> {
+        let (n, m) = (self.lp.n, self.lp.m);
+        let stopped = |round: usize, pivots: usize| {
+            if pivots >= opts.max_iters {
+                Some(SolveStatus::IterationLimit)
+            } else if round & 63 == 0 && opts.deadline.is_some_and(|dl| Instant::now() >= dl) {
+                Some(SolveStatus::TimeLimit)
+            } else {
+                None
+            }
+        };
+
+        // Dual push.
+        for p in 0..m {
+            if let Some(status) = stopped(p, *pivots) {
+                return Err(status);
             }
             let v = self.basic_var[p];
             let d = self.rc[v];
@@ -1753,61 +1872,30 @@ impl SimplexSolver {
             if !leaves {
                 continue;
             }
-            self.lu.btran_unit_save_ft(p, &mut self.rho, &mut self.ws);
-            self.compute_pivot_row();
-            let tol = self.pivot_tol();
             let dir = d.signum();
-
-            // Harris ratio test on `rc - t * dir * piv_row`, `t <= |d|`.
-            let room = |s: &Self, j: usize, a: f64| -> Option<f64> {
-                if j < n && between[j] {
-                    return Some(0.0);
+            // `Some((q, step, pivot))`, or `None` if nothing may enter.
+            let entering = loop {
+                self.lu.btran_unit_save_ft(p, &mut self.rho, &mut self.ws);
+                self.compute_pivot_row();
+                let (q, t) = self.dual_push_ratio(dir, d.abs(), between);
+                if q == NONE {
+                    break Some((NONE, dir * t, 0.0));
                 }
-                match s.status[j] {
-                    VarStatus::AtLower if a > 0.0 => Some(s.rc[j].max(0.0)),
-                    VarStatus::AtUpper if a < 0.0 => Some((-s.rc[j]).max(0.0)),
-                    VarStatus::Free => Some(0.0),
-                    _ => None,
-                }
-            };
-            let mut t_max = INF;
-            for &j in &self.piv_row.indices {
-                let a = dir * self.piv_row.values[j];
-                if a.abs() > tol {
-                    if let Some(gap) = room(self, j, a) {
-                        t_max = t_max.min((gap + DUAL_TOL) / a.abs());
-                    }
-                }
-            }
-            let mut q = NONE;
-            let mut best = 0.0_f64;
-            let mut t = d.abs();
-            if t_max < d.abs() {
-                for &j in &self.piv_row.indices {
-                    let a = dir * self.piv_row.values[j];
-                    if a.abs() > tol && a.abs() > best {
-                        if let Some(gap) = room(self, j, a) {
-                            if gap / a.abs() <= t_max {
-                                best = a.abs();
-                                q = j;
-                                t = gap / a.abs();
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut apq = 0.0;
-            if q != NONE {
                 self.load_column(q);
                 self.lu
                     .ftran_save_ft(&self.rhs_sparse, p, &mut self.alpha_q, &mut self.ws);
-                apq = self.alpha_q.values[p];
-                if apq.abs() <= tol {
-                    continue; // left for the cost shifts
+                let apq = self.alpha_q.values[p];
+                if self.pivot_agrees(apq, self.piv_row.values[q]) {
+                    break Some((q, dir * t, apq));
                 }
-            }
-            let step = dir * t;
+                if self.lu.eta_count() == 0 {
+                    break None; // left for the cost shifts
+                }
+                self.push_refactor(value, between)?;
+            };
+            let Some((q, step, apq)) = entering else {
+                continue;
+            };
             for &j in &self.piv_row.indices {
                 self.rc[j] -= step * self.piv_row.values[j];
             }
@@ -1819,140 +1907,195 @@ impl SimplexSolver {
             let at_lower = lo == up || d > 0.0;
             let bound = if at_lower { lo } else { up };
             let delta = (self.xb[p] - bound) / apq;
-            let current = match self.status[q] {
-                _ if q >= n => 0.0,
-                _ if between[q] => value[q],
-                VarStatus::AtLower | VarStatus::Fixed => self.sc_lo[q],
-                VarStatus::AtUpper => self.sc_up[q],
-                _ => 0.0,
-            };
-            self.change_basis(p, q, at_lower);
-            self.step_basics(p, delta);
-            self.xb[p] = current + delta;
-            self.refresh_basic(p);
+            let start = if q < n { value[q] } else { 0.0 };
+            self.push_pivot(p, q, at_lower, delta, start + delta, value, between);
             self.rc[q] = 0.0;
             self.rc[v] = d - step;
-            if v < n {
-                value[v] = bound;
-            }
-            if q < n {
-                between[q] = false;
-            }
-            pivots += 1;
-            self.stats.pivots += 1;
-
-            let pushed = self.lu.push_ft(p, apq, &self.ws).is_ok();
-            if !pushed || self.wants_refactor(MAX_ETA_DEFAULT) {
-                self.stats.refactors += 1;
-                self.mutated_lu = true;
-                if self.lu.factorize(&self.lp, &self.basic_var).is_err() {
-                    return self.fail(FailReason::SingularRefactor, pivots);
-                }
-                self.push_primal(&value, &between);
+            *pivots += 1;
+            if self.lu.push_ft(p, apq, &self.ws).is_err() || self.wants_refactor(MAX_ETA_DEFAULT) {
+                self.push_refactor(value, between)?;
             }
         }
 
         // Primal push.
         for (round, &(q, target)) in queue.iter().enumerate() {
-            if round & 63 == 0 && opts.deadline.is_some_and(|dl| Instant::now() >= dl) {
-                return SolveOutcome {
-                    status: SolveStatus::TimeLimit,
-                    pivots,
-                    obj: 0.0,
-                    rigorous_bound: None,
-                };
+            if let Some(status) = stopped(round, *pivots) {
+                return Err(status);
             }
-            if self.status[q] == VarStatus::Basic {
-                continue; // entered in the dual push
+            if !between[q] {
+                continue; // it entered in the dual push (and may have left since)
             }
             let dist = target - value[q];
             let dir = if dist > 0.0 { 1.0 } else { -1.0 };
-            self.load_column(q);
-            self.lu
-                .ftran(&self.rhs_sparse, FtranKind::Column, &mut self.alpha_q, &mut self.ws);
-            let tol = self.pivot_tol();
-
-            // Harris ratio test on `x_B - t * dir * alpha_q`.
-            let gap = |s: &Self, i: usize, a: f64| {
-                let v = s.basic_var[i];
-                if a > 0.0 { s.xb[i] - s.sc_lo[v] } else { s.sc_up[v] - s.xb[i] }
+            // `Some((p, step, pivot))`, or `None` to go all the way to `target`.
+            let blocking = loop {
+                self.load_column(q);
+                self.lu
+                    .ftran(&self.rhs_sparse, FtranKind::Column, &mut self.alpha_q, &mut self.ws);
+                let (p, t) = self.primal_push_ratio(dir);
+                if dist.abs() <= t {
+                    break None;
+                }
+                self.lu
+                    .ftran_save_ft(&self.rhs_sparse, p, &mut self.alpha_q, &mut self.ws);
+                self.lu.btran_unit_save_ft(p, &mut self.rho, &mut self.ws);
+                let apq = self.alpha_q.values[p];
+                let from_row: f64 = self
+                    .rhs_sparse
+                    .indices
+                    .iter()
+                    .map(|&i| self.rhs_sparse.values[i] * self.rho.values[i])
+                    .sum();
+                if self.pivot_agrees(apq, from_row) {
+                    break Some((p, dir * t, apq));
+                }
+                if self.lu.eta_count() == 0 {
+                    break None; // the simplex repairs what this violates
+                }
+                self.push_refactor(value, between)?;
             };
-            let mut t_max = INF;
-            for &i in &self.alpha_q.indices {
-                let a = dir * self.alpha_q.values[i];
-                if a.abs() > tol {
-                    t_max = t_max.min((gap(self, i, a).max(0.0) + PRIMAL_TOL) / a.abs());
+            let Some((p, step, apq)) = blocking else {
+                self.step_basics(NONE, dist);
+                between[q] = false;
+                value[q] = target;
+                continue;
+            };
+            self.push_pivot(p, q, dir * apq > 0.0, step, value[q] + step, value, between);
+            *pivots += 1;
+            if self.lu.push_ft(p, apq, &self.ws).is_err() || self.wants_refactor(MAX_ETA_DEFAULT) {
+                self.push_refactor(value, between)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a pivot is large enough and FTRAN and BTRAN agree on it.
+    fn pivot_agrees(&self, from_column: f64, from_row: f64) -> bool {
+        from_column.abs() > self.pivot_tol()
+            && (from_column - from_row).abs() <= 1e-4 * (1.0 + from_column.abs())
+    }
+
+    /// Harris ratio test of the dual push on `rc - t * dir * piv_row` for
+    /// `t <= limit`: the entering variable (`NONE` if `limit` is reached
+    /// first) and `t`. Columns still `between` their bounds enter first.
+    fn dual_push_ratio(&self, dir: f64, limit: f64, between: &[bool]) -> (usize, f64) {
+        let n = self.lp.n;
+        let tol = self.pivot_tol();
+        let room = |j: usize, a: f64| -> Option<f64> {
+            if j < n && between[j] {
+                return Some(0.0);
+            }
+            match self.status[j] {
+                VarStatus::AtLower if a > 0.0 => Some(self.rc[j].max(0.0)),
+                VarStatus::AtUpper if a < 0.0 => Some((-self.rc[j]).max(0.0)),
+                VarStatus::Free => Some(0.0),
+                _ => None,
+            }
+        };
+        let mut t_max = INF;
+        for &j in &self.piv_row.indices {
+            let a = dir * self.piv_row.values[j];
+            if a.abs() > tol {
+                if let Some(gap) = room(j, a) {
+                    t_max = t_max.min((gap + DUAL_TOL) / a.abs());
                 }
             }
-            let mut p = NONE;
-            let mut best = 0.0_f64;
-            let mut t = INF;
-            for &i in &self.alpha_q.indices {
-                let a = dir * self.alpha_q.values[i];
-                if a.abs() > tol && a.abs() > best {
-                    let ratio = gap(self, i, a).max(0.0) / a.abs();
-                    if ratio <= t_max {
+        }
+        if t_max >= limit {
+            return (NONE, limit);
+        }
+        let (mut q, mut t, mut best) = (NONE, limit, 0.0_f64);
+        for &j in &self.piv_row.indices {
+            let a = dir * self.piv_row.values[j];
+            if a.abs() > tol && a.abs() > best {
+                if let Some(gap) = room(j, a) {
+                    if gap / a.abs() <= t_max {
                         best = a.abs();
-                        p = i;
-                        t = ratio;
+                        q = j;
+                        t = gap / a.abs();
                     }
                 }
             }
+        }
+        (q, t)
+    }
 
-            between[q] = false;
-            if dist.abs() <= t {
-                self.step_basics(NONE, dist);
-                continue;
+    /// Harris ratio test of the primal push on `x_B - t * dir * alpha_q`: the
+    /// blocking position (`NONE` if there is none) and `t`. A basic variable
+    /// already past the bound it moves towards does not block: it could only
+    /// leave by jumping back there, which would break `Ax = b`.
+    fn primal_push_ratio(&self, dir: f64) -> (usize, f64) {
+        let tol = self.pivot_tol();
+        let room = |i: usize, a: f64| {
+            let gap = if a > 0.0 {
+                self.xb[i] - self.basic_lo[i]
+            } else {
+                self.basic_up[i] - self.xb[i]
+            };
+            (a.abs() > tol && gap >= -PRIMAL_TOL).then(|| gap.max(0.0))
+        };
+        let mut t_max = INF;
+        for &i in &self.alpha_q.indices {
+            let a = dir * self.alpha_q.values[i];
+            if let Some(gap) = room(i, a) {
+                t_max = t_max.min((gap + PRIMAL_TOL) / a.abs());
             }
-            self.lu
-                .ftran_save_ft(&self.rhs_sparse, p, &mut self.alpha_q, &mut self.ws);
-            self.lu.btran_unit_save_ft(p, &mut self.rho, &mut self.ws);
-            let apq = self.alpha_q.values[p];
-            let at_lower = dir * apq > 0.0;
-            let entering = value[q] + dir * t;
-            self.change_basis(p, q, at_lower);
-            self.step_basics(p, dir * t);
-            self.xb[p] = entering;
-            self.refresh_basic(p);
-            pivots += 1;
-            self.stats.pivots += 1;
-
-            let pushed = self.lu.push_ft(p, apq, &self.ws).is_ok();
-            if !pushed || self.wants_refactor(MAX_ETA_DEFAULT) {
-                self.stats.refactors += 1;
-                self.mutated_lu = true;
-                if self.lu.factorize(&self.lp, &self.basic_var).is_err() {
-                    return self.fail(FailReason::SingularRefactor, pivots);
+        }
+        let (mut p, mut t, mut best) = (NONE, INF, 0.0_f64);
+        for &i in &self.alpha_q.indices {
+            let a = dir * self.alpha_q.values[i];
+            if a.abs() > best {
+                if let Some(gap) = room(i, a) {
+                    if gap / a.abs() <= t_max {
+                        best = a.abs();
+                        p = i;
+                        t = gap / a.abs();
+                    }
                 }
-                self.push_primal(&value, &between);
             }
         }
+        (p, t)
+    }
 
+    /// Basis change of a push: `q` enters in position `p` at `entering` after
+    /// moving by `step`, and the leaving variable goes to a bound.
+    #[allow(clippy::too_many_arguments)]
+    fn push_pivot(
+        &mut self,
+        p: usize,
+        q: usize,
+        at_lower: bool,
+        step: f64,
+        entering: f64,
+        value: &mut [f64],
+        between: &mut [bool],
+    ) {
+        let n = self.lp.n;
+        let leave = self.basic_var[p];
+        if leave < n {
+            value[leave] = if at_lower { self.sc_lo[leave] } else { self.sc_up[leave] };
+        }
+        if q < n {
+            between[q] = false;
+        }
+        self.change_basis(p, q, at_lower);
+        self.step_basics(p, step);
+        self.xb[p] = entering;
+        self.refresh_basic(p);
+        self.stats.pivots += 1;
+        self.stats.push_pivots += 1;
+    }
+
+    /// Refactorize during a push and recompute `x_B`.
+    fn push_refactor(&mut self, value: &[f64], between: &[bool]) -> Result<(), SolveStatus> {
+        self.stats.refactors += 1;
+        self.mutated_lu = true;
         if self.lu.factorize(&self.lp, &self.basic_var).is_err() {
-            return self.fail(FailReason::SingularRefactor, pivots);
+            return Err(SolveStatus::Failed);
         }
-        self.recompute_duals_and_rc();
-        // The wrong slack bound cannot be flipped to, and flipping a column
-        // would throw away the point, so shift every wrong-signed cost.
-        for j in 0..n + m {
-            let d = self.dual_infeasibility(j);
-            if d > DUAL_TOL {
-                let delta = -self.rc[j];
-                self.shift_cost(j, delta);
-            }
-        }
-        self.dse.fill(1.0);
-        self.recompute_primal_and_obj();
-        self.has_basis = true;
-        let mut rest = *opts;
-        rest.max_iters = opts.max_iters.saturating_sub(pivots);
-        rest.perturb_first = false;
-        let mut out = self.solve(&rest, is_int);
-        out.pivots += pivots;
-        if out.status != SolveStatus::Optimal {
-            self.has_basis = false;
-        }
-        out
+        self.save_good_basis();
+        self.resync_primal(value, between);
+        Ok(())
     }
 
     /// `x_B` during crossover's pushes, where the columns marked `between` sit
@@ -1979,6 +2122,19 @@ impl SimplexSolver {
         self.rebuild_infeas();
     }
 
+    /// `push_primal`, recording in `stats.push_drift` how far off the updated
+    /// `x_B` was.
+    fn resync_primal(&mut self, value: &[f64], between: &[bool]) {
+        self.y_buf.copy_from_slice(&self.xb);
+        self.push_primal(value, between);
+        let drift = self
+            .y_buf
+            .iter()
+            .zip(&self.xb)
+            .fold(0.0_f64, |d, (old, new)| d.max((old - new).abs() / (1.0 + new.abs())));
+        self.stats.push_drift = self.stats.push_drift.max(drift);
+    }
+
     /// Run Dual Revised Simplex (Phase II) from the currently loaded dual-feasible
     /// basis. `is_int` is needed only when `opts.exact_cutoff` or rigorous
     /// Farkas verification is requested.
@@ -1994,6 +2150,7 @@ impl SimplexSolver {
         let mut degenerate_streak = 0usize;
         let mut consecutive_refactors = 0usize;
         let mut cleanup_rounds = 0usize;
+        let mut cleanup_pivots = 0usize;
         let mut degenerate_share = 0.0_f64;
         let mut perturb_level = 1.0_f64;
         let mut dse_rejects = 0usize;
@@ -2003,6 +2160,11 @@ impl SimplexSolver {
         self.last_farkas = None;
         self.stats.last_fail = None;
         self.good_basis.clear();
+        if self.lu.eta_count() == 0 {
+            self.save_good_basis();
+        }
+        // True costs were restored mid-solve, so dual feasibility is in doubt.
+        let mut costs_reset = false;
 
         // Quick pre-pivot cutoff check (nonbasic shift may already exceed cutoff!).
         if let Some(cut) = opts.obj_cutoff {
@@ -2072,7 +2234,8 @@ impl SimplexSolver {
 
             // 2. No primal violation -> check optimality / unperturb / verify residuals!
             if best_p == NONE {
-                if self.perturbed {
+                if self.perturbed || costs_reset {
+                    costs_reset = false;
                     self.unperturb_costs();
                     self.recompute_duals_and_rc();
                     self.recompute_primal_and_obj();
@@ -2084,9 +2247,20 @@ impl SimplexSolver {
                         if cleanup_rounds > MAX_CLEANUP_ROUNDS {
                             return self.fail(FailReason::CleanupRounds, pivots);
                         }
-                        let room = opts.max_iters - pivots;
+                        let mut room = opts.max_iters - pivots;
+                        let budget = opts.cleanup_budget.map(|b| b.saturating_sub(cleanup_pivots));
+                        let budgeted = budget.is_some_and(|b| b < room);
+                        if budgeted {
+                            room = budget.unwrap_or(room);
+                        }
                         match self.primal_cleanup(room, opts.deadline, opts.allow_refactor) {
-                            Ok(k) => pivots += k,
+                            Ok(k) => {
+                                pivots += k;
+                                cleanup_pivots += k;
+                            }
+                            Err((k, SolveStatus::IterationLimit)) if budgeted => {
+                                return self.fail(FailReason::CleanupBudget, pivots + k)
+                            }
                             Err((k, SolveStatus::Failed)) => {
                                 return self.fail(FailReason::CleanupDualInfeasible, pivots + k)
                             }
@@ -2193,6 +2367,7 @@ impl SimplexSolver {
                     // If perturbed or stale etas, unperturb/refactorize and retry once!
                     if self.perturbed {
                         self.unperturb_costs();
+                        costs_reset = true;
                         if opts.allow_refactor && self.lu.eta_count() > 0 {
                             let _ = self.refactorize_and_recompute();
                         } else {
@@ -2302,6 +2477,11 @@ impl SimplexSolver {
                 raw_theta.max(0.0)
             };
             let step = best_s * theta;
+            // Slipped reduced costs are put back at up to twice the tolerance
+            // (below), so a step from one that small makes no real progress.
+            // Neither do the bound flips it passes: counting either as
+            // progress lets boxed LPs with many ties cycle unperturbed.
+            let degenerate = self.rc[enter_q].abs() <= 2.0 * DUAL_TOL;
             if step != 0.0 {
                 for &i in &self.rho.indices {
                     self.pi[i] += step * self.rho.values[i];
@@ -2336,12 +2516,8 @@ impl SimplexSolver {
             // Update dual objective estimate (exact including BFRT flips).
             if theta > 0.0 && rem_viol > 0.0 {
                 self.obj += theta * rem_viol;
-                degenerate_streak = 0;
-            } else if bp_flips_len > 0 {
-                degenerate_streak = 0;
-            } else {
-                degenerate_streak += 1;
             }
+            degenerate_streak = if degenerate { degenerate_streak + 1 } else { 0 };
 
             // 11. Forrest–Goldfarb exact DSE weight update.
             self.update_dse(best_p, apq, rho_norm2);
@@ -2369,11 +2545,11 @@ impl SimplexSolver {
             pivots += 1;
             self.stats.pivots += 1;
             self.stats.flips += bp_flips_len as u64;
-            self.stats.degenerate += u64::from(theta <= 0.0);
+            self.stats.degenerate += u64::from(degenerate);
 
             // 14. Adaptive anti-cycling cost perturbation.
-            let degenerate = f64::from(u8::from(degenerate_streak > 0));
-            degenerate_share += DEGENERATE_DECAY * (degenerate - degenerate_share);
+            let newest = f64::from(u8::from(degenerate));
+            degenerate_share += DEGENERATE_DECAY * (newest - degenerate_share);
             if !self.perturb_done {
                 if degenerate_streak >= PERTURB_TRIGGER_STALL
                     || degenerate_share > PERTURB_TRIGGER_SHARE
@@ -2542,7 +2718,7 @@ impl SimplexSolver {
 
     /// Primal simplex from a primal feasible basis until no reduced cost has
     /// the wrong sign, for the few pivots left once perturbed costs are reset.
-    /// Prices by largest infeasibility and keeps the DSE weights exact.
+    /// Prices by Devex and keeps the DSE weights exact.
     /// Returns the pivots made, as `Err` with the reason if it did not finish.
     fn primal_cleanup(
         &mut self,
@@ -2552,6 +2728,8 @@ impl SimplexSolver {
     ) -> Result<usize, (usize, SolveStatus)> {
         let mut pivots = 0usize;
         let mut retried = false;
+        self.devex.clear();
+        self.devex.resize(self.rc.len(), 1.0);
         for round in 0usize.. {
             if pivots >= max_pivots {
                 return Err((pivots, SolveStatus::IterationLimit));
@@ -2560,11 +2738,11 @@ impl SimplexSolver {
                 return Err((pivots, SolveStatus::TimeLimit));
             }
             let mut q = NONE;
-            let mut worst = DUAL_TOL;
+            let mut best_score = 0.0_f64;
             for j in 0..self.rc.len() {
                 let d = self.dual_infeasibility(j);
-                if d > worst {
-                    worst = d;
+                if d > DUAL_TOL && d * d > best_score * self.devex[j] {
+                    best_score = d * d / self.devex[j];
                     q = j;
                 }
             }
@@ -2653,6 +2831,16 @@ impl SimplexSolver {
             }
             self.rc[q] = 0.0;
             self.rc[leave] = -step;
+            let weight = self.devex[q] / (apq * apq);
+            if weight > MAX_DEVEX {
+                self.devex.fill(1.0); // a new reference framework
+            } else {
+                for &j in &self.piv_row.indices {
+                    let a = self.piv_row.values[j];
+                    self.devex[j] = self.devex[j].max(a * a * weight);
+                }
+                self.devex[leave] = weight.max(1.0);
+            }
             self.update_dse(p, apq, rho_norm2);
             self.xb[p] = start + dir * t;
             self.change_basis(p, q, at_lower);
@@ -2714,6 +2902,33 @@ impl SimplexSolver {
         }
     }
 
+    /// Remember the current basis, which has just been factorized.
+    fn save_good_basis(&mut self) {
+        self.good_basis.clear();
+        self.good_basis.extend_from_slice(&self.basic_var);
+        self.good_status.clear();
+        self.good_status.extend_from_slice(&self.status);
+    }
+
+    /// Reload and factorize the basis `save_good_basis` stored. There is only
+    /// one way back, so a repeated failure ends the solve.
+    fn return_to_good_basis(&mut self) -> Result<(), &'static str> {
+        if self.good_basis.is_empty() {
+            return Err("singular on refactor");
+        }
+        self.stats.backtracks += 1;
+        self.basic_var.copy_from_slice(&self.good_basis);
+        self.status.copy_from_slice(&self.good_status);
+        self.var_pos.fill(NONE);
+        for (p, &v) in self.basic_var.iter().enumerate() {
+            self.var_pos[v] = p;
+        }
+        self.good_basis.clear();
+        self.lu
+            .factorize(&self.lp, &self.basic_var)
+            .map_err(|_| "singular on refactor")
+    }
+
     /// Refactorize the current basis, or go back to the last good one if it
     /// is singular, then recompute duals, reduced costs and `x_B`.
     fn refactorize_and_recompute(&mut self) -> Result<(), &'static str> {
@@ -2722,28 +2937,11 @@ impl SimplexSolver {
         let backtrack = self.lu.factorize(&self.lp, &self.basic_var).is_err();
         if backtrack {
             self.has_basis = false;
-            if self.good_basis.is_empty() {
-                return Err("singular on refactor");
-            }
-            self.stats.backtracks += 1;
-            self.basic_var.copy_from_slice(&self.good_basis);
-            self.status.copy_from_slice(&self.good_status);
-            self.var_pos.fill(NONE);
-            for (p, &v) in self.basic_var.iter().enumerate() {
-                self.var_pos[v] = p;
-            }
-            // Only one way back, so a repeated failure ends the solve.
-            self.good_basis.clear();
-            self.lu
-                .factorize(&self.lp, &self.basic_var)
-                .map_err(|_| "singular on refactor")?;
+            self.return_to_good_basis()?;
             self.has_basis = true;
             self.dse.fill(1.0);
         } else {
-            self.good_basis.clear();
-            self.good_basis.extend_from_slice(&self.basic_var);
-            self.good_status.clear();
-            self.good_status.extend_from_slice(&self.status);
+            self.save_good_basis();
         }
         self.recompute_duals_and_rc();
         if backtrack {
