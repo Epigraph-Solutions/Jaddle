@@ -4783,8 +4783,8 @@ def crossover(lp, solution, highs_options=None, host=False, engine="highs"):
 
     ``engine="rust"`` pushes the duals and then the primal values from the
     point itself, so it needs no snapped copy of the LP. From one Jaddle
-    point per LP on 12 presolved MIPLIB relaxations, both engines reached the
-    same optimum; HiGHS was faster on 9, by 1.3 to 12 times. It returns the same
+    point per LP on 11 presolved MIPLIB relaxations, both engines reached the
+    same optimum; HiGHS was faster on 8, by 1.3 to 12 times. It returns the same
     keys, with ``"pushes"`` 0 and every pivot in ``"simplex_iterations"``.
     Of ``highs_options`` only ``"time_limit"`` applies, and Ctrl-C does not
     interrupt it. It raises ``RuntimeError`` in an install built without the
