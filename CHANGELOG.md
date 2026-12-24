@@ -24,6 +24,13 @@
   iterations without it and all five do with it. `save_cp` stores the scales;
   files saved before this need saving again to use it.
 
+### Examples
+
+- `examples/lp/truss_layout.py`: the lightest truss that carries a load, as
+  one LP over 260,444 possible bars with an exact lower bound from its duals,
+  then on a coarse grid whose joints move by gradient descent through the
+  LP's constraint matrix (`jl.make_optimal_value`). Writes an animation.
+
 ### Changed
 
 - `jc.solve`, `js.solve` and `jc.make_solver` stop once the reported point's

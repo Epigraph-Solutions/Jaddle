@@ -30,6 +30,7 @@ python examples/lp/intro_example.py
 | [`cvxpy_transport.py`](lp/cvxpy_transport.py) | The same kind of LP written in CVXPY: a production and shipping plan with three variables (output per plant with capacity bounds, a plant × market shipment matrix, unmet demand per market), flow-balance, demand and emissions-cap constraints. Solved with `jcv.JaddleSolver` (HiGHS presolve, Jaddle, postsolve); prints the plan and reads each market's marginal cost and the implicit carbon price off the constraints' duals, checked against HiGHS. | `cvxpy` |
 | [`miplib.py`](lp/miplib.py) | Load a MIPLIB instance with HiGHS, relax integrality, and solve it with `jl.solve_with_presolve`: HiGHS presolve, a Jaddle solve with feasibility polishing, crossover to a basic solution, and postsolve back to the original model. | a MIPLIB `.mps` file |
 | [`battery_sizing.py`](lp/battery_sizing.py) | Batched, differentiable solves: size a battery by gradient descent, where each step solves 32 daily operating LPs at once with `jax.vmap` and differentiates their optimal costs with `jl.make_optimal_value`. The battery's price has economies of scale, so the sizing problem is not one large LP. Checks the result with a second run from a different start and plots the design's convergence and a day's schedule. | `matplotlib` |
+| [`truss_layout.py`](lp/truss_layout.py) | The lightest truss that carries a load: one large sparse LP over every bar between the joints of a grid (260,444 possible bars on a GPU), with an exact lower bound on the weight built from the duals. Then moves the joints of a coarse grid by gradient descent, differentiating the LP's optimal value through its constraint matrix with `jl.make_optimal_value`. Checked against HiGHS; draws both trusses and writes `truss_layout.gif`, an animation of the joints moving. | `matplotlib` |
 
 ### `intro_example.py`
 
@@ -83,6 +84,43 @@ bring the daily cost from $6.02 with no battery to $3.83. The problem is not
 convex, so the example repeats the run from an oversized battery: the two
 runs agree within 0.03% in cost (14.3 kWh against 14.6 kWh; the cost is flat
 near the optimum). It takes about 50 seconds on a CPU.
+
+### `truss_layout.py`
+
+A bracket is fixed to a wall on its left and carries a load on its right. Each
+possible bar has a tension `t` or a compression `s`, and needs material in
+proportion to its length times its force:
+
+```
+minimise    Σ lengthᵢ (tᵢ + sᵢ)
+subject to  B (t − s) = −load     (forces balance at every free joint)
+            t, s ≥ 0
+```
+
+The solver's answer is only accurate to its tolerance, so the example turns it
+into exact bounds. A least-squares correction makes the forces balance, which
+gives a truss that carries the load. The duals are a small movement of the
+joints, and dividing them by the largest strain they cause gives a weight that
+no truss on the grid can beat.
+
+| | Joints | Possible bars | Weight | Lower bound |
+|---|---|---|---|---|
+| Fine grid (GPU) | 925 | 260,444 | 9.0177 | 9.0177 |
+| Fine grid (CPU) | 425 | 55,008 | 9.0297 | 9.0297 |
+| Coarse grid | 35 | 585 | 9.3000 | |
+| Coarse grid, joints moved | 35 | 585 | 9.123 | 9.123 |
+
+Each bound holds for the joints in its own row. The weight is not convex in
+the joints' positions, so the moved joints are a good layout, not a provably
+best one. They end within 1.2% of the fine grid's weight, with a much simpler
+truss.
+
+Moving a joint changes the lengths and directions of its bars, and so the LP's
+costs and matrix. The derivative of the optimal value with respect to a matrix
+entry is the row's dual times the column's primal, so each of the 101 gradient
+evaluations needs one LP solve. The script takes about 30 seconds on an RTX
+5070 Ti laptop GPU, and about the same on a CPU with its smaller grid. The
+first run on a GPU takes longer, because JAX has to compile.
 
 ## Mixed-integer programs (`mip/`)
 
