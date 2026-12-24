@@ -155,6 +155,55 @@ pub fn solve_node(
     }
 }
 
+/// Cross an approximate primal-dual point over to an optimal basis; see
+/// `SimplexSolver::crossover`.
+#[allow(clippy::too_many_arguments)]
+pub fn crossover(
+    solver: &mut SimplexSolver,
+    lower: &[f64],
+    upper: &[f64],
+    x: &[f64],
+    y_eq: &[f64],
+    y_ineq: &[f64],
+    max_iters: usize,
+    seconds: f64,
+) -> NodeSolveResult {
+    let deadline = (seconds.is_finite() && seconds >= 0.0)
+        .then(|| Instant::now() + Duration::from_secs_f64(seconds));
+    let opts = SolveOptions {
+        max_iters,
+        deadline,
+        obj_cutoff: None,
+        exact_cutoff: None,
+        allow_refactor: true,
+        strict_optimal: true,
+        perturb_first: false,
+    };
+    let is_int = vec![false; lower.len()];
+    let out = solver.crossover(lower, upper, x, y_eq, y_ineq, &opts, &is_int);
+    let status = match out.status {
+        SolveStatus::Optimal => "optimal",
+        SolveStatus::Infeasible => "infeasible",
+        SolveStatus::TimeLimit => "time_limit",
+        _ => "failed",
+    };
+    let optimal = out.status == SolveStatus::Optimal;
+    let duals = optimal.then(|| solver.get_jaddle_duals());
+    let (y_eq, y_ineq) = match duals {
+        Some((a, b)) => (Some(a), Some(b)),
+        None => (None, None),
+    };
+    NodeSolveResult {
+        status,
+        x: optimal.then(|| solver.get_primal()),
+        y_eq,
+        y_ineq,
+        basis: optimal.then(|| solver.get_basis()),
+        pivots: out.pivots,
+        obj: out.obj,
+    }
+}
+
 /// Solve a root/node LP cold (no initial basis) via triangular equality crash
 /// + Dual Phase I (if needed for unbounded/free variables) + Dual Phase II.
 pub fn solve_cold(

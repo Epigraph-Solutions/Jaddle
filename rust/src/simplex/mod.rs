@@ -368,6 +368,53 @@ impl PySimplexSession {
         ))
     }
 
+    /// Cross an approximate primal-dual point (e.g. `jaddle_linear.solve`'s)
+    /// over to an optimal basic solution.
+    ///
+    /// Returns `(status, x, y_eq, y_ineq, basis, pivots, obj)`.
+    #[pyo3(signature = (lower, upper, x, y_eq, y_ineq, max_iters=10_000_000, seconds=60.0))]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn crossover<'py>(
+        &mut self,
+        py: Python<'py>,
+        lower: &Bound<'py, PyAny>,
+        upper: &Bound<'py, PyAny>,
+        x: &Bound<'py, PyAny>,
+        y_eq: &Bound<'py, PyAny>,
+        y_ineq: &Bound<'py, PyAny>,
+        max_iters: usize,
+        seconds: f64,
+    ) -> PyResult<(
+        &'static str,
+        Option<Bound<'py, PyArray1<f64>>>,
+        Option<Bound<'py, PyArray1<f64>>>,
+        Option<Bound<'py, PyArray1<f64>>>,
+        Option<Py<PyBasis>>,
+        usize,
+        f64,
+    )> {
+        let (lo, up, xv) = (f64s(lower)?, f64s(upper)?, f64s(x)?);
+        let (ye, yi) = (f64s(y_eq)?, f64s(y_ineq)?);
+        let (lo_s, up_s, x_s) = (slice(&lo), slice(&up), slice(&xv));
+        let (ye_s, yi_s) = (slice(&ye), slice(&yi));
+        let res = py.detach(|| {
+            tree::crossover(&mut self.solver, lo_s, up_s, x_s, ye_s, yi_s, max_iters, seconds)
+        });
+        let py_basis = match res.basis {
+            Some(b) => Some(Py::new(py, PyBasis { inner: b })?),
+            None => None,
+        };
+        Ok((
+            res.status,
+            res.x.map(|v| out(py, v)),
+            res.y_eq.map(|v| out(py, v)),
+            res.y_ineq.map(|v| out(py, v)),
+            py_basis,
+            res.pivots,
+            res.obj,
+        ))
+    }
+
     /// Strong branching on `chosen` variables from this session's current
     /// optimal node (or from `basis` when provided), using O(1) snapshot/rollback.
     ///

@@ -4,6 +4,10 @@
 
 ### Added
 
+- `engine="rust"` in `jl.crossover` and `crossover_engine="rust"` in
+  `jl.solve_with_presolve` (the default stays HiGHS): a primal-dual push
+  crossover in Jaddle's compiled simplex. Experimental: on 12 presolved MIPLIB
+  LPs it reached the same optima as HiGHS's, which was faster on 9 of them.
 - `shared_root` in `jm.solve` (off by default): the Jaddle-Simplex feed
   (`feed_lean`) waits for the first root LP, crosses it over to a vertex and
   starts its tree from that basis. `result["lean_feed"]["shared_root"]`

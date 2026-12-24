@@ -1575,6 +1575,410 @@ impl SimplexSolver {
         out
     }
 
+    /// Crossover: an optimal basic solution from an approximate primal-dual
+    /// point `x`, `(y_eq, y_ineq)` (Jaddle sign convention, unscaled), such as
+    /// a first-order solver's.
+    ///
+    /// Megiddo's two pushes from the all-slack basis, which cannot be
+    /// singular. The dual push starts from the point's reduced costs and, for
+    /// each basic variable that has one, drives it to zero or swaps the
+    /// variable out, never turning another's sign. The primal push then moves
+    /// every variable still between its bounds to one, or into the basis;
+    /// basic reduced costs are all zero by then, so the duals stand. What the
+    /// point's errors leave dual infeasible is shifted away and the dual
+    /// simplex run, whose primal cleanup removes the shifts. Accuracy only
+    /// affects the number of pivots; `outcome.pivots` counts them all.
+    pub fn crossover(
+        &mut self,
+        lower: &[f64],
+        upper: &[f64],
+        x: &[f64],
+        y_eq: &[f64],
+        y_ineq: &[f64],
+        opts: &SolveOptions,
+        is_int: &[bool],
+    ) -> SolveOutcome {
+        let (n, m) = (self.lp.n, self.lp.m);
+        if lower.len() != n
+            || upper.len() != n
+            || x.len() != n
+            || y_eq.len() != self.lp.n_eq
+            || y_ineq.len() != m - self.lp.n_eq
+        {
+            return self.fail(FailReason::BadInput, 0);
+        }
+        self.has_basis = false;
+        self.primal_verified = false;
+        self.phase1_zero_rhs = false;
+        self.last_farkas = None;
+        self.stats.last_fail = None;
+        self.good_basis.clear();
+        for j in 0..n {
+            let (lo, up) = (lower[j], upper[j]);
+            if lo > up + 1e-12 {
+                return SolveOutcome {
+                    status: SolveStatus::Infeasible,
+                    pivots: 0,
+                    obj: INF,
+                    rigorous_bound: Some((INF, true)),
+                };
+            }
+            let up = up.max(lo);
+            self.orig_lo[j] = lo;
+            self.orig_up[j] = up;
+            let inv_cs = self.lp.inv_col_scale[j];
+            self.sc_lo[j] = if lo.is_finite() { lo * inv_cs } else { -INF };
+            self.sc_up[j] = if up.is_finite() { up * inv_cs } else { INF };
+        }
+        for i in 0..m {
+            self.sc_lo[n + i] = 0.0;
+            self.sc_up[n + i] = if i < self.lp.n_eq { 0.0 } else { INF };
+        }
+        self.work_cost[..n].copy_from_slice(&self.lp.sc_c);
+        self.work_cost[n..].fill(0.0);
+        self.perturbed = false;
+        self.perturb_done = false;
+
+        self.var_pos.fill(NONE);
+        for i in 0..m {
+            self.basic_var[i] = n + i;
+            self.var_pos[n + i] = i;
+            self.status[n + i] = VarStatus::Basic;
+        }
+        // Place each column on a bound, or leave it to be pushed: `value` and
+        // `queue` hold the scaled value and target of those in between.
+        let mut value = vec![0.0; n];
+        let mut queue: Vec<(usize, f64)> = Vec::new();
+        // The point's reduced costs.
+        let mut reduced = vec![0.0; n];
+        for j in 0..n {
+            let (lo, up) = (lower[j], upper[j].max(lower[j]));
+            let mut d = self.lp.sc_c[j] * self.lp.inv_col_scale[j];
+            for k in self.lp.csc_ptr[j]..self.lp.csc_ptr[j + 1] {
+                let i = self.lp.csc_idx[k] as usize;
+                let y = if i < self.lp.n_eq { y_eq[i] } else { y_ineq[i - self.lp.n_eq] };
+                let a = self.lp.sc_csc_val[k] * self.lp.inv_row_scale[i] * self.lp.inv_col_scale[j];
+                d += a * y;
+            }
+            reduced[j] = d;
+            let v = x[j].max(lo).min(up);
+            let (sc_lo, sc_up) = (self.sc_lo[j], self.sc_up[j]);
+            // The bound the reduced cost points at, else the nearer one.
+            let to_lower = if lo.is_finite() && up.is_finite() {
+                d > 0.0 || (d == 0.0 && v - lo <= up - v)
+            } else {
+                lo.is_finite()
+            };
+            let (target, status) = if lo == up {
+                (sc_lo, VarStatus::Fixed)
+            } else if to_lower && lo.is_finite() {
+                (sc_lo, VarStatus::AtLower)
+            } else if up.is_finite() {
+                (sc_up, VarStatus::AtUpper)
+            } else {
+                (0.0, VarStatus::Free)
+            };
+            self.status[j] = status;
+            let snapped = lo == up
+                || (lo.is_finite() && d > 0.0 && v - lo <= d)
+                || (up.is_finite() && d < 0.0 && up - v <= -d);
+            let sc_v = v * self.lp.inv_col_scale[j];
+            if !snapped && sc_v != target {
+                value[j] = sc_v;
+                queue.push((j, target));
+            }
+        }
+        if self.lu.factorize(&self.lp, &self.basic_var).is_err() {
+            return self.fail(FailReason::SingularBasis, 0);
+        }
+        self.mutated_lu = false;
+        // Which columns are still between their bounds.
+        let mut between = vec![false; n];
+        for &(j, _) in &queue {
+            between[j] = true;
+        }
+        // Columns on a bound keep that value until they enter.
+        for j in 0..n {
+            if !between[j] {
+                value[j] = match self.status[j] {
+                    VarStatus::AtLower | VarStatus::Fixed => self.sc_lo[j],
+                    VarStatus::AtUpper => self.sc_up[j],
+                    _ => 0.0,
+                };
+            }
+        }
+        self.push_primal(&value, &between);
+
+        // Scaled reduced costs of the point. A column between its bounds has
+        // none: it will be basic, or end on whichever bound it is pushed to.
+        for j in 0..n {
+            self.rc[j] = if between[j] { 0.0 } else { reduced[j] * self.lp.col_scale[j] };
+        }
+        for i in 0..m {
+            let y = if i < self.lp.n_eq { y_eq[i] } else { y_ineq[i - self.lp.n_eq] };
+            self.rc[n + i] = y * self.lp.inv_row_scale[i];
+        }
+
+        // Dual push.
+        let mut pivots = 0usize;
+        for p in 0..m {
+            if p & 63 == 0 && opts.deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return SolveOutcome {
+                    status: SolveStatus::TimeLimit,
+                    pivots,
+                    obj: 0.0,
+                    rigorous_bound: None,
+                };
+            }
+            let v = self.basic_var[p];
+            let d = self.rc[v];
+            self.rc[v] = 0.0;
+            // Only a reduced cost outweighing the distance to its bound means
+            // the variable belongs there (in unscaled terms).
+            let (lo, up) = (self.sc_lo[v], self.sc_up[v]);
+            let scale = if v < n {
+                self.lp.col_scale[v]
+            } else {
+                self.lp.inv_row_scale[v - n]
+            };
+            let leaves = if lo == up {
+                d.abs() > DUAL_TOL
+            } else if d > DUAL_TOL {
+                lo.is_finite() && (self.xb[p] - lo) * scale <= d / scale
+            } else if d < -DUAL_TOL {
+                up.is_finite() && (up - self.xb[p]) * scale <= -d / scale
+            } else {
+                false
+            };
+            if !leaves {
+                continue;
+            }
+            self.lu.btran_unit_save_ft(p, &mut self.rho, &mut self.ws);
+            self.compute_pivot_row();
+            let tol = self.pivot_tol();
+            let dir = d.signum();
+
+            // Harris ratio test on `rc - t * dir * piv_row`, `t <= |d|`.
+            let room = |s: &Self, j: usize, a: f64| -> Option<f64> {
+                if j < n && between[j] {
+                    return Some(0.0);
+                }
+                match s.status[j] {
+                    VarStatus::AtLower if a > 0.0 => Some(s.rc[j].max(0.0)),
+                    VarStatus::AtUpper if a < 0.0 => Some((-s.rc[j]).max(0.0)),
+                    VarStatus::Free => Some(0.0),
+                    _ => None,
+                }
+            };
+            let mut t_max = INF;
+            for &j in &self.piv_row.indices {
+                let a = dir * self.piv_row.values[j];
+                if a.abs() > tol {
+                    if let Some(gap) = room(self, j, a) {
+                        t_max = t_max.min((gap + DUAL_TOL) / a.abs());
+                    }
+                }
+            }
+            let mut q = NONE;
+            let mut best = 0.0_f64;
+            let mut t = d.abs();
+            if t_max < d.abs() {
+                for &j in &self.piv_row.indices {
+                    let a = dir * self.piv_row.values[j];
+                    if a.abs() > tol && a.abs() > best {
+                        if let Some(gap) = room(self, j, a) {
+                            if gap / a.abs() <= t_max {
+                                best = a.abs();
+                                q = j;
+                                t = gap / a.abs();
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut apq = 0.0;
+            if q != NONE {
+                self.load_column(q);
+                self.lu
+                    .ftran_save_ft(&self.rhs_sparse, p, &mut self.alpha_q, &mut self.ws);
+                apq = self.alpha_q.values[p];
+                if apq.abs() <= tol {
+                    continue; // left for the cost shifts
+                }
+            }
+            let step = dir * t;
+            for &j in &self.piv_row.indices {
+                self.rc[j] -= step * self.piv_row.values[j];
+            }
+            if q == NONE {
+                continue; // its reduced cost reached zero: it stays
+            }
+            // The leaving variable moves onto its bound, the entering one
+            // takes up the difference.
+            let at_lower = lo == up || d > 0.0;
+            let bound = if at_lower { lo } else { up };
+            let delta = (self.xb[p] - bound) / apq;
+            let current = match self.status[q] {
+                _ if q >= n => 0.0,
+                _ if between[q] => value[q],
+                VarStatus::AtLower | VarStatus::Fixed => self.sc_lo[q],
+                VarStatus::AtUpper => self.sc_up[q],
+                _ => 0.0,
+            };
+            self.change_basis(p, q, at_lower);
+            self.step_basics(p, delta);
+            self.xb[p] = current + delta;
+            self.refresh_basic(p);
+            self.rc[q] = 0.0;
+            self.rc[v] = d - step;
+            if v < n {
+                value[v] = bound;
+            }
+            if q < n {
+                between[q] = false;
+            }
+            pivots += 1;
+            self.stats.pivots += 1;
+
+            let pushed = self.lu.push_ft(p, apq, &self.ws).is_ok();
+            if !pushed || self.wants_refactor(MAX_ETA_DEFAULT) {
+                self.stats.refactors += 1;
+                self.mutated_lu = true;
+                if self.lu.factorize(&self.lp, &self.basic_var).is_err() {
+                    return self.fail(FailReason::SingularRefactor, pivots);
+                }
+                self.push_primal(&value, &between);
+            }
+        }
+
+        // Primal push.
+        for (round, &(q, target)) in queue.iter().enumerate() {
+            if round & 63 == 0 && opts.deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return SolveOutcome {
+                    status: SolveStatus::TimeLimit,
+                    pivots,
+                    obj: 0.0,
+                    rigorous_bound: None,
+                };
+            }
+            if self.status[q] == VarStatus::Basic {
+                continue; // entered in the dual push
+            }
+            let dist = target - value[q];
+            let dir = if dist > 0.0 { 1.0 } else { -1.0 };
+            self.load_column(q);
+            self.lu
+                .ftran(&self.rhs_sparse, FtranKind::Column, &mut self.alpha_q, &mut self.ws);
+            let tol = self.pivot_tol();
+
+            // Harris ratio test on `x_B - t * dir * alpha_q`.
+            let gap = |s: &Self, i: usize, a: f64| {
+                let v = s.basic_var[i];
+                if a > 0.0 { s.xb[i] - s.sc_lo[v] } else { s.sc_up[v] - s.xb[i] }
+            };
+            let mut t_max = INF;
+            for &i in &self.alpha_q.indices {
+                let a = dir * self.alpha_q.values[i];
+                if a.abs() > tol {
+                    t_max = t_max.min((gap(self, i, a).max(0.0) + PRIMAL_TOL) / a.abs());
+                }
+            }
+            let mut p = NONE;
+            let mut best = 0.0_f64;
+            let mut t = INF;
+            for &i in &self.alpha_q.indices {
+                let a = dir * self.alpha_q.values[i];
+                if a.abs() > tol && a.abs() > best {
+                    let ratio = gap(self, i, a).max(0.0) / a.abs();
+                    if ratio <= t_max {
+                        best = a.abs();
+                        p = i;
+                        t = ratio;
+                    }
+                }
+            }
+
+            between[q] = false;
+            if dist.abs() <= t {
+                self.step_basics(NONE, dist);
+                continue;
+            }
+            self.lu
+                .ftran_save_ft(&self.rhs_sparse, p, &mut self.alpha_q, &mut self.ws);
+            self.lu.btran_unit_save_ft(p, &mut self.rho, &mut self.ws);
+            let apq = self.alpha_q.values[p];
+            let at_lower = dir * apq > 0.0;
+            let entering = value[q] + dir * t;
+            self.change_basis(p, q, at_lower);
+            self.step_basics(p, dir * t);
+            self.xb[p] = entering;
+            self.refresh_basic(p);
+            pivots += 1;
+            self.stats.pivots += 1;
+
+            let pushed = self.lu.push_ft(p, apq, &self.ws).is_ok();
+            if !pushed || self.wants_refactor(MAX_ETA_DEFAULT) {
+                self.stats.refactors += 1;
+                self.mutated_lu = true;
+                if self.lu.factorize(&self.lp, &self.basic_var).is_err() {
+                    return self.fail(FailReason::SingularRefactor, pivots);
+                }
+                self.push_primal(&value, &between);
+            }
+        }
+
+        if self.lu.factorize(&self.lp, &self.basic_var).is_err() {
+            return self.fail(FailReason::SingularRefactor, pivots);
+        }
+        self.recompute_duals_and_rc();
+        // The wrong slack bound cannot be flipped to, and flipping a column
+        // would throw away the point, so shift every wrong-signed cost.
+        for j in 0..n + m {
+            let d = self.dual_infeasibility(j);
+            if d > DUAL_TOL {
+                let delta = -self.rc[j];
+                self.shift_cost(j, delta);
+            }
+        }
+        self.dse.fill(1.0);
+        self.recompute_primal_and_obj();
+        self.has_basis = true;
+        let mut rest = *opts;
+        rest.max_iters = opts.max_iters.saturating_sub(pivots);
+        rest.perturb_first = false;
+        let mut out = self.solve(&rest, is_int);
+        out.pivots += pivots;
+        if out.status != SolveStatus::Optimal {
+            self.has_basis = false;
+        }
+        out
+    }
+
+    /// `x_B` during crossover's pushes, where the columns marked `between` sit
+    /// at `value` and not on a bound.
+    fn push_primal(&mut self, value: &[f64], between: &[bool]) {
+        let (n, m) = (self.lp.n, self.lp.m);
+        self.dense_tmp.copy_from_slice(&self.lp.sc_b);
+        for j in 0..n {
+            let xj = match self.status[j] {
+                VarStatus::Basic => continue,
+                _ if between[j] => value[j],
+                VarStatus::AtLower | VarStatus::Fixed => self.sc_lo[j],
+                VarStatus::AtUpper => self.sc_up[j],
+                VarStatus::Free => 0.0,
+            };
+            if xj != 0.0 {
+                for k in self.lp.csc_ptr[j]..self.lp.csc_ptr[j + 1] {
+                    self.dense_tmp[self.lp.csc_idx[k] as usize] -= self.lp.sc_csc_val[k] * xj;
+                }
+            }
+        }
+        self.lu.ftran_dense(&self.dense_tmp, &mut self.xb, &mut self.ws);
+        debug_assert_eq!(self.xb.len(), m);
+        self.rebuild_infeas();
+    }
+
     /// Run Dual Revised Simplex (Phase II) from the currently loaded dual-feasible
     /// basis. `is_int` is needed only when `opts.exact_cutoff` or rigorous
     /// Farkas verification is requested.
