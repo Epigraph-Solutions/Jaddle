@@ -30,6 +30,10 @@
   one LP over 260,444 possible bars with an exact lower bound from its duals,
   then on a coarse grid whose joints move by gradient descent through the
   LP's constraint matrix (`jl.make_optimal_value`). Writes an animation.
+- `examples/lp/decision_focused_routing.py`: decision-focused learning with
+  `jl.make_perturbed_solution`. A digging-cost forecast trained on the price
+  of the cable routes it leads to costs 15% more than perfect information on
+  unseen maps, against 41% for least squares.
 
 ### Changed
 

@@ -31,6 +31,7 @@ python examples/lp/intro_example.py
 | [`miplib.py`](lp/miplib.py) | Load a MIPLIB instance with HiGHS, relax integrality, and solve it with `jl.solve_with_presolve`: HiGHS presolve, a Jaddle solve with feasibility polishing, crossover to a basic solution, and postsolve back to the original model. | a MIPLIB `.mps` file |
 | [`battery_sizing.py`](lp/battery_sizing.py) | Batched, differentiable solves: size a battery by gradient descent, where each step solves 32 daily operating LPs at once with `jax.vmap` and differentiates their optimal costs with `jl.make_optimal_value`. The battery's price has economies of scale, so the sizing problem is not one large LP. Checks the result with a second run from a different start and plots the design's convergence and a day's schedule. | `matplotlib` |
 | [`truss_layout.py`](lp/truss_layout.py) | The lightest truss that carries a load: one large sparse LP over every bar between the joints of a grid (260,444 possible bars on a GPU), with an exact lower bound on the weight built from the duals. Then moves the joints of a coarse grid by gradient descent, differentiating the LP's optimal value through its constraint matrix with `jl.make_optimal_value`. Checked against HiGHS; draws both trusses and writes `truss_layout.gif`, an animation of the joints moving. | `matplotlib` |
+| [`decision_focused_routing.py`](lp/decision_focused_routing.py) | Decision-focused learning: three cables are routed across a map on forecast digging costs, and the forecast is trained on the price of the routes it leads to, not on its accuracy. `jl.make_perturbed_solution` differentiates the smoothed routes through 512 LPs per training step. Compared on 200 unseen maps with least squares, least squares on log costs and a richer forecast with mountain interactions. | `matplotlib`; a GPU is recommended |
 
 ### `intro_example.py`
 
@@ -121,6 +122,46 @@ entry is the row's dual times the column's primal, so each of the 101 gradient
 evaluations needs one LP solve. The script takes about 30 seconds on an RTX
 5070 Ti laptop GPU, and about the same on a CPU with its smaller grid. The
 first run on a GPU takes longer, because JAX has to compile.
+
+### `decision_focused_routing.py`
+
+Three backup cables cross a region from west to east, and no two may share a
+cell. The routes are a flow LP whose costs, the digging cost of each cell, have
+to be forecast from survey data: whether the cell is mountain, how hard the
+ground is and how thick the vegetation is. Hard ground is cheap to dig on the
+plains and very expensive in the mountains.
+
+A linear forecast has one weight for hardness, so it cannot say both. Least
+squares fits the mountains, where the large costs are, and steers the cables
+away from hard ground everywhere. Training on the price of the routes flips
+that weight's sign, because the cables stay on the plains.
+
+On 200 unseen maps, on a GPU, with the extra price relative to routes planned
+on the true costs (± one standard error):
+
+| Forecast | Forecast error (RMSE) | Extra price |
+|---|---|---|
+| Least squares | 3.13 | 41.1% ± 0.9% |
+| Least squares on log costs | 3.48 | 19.2% ± 1.2% |
+| **Trained on decisions** | **3.44** | **14.3% ± 1.3%** |
+| Least squares, mountain interactions | 1.68 | 6.4% ± 0.4% |
+| Trained on decisions, mountain interactions | 2.40 | 5.6% ± 0.3% |
+
+The maps are synthetic, and made to show the effect. With two other random
+seeds, training on decisions saves 22% and 29% against least squares, and 3–4%
+against least squares on log costs.
+
+The forecasts with mountain interactions have a second weight per feature for
+the mountains, and beat the others however they are trained. Training them on
+decisions adds little: over four runs with three seeds it saved between −0.4%
+and 1.6%. Training on decisions helps most when a forecast cannot describe the
+costs well; a better forecast, when there is one, is worth more.
+
+It takes about 20 seconds on an RTX 5070 Ti laptop GPU, longer the first time.
+On a CPU the example uses a quarter of the samples and more smoothing, and
+takes about 3½ minutes. The gradients are noisier, and training on decisions
+then does less well: 19.1% for the simple forecast, level with least squares on
+log costs, and 7.4% with mountain interactions, worse than least squares.
 
 ## Mixed-integer programs (`mip/`)
 
