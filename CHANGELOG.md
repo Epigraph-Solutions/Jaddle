@@ -35,6 +35,10 @@
   with the steel's own weight and an exact lower bound. Then moves a coarser
   bridge's joints with warm-started, unfinished solves (`jl.make_solver`).
   Writes an animation of a truck crossing.
+- `examples/lp/twisted_truss.py`: the lightest 3D truss for a twist. Gradient
+  descent through the LP (`jl.make_optimal_value`) turns a tube into Michell's
+  ball, 2.6% above a weight that no truss can beat. A second LP makes it stable,
+  checked by a buckling calculation. Writes an animation.
 - `examples/lp/decision_focused_routing.py`: decision-focused learning with
   `jl.make_perturbed_solution`. A digging-cost forecast trained on the price
   of the cable routes it leads to costs 15% more than perfect information on

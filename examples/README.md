@@ -32,6 +32,7 @@ python examples/lp/intro_example.py
 | [`battery_sizing.py`](lp/battery_sizing.py) | Batched, differentiable solves: size a battery by gradient descent, where each step solves 32 daily operating LPs at once with `jax.vmap` and differentiates their optimal costs with `jl.make_optimal_value`. The battery's price has economies of scale, so the sizing problem is not one large LP. Checks the result with a second run from a different start and plots the design's convergence and a day's schedule. | `matplotlib` |
 | [`truss_layout.py`](lp/truss_layout.py) | The lightest truss that carries a load: one large sparse LP over every bar between the joints of a grid (260,444 possible bars on a GPU), with an exact lower bound on the weight built from the duals. Then moves the joints of a coarse grid by gradient descent, differentiating the LP's optimal value through its constraint matrix with `jl.make_optimal_value`. Checked against HiGHS; draws both trusses and writes `truss_layout.gif`, an animation of the joints moving. | `matplotlib` |
 | [`bridge_layout.py`](lp/bridge_layout.py) | `truss_layout.py` extended to a bridge: one size per bar has to do for nine load cases (empty, full, and one truck on each cross-beam), and the steel's own weight is a load too. Shows that a bridge designed only for the empty and full cases cannot carry a single truck, with exact lower bounds on the weights. Then moves a coarse grid's joints by gradient descent, with a few warm-started epochs of `jl.make_solver` per step in place of full solves. Checked against HiGHS; draws the bridges and writes `bridge_layout.gif`, an animation of a truck crossing. | `matplotlib` |
+| [`twisted_truss.py`](lp/twisted_truss.py) | The lightest 3D truss that carries a twist between two rings. Starts from a tube and moves the joints by gradient descent through the LP with `jl.make_optimal_value`; they settle on a ball wrapped in spirals, the shape Michell found in 1904, whose theory also gives a weight no truss can beat. Uses the symmetry to shrink the LP sixteenfold. The lightest ball folds at a nudge, so a second LP makes it carry random sideways pushes too, and a buckling calculation checks both. Checked against HiGHS; writes `twisted_truss.gif`, an animation of the tube becoming a ball. | `matplotlib` |
 | [`decision_focused_routing.py`](lp/decision_focused_routing.py) | Decision-focused learning: three cables are routed across a map on forecast digging costs, and the forecast is trained on the price of the routes it leads to, not on its accuracy. `jl.make_perturbed_solution` differentiates the smoothed routes through 512 LPs per training step. Compared on 200 unseen maps with least squares, least squares on log costs and a richer forecast with mountain interactions. | `matplotlib`; a GPU is recommended |
 
 ### `intro_example.py`
@@ -165,6 +166,35 @@ uniformly lower strength in compression stands in for the buckling of single bar
 The script takes about 20 seconds on an RTX 5070 Ti laptop GPU, and about 40 on a
 CPU, where the fixed grid is smaller. The first run takes longer, because JAX has
 to compile.
+
+### `twisted_truss.py`
+
+One ring of joints is held and another, 4.6 radii above it, is twisted. The LP is
+that of `truss_layout.py`, in 3D. The best truss can have the symmetry of the
+load, so one force for each set of sixteen rotated bars is enough.
+
+| | Weight | Lower bound for these joints | Ways to fold freely | Buckles at |
+|---|---|---|---|---|
+| Tube | 10.094 | 10.094 | | |
+| Rings moved | 6.446 | 6.446 | 128 | 0 × the twist |
+| Rings moved, safe from nudges | 6.95 | 6.93 | 0 | 4.9 × the twist |
+| Any truss at all (Michell) | | 6.281 | | |
+
+The descent is told nothing about balls, but every joint ends within 0.02 of a
+sphere of radius 2.51. The last row holds for trusses with any number of joints in
+any places: Michell's movement of space strains no line by more than 1, which the
+script checks on a million random lines.
+
+The lightest truss balances the twist and nothing else. To make it stable, each
+compressed bar also pushes its joints in random directions with 2% of its force,
+which keeps the problem an LP and adds 8% to the weight. The bound in that row is
+for the same joints, bars and pushes. With three other sets of random pushes it
+also had no way to fold, and buckled at 2 to 3 times the twist. The check assumes
+steel, 1000 times stiffer than it is strong. It covers the truss as a whole and
+not single bars that bow between their joints.
+
+The script takes about 15 seconds on an RTX 5070 Ti laptop GPU, and about 40 on a
+CPU. The first run takes longer, because JAX has to compile.
 
 ### `decision_focused_routing.py`
 
