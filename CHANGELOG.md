@@ -42,6 +42,9 @@
 
 ### Changed
 
+- The JAX compilation cache is capped at 200 MB, down from 10 GB. JAX scans the
+  whole cache on every write, and a cache of 124,000 small files (2 GB) made
+  each new compile take about 1 s, against 30 ms with an empty one.
 - `jc.solve`, `js.solve` and `jc.make_solver` stop once the reported point's
   objective or residuals have been NaN or infinite for two epochs in a row,
   with `stop_reason="non_finite"` and `converged=False`. Such a solve used to

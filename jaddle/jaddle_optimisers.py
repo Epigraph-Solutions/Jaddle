@@ -192,13 +192,15 @@ def configure_jax(jax_profile: Optional[str] = None):
         # compile. Set JAX_COMPILATION_CACHE_DIR="" to disable.
         jax.config.update("jax_compilation_cache_dir", cache_dir)
         jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
-        # LRU cap at 10 GB (one instance's epoch loop is a few MB). JAX needs
+        # LRU cap at 200 MB (one instance's epoch loop is a few MB, most kernels
+        # tens of kB). With a cap, JAX scans the whole directory on every write:
+        # at 124,000 files (2 GB) that took 1 s per compile, against 30 ms. It needs
         # `filelock` for the cap and otherwise silently skips EVERY cache
         # read/write, so only set it when available (else the cache is unbounded).
         try:
             import filelock  # noqa: F401
 
-            jax.config.update("jax_compilation_cache_max_size", 10 * 2**30)
+            jax.config.update("jax_compilation_cache_max_size", 200 * 2**20)
         except ImportError:
             pass
 
