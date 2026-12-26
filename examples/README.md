@@ -31,6 +31,7 @@ python examples/lp/intro_example.py
 | [`miplib.py`](lp/miplib.py) | Load a MIPLIB instance with HiGHS, relax integrality, and solve it with `jl.solve_with_presolve`: HiGHS presolve, a Jaddle solve with feasibility polishing, crossover to a basic solution, and postsolve back to the original model. | a MIPLIB `.mps` file |
 | [`battery_sizing.py`](lp/battery_sizing.py) | Batched, differentiable solves: size a battery by gradient descent, where each step solves 32 daily operating LPs at once with `jax.vmap` and differentiates their optimal costs with `jl.make_optimal_value`. The battery's price has economies of scale, so the sizing problem is not one large LP. Checks the result with a second run from a different start and plots the design's convergence and a day's schedule. | `matplotlib` |
 | [`truss_layout.py`](lp/truss_layout.py) | The lightest truss that carries a load: one large sparse LP over every bar between the joints of a grid (260,444 possible bars on a GPU), with an exact lower bound on the weight built from the duals. Then moves the joints of a coarse grid by gradient descent, differentiating the LP's optimal value through its constraint matrix with `jl.make_optimal_value`. Checked against HiGHS; draws both trusses and writes `truss_layout.gif`, an animation of the joints moving. | `matplotlib` |
+| [`bridge_layout.py`](lp/bridge_layout.py) | `truss_layout.py` extended to a bridge: one size per bar has to do for nine load cases (empty, full, and one truck on each cross-beam), and the steel's own weight is a load too. Shows that a bridge designed only for the empty and full cases cannot carry a single truck, with exact lower bounds on the weights. Then moves a coarse grid's joints by gradient descent, with a few warm-started epochs of `jl.make_solver` per step in place of full solves. Checked against HiGHS; draws the bridges and writes `bridge_layout.gif`, an animation of a truck crossing. | `matplotlib` |
 | [`decision_focused_routing.py`](lp/decision_focused_routing.py) | Decision-focused learning: three cables are routed across a map on forecast digging costs, and the forecast is trained on the price of the routes it leads to, not on its accuracy. `jl.make_perturbed_solution` differentiates the smoothed routes through 512 LPs per training step. Compared on 200 unseen maps with least squares, least squares on log costs and a richer forecast with mountain interactions. | `matplotlib`; a GPU is recommended |
 
 ### `intro_example.py`
@@ -122,6 +123,48 @@ entry is the row's dual times the column's primal, so each of the 101 gradient
 evaluations needs one LP solve. The script takes about 30 seconds on an RTX
 5070 Ti laptop GPU, and about the same on a CPU with its smaller grid. The
 first run on a GPU takes longer, because JAX has to compile.
+
+### `bridge_layout.py`
+
+One side of an 80 m steel bridge, pinned at one end and on a roller at the other.
+The road hangs from it at seven cross-beams. Each bar has one size, and its own
+tension `t_k` and compression `s_k` in each load case `k`:
+
+```
+minimise    Σ steel · lengthᵢ · sizeᵢ
+subject to  B (t_k − s_k) + W size = −load_k     (forces balance, own weight included)
+            t_k + (5/3) s_k ≤ size               (steel is weaker in compression here)
+            size, t_k, s_k ≥ 0
+```
+
+A truck between two cross-beams is a mixture of the two load cases beside it, so
+covering the truck at each cross-beam covers it everywhere. On a GPU:
+
+| Designed for | Joints | Possible bars | Weight | Lower bound | Carries one truck |
+|---|---|---|---|---|---|
+| Empty and full only | 85 | 2,196 | 25.92 t | 25.92 t | no, 0.3% of it |
+| Every case | 85 | 2,196 | 26.04 t | 26.04 t | yes |
+| Every case, coarse grid | 27 | 323 | 27.06 t | 27.06 t | yes |
+| Every case, coarse grid, joints moved | 27 | 323 | 25.87 t | 25.87 t | yes |
+
+The first bridge stands under a truck on every cross-beam, but not under one truck
+alone: outside the middle 20 m it can carry almost nothing. Making it safe takes
+0.45% more steel. (On the CPU's smaller grid the first bridge carries 40% of a
+truck, and making it safe takes 0.64% more steel.)
+
+Moving the joints of the coarse grid makes it lighter than any bridge on the fine
+grid can be, with a third of the joints. Each step runs only ten epochs from the
+last step's solution, and the final joints are solved properly at the end. The
+weight is not convex in the joints' positions and GPU runs are not repeatable to
+the last digit, so the final weight varies a little, between 25.8 and 25.9 t.
+
+This is a sketch of a layout and not a finished design: it is flat, and leaves out
+wind, fatigue, connections and the buckling of whole parts of the bridge. A
+uniformly lower strength in compression stands in for the buckling of single bars.
+
+The script takes about 20 seconds on an RTX 5070 Ti laptop GPU, and about 40 on a
+CPU, where the fixed grid is smaller. The first run takes longer, because JAX has
+to compile.
 
 ### `decision_focused_routing.py`
 

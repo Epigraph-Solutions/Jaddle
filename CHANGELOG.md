@@ -30,6 +30,11 @@
   one LP over 260,444 possible bars with an exact lower bound from its duals,
   then on a coarse grid whose joints move by gradient descent through the
   LP's constraint matrix (`jl.make_optimal_value`). Writes an animation.
+- `examples/lp/bridge_layout.py`: the lightest 80 m bridge that stands empty,
+  full of trucks and with one truck anywhere, as one LP over nine load cases
+  with the steel's own weight and an exact lower bound. Then moves a coarser
+  bridge's joints with warm-started, unfinished solves (`jl.make_solver`).
+  Writes an animation of a truck crossing.
 - `examples/lp/decision_focused_routing.py`: decision-focused learning with
   `jl.make_perturbed_solution`. A digging-cost forecast trained on the price
   of the cable routes it leads to costs 15% more than perfect information on
