@@ -30963,11 +30963,12 @@ def solve(
       the root's separators and zero-half separation find at them (over
       the root box, so they hold at every node), at most
       ``max_tree_cuts_per_round`` a round, are appended to the searched
-      rows and to each thread's HiGHS model before its next node. Cuts
-      are never taken out again: the rounds end once ``tree_cut_rows``
-      have been added (``None``: as many as the root's, at least
-      ``max(32, 2 * max_tree_cuts_per_round)``). ``result["lean_tree"]``
-      then counts its ``cut_rounds`` and ``cuts``.
+      rows and to each thread's HiGHS model before its next node. At
+      most ``tree_cut_rows`` tree cuts are held at once (``None``: as
+      many as the root's, at least ``max(32, 2 *
+      max_tree_cuts_per_round)``); idle ones are taken out to make room,
+      so more may be added in all. ``result["lean_tree"]`` then counts
+      its ``cut_rounds``, ``cuts`` (added) and ``compactions``.
     * **Nodes.** Each child is warm-started from its parent's primal-dual
       point and step-size state; with the compiled solver cached, a small
       node takes milliseconds. A node is pruned when its Lagrangian bound

@@ -417,12 +417,12 @@ def test_make_solver_matches_solve(options):
     cp, _ = simplex_problem(n=30)
     kwargs = dict(TOLS, iterations_per_epoch=200, max_epochs=300, **options)
     reference = jc.solve(cp, **kwargs)
-    # Called without an outer jit (which may round differently), the traced
-    # solve is solve() exactly.
+    # Called without an outer jit, the traced solve is solve() up to rounding
+    # (the last bit differs on some JAX versions and CPUs).
     result = jc.make_solver(lambda _: cp, **kwargs)(jnp.zeros(()))
     assert int(result.epochs) == reference["epochs"]
     for a, b in zip(result.solution, reference["solution"]):
-        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-10, atol=1e-10)
 
 
 def test_make_solver_vmap_batch():
