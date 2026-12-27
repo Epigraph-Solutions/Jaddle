@@ -35,6 +35,7 @@ python examples/lp/intro_example.py
 | [`truss/bridge_layout.py`](lp/truss/bridge_layout.py) | `truss_layout.py` extended to a bridge: one size per bar has to do for nine load cases (empty, full, and one truck on each cross-beam), and the steel's own weight is a load too. Shows that a bridge designed only for the empty and full cases cannot carry a single truck, with exact lower bounds on the weights. Then moves a coarse grid's joints by gradient descent, with a few warm-started epochs of `jl.make_solver` per step in place of full solves. Checked against HiGHS; draws the bridges and writes `bridge_layout.gif`, an animation of a truck crossing. | `matplotlib` |
 | [`truss/twisted_truss.py`](lp/truss/twisted_truss.py) | The lightest 3D truss that carries a twist between two rings. Starts from a tube and moves the joints by gradient descent through the LP with `jl.make_optimal_value`; they settle on a ball wrapped in spirals, the shape Michell found in 1904, whose theory also gives a weight no truss can beat. Uses the symmetry to shrink the LP sixteenfold. The lightest ball folds at a nudge, so a second LP makes it carry random sideways pushes too, and a buckling calculation checks both. Checked against HiGHS; writes `twisted_truss.gif`, an animation of the tube becoming a ball. | `matplotlib` |
 | [`truss/sunflower_arm.py`](lp/truss/sunflower_arm.py) | The lightest arm that joins a sideways load to a round hub. Starts from evenly spaced rings of joints and moves the rings by gradient descent through the LP with `jl.make_optimal_value`, until the bars follow two families of logarithmic spirals, as Michell showed in 1904. The same proof covers many arms on one hub, which make a sunflower. Checked against HiGHS, against a weight no truss can beat, and for buckling; writes `sunflower_arm.gif`, an animation of the arm forming and the flower filling up. | `matplotlib` |
+| [`truss/roof_tree.py`](lp/truss/roof_tree.py) | A steel frame that holds up a roof from four feet, and branches like a tree. A bar in compression can buckle, which makes its weight grow with the square root of its force: a non-convex problem, solved as a sequence of LPs that are each fitted to the last design. Joints move at the same time, with a few warm-started epochs of `jl.make_solver` per step. Five load cases cover snow, half snow, wind and nudges. Checked against HiGHS, then resized for the way real steel shares a load and checked for buckling; writes `roof_tree.gif`, an animation of the tree growing. | `matplotlib` |
 | [`decision_focused_routing.py`](lp/decision_focused_routing.py) | Decision-focused learning: three cables are routed across a map on forecast digging costs, and the forecast is trained on the price of the routes it leads to, not on its accuracy. `jl.make_perturbed_solution` differentiates the smoothed routes through 512 LPs per training step. Compared on 200 unseen maps with least squares, least squares on log costs and a richer forecast with mountain interactions. | `matplotlib`; a GPU is recommended |
 
 ### `intro_example.py`
@@ -225,6 +226,44 @@ that bow between their joints, or a flat arm that topples sideways.
 
 The script takes about 20 seconds on an RTX 5070 Ti laptop GPU, and about 30 on a
 CPU. The first run takes longer, because JAX has to compile.
+
+### `truss/roof_tree.py`
+
+An 8 m by 8 m roof stands 6 m up on four feet, 1.2 m apart. The other truss examples
+charge for each bar's length times its force. Here a bar in compression also needs
+steel against buckling, in proportion to its length squared and the square root of
+its force. One strut then costs much less than several that share its load, so loads
+gather into twigs, branches and trunks on the way down.
+
+A square root is not linear, so each LP replaces it by its tangent at the last design,
+which is never below it. Each step solves that LP for five epochs from the last
+solution, and moves the joints along the gradient of the true weight. The problem is
+not convex, so the tree is a good design and not a provably best one.
+
+| | On paper | With steel against buckling | In real steel |
+|---|---|---|---|
+| An LP that ignores buckling | 89 kg | 369 kg | 437 to 478 kg |
+| **The tree** | | 287 kg | **390 kg** |
+
+The last column is the fair comparison. An LP may share a load between bars in any way
+that balances, but in a real frame each bar's share depends on its stiffness. So a last
+pass works out those forces and resizes every bar until none is overloaded in any load
+case, with none thinner than a 3 mm wire. It also takes out bars that cost more than
+they help, as long as the frame stays firm. The tree then buckles as a whole at no less
+than 10 times its loads. The other truss examples leave this pass out.
+
+Many frames are equally light for the LP that ignores buckling, and the solver finds a
+different one in each run, so its weight in real steel varies. The tree's did not in
+five runs.
+
+The load cases are full snow, snow on one half, wind, and full snow with every joint
+pushed in a random direction, and in the opposite one, by 2% of its bars' forces. The
+pushes keep the frame braced. They come from the last design: when an LP could choose
+the forces that set them, it chose forces whose pushes cancelled.
+
+This is a sketch of a layout. It leaves out the frame's own weight, connections and the
+roof's own stiffness. The script takes about 45 seconds on an RTX 5070 Ti laptop GPU,
+and about the same on a CPU. The first run takes longer, because JAX has to compile.
 
 ### `decision_focused_routing.py`
 

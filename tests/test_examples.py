@@ -32,6 +32,7 @@ def has(module):
         ("lp/truss/bridge_layout.py", ["matplotlib"]),
         ("lp/truss/twisted_truss.py", ["matplotlib"]),
         ("lp/truss/sunflower_arm.py", ["matplotlib"]),
+        ("lp/truss/roof_tree.py", ["matplotlib"]),
         ("mip/facility_location.py", []),
         ("mip/cvxpy_facility_location.py", ["cvxpy"]),
         ("mip/cvxpy_drone_swarm.py", ["cvxpy", "matplotlib"]),

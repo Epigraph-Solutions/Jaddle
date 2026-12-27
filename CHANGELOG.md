@@ -43,6 +43,11 @@
   descent through the LP (`jl.make_optimal_value`) turns evenly spaced rings of
   joints into Michell's spirals, 0.5% above a weight that no truss can beat, and
   18 such arms make a sunflower. Writes an animation.
+- `examples/lp/truss/roof_tree.py`: a steel frame that branches like a tree. Bars
+  that can buckle make the weight a square root of the force, so a sequence of LPs,
+  each fitted to the last design, picks the bars while gradient descent moves the
+  joints (warm-started `jl.make_solver`). Sized as real steel, the tree needs 11
+  to 18% less than the frame of an LP that ignores buckling. Writes an animation.
 - `examples/lp/decision_focused_routing.py`: decision-focused learning with
   `jl.make_perturbed_solution`. A digging-cost forecast trained on the price
   of the cable routes it leads to costs 15% more than perfect information on
