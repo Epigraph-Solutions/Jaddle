@@ -3,7 +3,8 @@
 Short, self-contained scripts that show how to set up and solve problems with
 Jaddle. They are grouped by solver:
 
-- [`lp/`](lp/): linear programs, solved with `jaddle.jaddle_linear`
+- [`lp/`](lp/): linear programs, solved with `jaddle.jaddle_linear`; those that
+  design trusses are in [`lp/truss/`](lp/truss/)
 - [`mip/`](mip/): mixed-integer linear programs, solved by branch and bound
   with `jaddle.jaddle_mip`
 - [`conic/`](conic/): second-order cone, semidefinite and exponential cone programs, solved with
@@ -30,9 +31,10 @@ python examples/lp/intro_example.py
 | [`cvxpy_transport.py`](lp/cvxpy_transport.py) | The same kind of LP written in CVXPY: a production and shipping plan with three variables (output per plant with capacity bounds, a plant × market shipment matrix, unmet demand per market), flow-balance, demand and emissions-cap constraints. Solved with `jcv.JaddleSolver` (HiGHS presolve, Jaddle, postsolve); prints the plan and reads each market's marginal cost and the implicit carbon price off the constraints' duals, checked against HiGHS. | `cvxpy` |
 | [`miplib.py`](lp/miplib.py) | Load a MIPLIB instance with HiGHS, relax integrality, and solve it with `jl.solve_with_presolve`: HiGHS presolve, a Jaddle solve with feasibility polishing, crossover to a basic solution, and postsolve back to the original model. | a MIPLIB `.mps` file |
 | [`battery_sizing.py`](lp/battery_sizing.py) | Batched, differentiable solves: size a battery by gradient descent, where each step solves 32 daily operating LPs at once with `jax.vmap` and differentiates their optimal costs with `jl.make_optimal_value`. The battery's price has economies of scale, so the sizing problem is not one large LP. Checks the result with a second run from a different start and plots the design's convergence and a day's schedule. | `matplotlib` |
-| [`truss_layout.py`](lp/truss_layout.py) | The lightest truss that carries a load: one large sparse LP over every bar between the joints of a grid (260,444 possible bars on a GPU), with an exact lower bound on the weight built from the duals. Then moves the joints of a coarse grid by gradient descent, differentiating the LP's optimal value through its constraint matrix with `jl.make_optimal_value`. Checked against HiGHS; draws both trusses and writes `truss_layout.gif`, an animation of the joints moving. | `matplotlib` |
-| [`bridge_layout.py`](lp/bridge_layout.py) | `truss_layout.py` extended to a bridge: one size per bar has to do for nine load cases (empty, full, and one truck on each cross-beam), and the steel's own weight is a load too. Shows that a bridge designed only for the empty and full cases cannot carry a single truck, with exact lower bounds on the weights. Then moves a coarse grid's joints by gradient descent, with a few warm-started epochs of `jl.make_solver` per step in place of full solves. Checked against HiGHS; draws the bridges and writes `bridge_layout.gif`, an animation of a truck crossing. | `matplotlib` |
-| [`twisted_truss.py`](lp/twisted_truss.py) | The lightest 3D truss that carries a twist between two rings. Starts from a tube and moves the joints by gradient descent through the LP with `jl.make_optimal_value`; they settle on a ball wrapped in spirals, the shape Michell found in 1904, whose theory also gives a weight no truss can beat. Uses the symmetry to shrink the LP sixteenfold. The lightest ball folds at a nudge, so a second LP makes it carry random sideways pushes too, and a buckling calculation checks both. Checked against HiGHS; writes `twisted_truss.gif`, an animation of the tube becoming a ball. | `matplotlib` |
+| [`truss/truss_layout.py`](lp/truss/truss_layout.py) | The lightest truss that carries a load: one large sparse LP over every bar between the joints of a grid (260,444 possible bars on a GPU), with an exact lower bound on the weight built from the duals. Then moves the joints of a coarse grid by gradient descent, differentiating the LP's optimal value through its constraint matrix with `jl.make_optimal_value`. Checked against HiGHS; draws both trusses and writes `truss_layout.gif`, an animation of the joints moving. | `matplotlib` |
+| [`truss/bridge_layout.py`](lp/truss/bridge_layout.py) | `truss_layout.py` extended to a bridge: one size per bar has to do for nine load cases (empty, full, and one truck on each cross-beam), and the steel's own weight is a load too. Shows that a bridge designed only for the empty and full cases cannot carry a single truck, with exact lower bounds on the weights. Then moves a coarse grid's joints by gradient descent, with a few warm-started epochs of `jl.make_solver` per step in place of full solves. Checked against HiGHS; draws the bridges and writes `bridge_layout.gif`, an animation of a truck crossing. | `matplotlib` |
+| [`truss/twisted_truss.py`](lp/truss/twisted_truss.py) | The lightest 3D truss that carries a twist between two rings. Starts from a tube and moves the joints by gradient descent through the LP with `jl.make_optimal_value`; they settle on a ball wrapped in spirals, the shape Michell found in 1904, whose theory also gives a weight no truss can beat. Uses the symmetry to shrink the LP sixteenfold. The lightest ball folds at a nudge, so a second LP makes it carry random sideways pushes too, and a buckling calculation checks both. Checked against HiGHS; writes `twisted_truss.gif`, an animation of the tube becoming a ball. | `matplotlib` |
+| [`truss/sunflower_arm.py`](lp/truss/sunflower_arm.py) | The lightest arm that joins a sideways load to a round hub. Starts from evenly spaced rings of joints and moves the rings by gradient descent through the LP with `jl.make_optimal_value`, until the bars follow two families of logarithmic spirals, as Michell showed in 1904. The same proof covers many arms on one hub, which make a sunflower. Checked against HiGHS, against a weight no truss can beat, and for buckling; writes `sunflower_arm.gif`, an animation of the arm forming and the flower filling up. | `matplotlib` |
 | [`decision_focused_routing.py`](lp/decision_focused_routing.py) | Decision-focused learning: three cables are routed across a map on forecast digging costs, and the forecast is trained on the price of the routes it leads to, not on its accuracy. `jl.make_perturbed_solution` differentiates the smoothed routes through 512 LPs per training step. Compared on 200 unseen maps with least squares, least squares on log costs and a richer forecast with mountain interactions. | `matplotlib`; a GPU is recommended |
 
 ### `intro_example.py`
@@ -88,7 +90,7 @@ convex, so the example repeats the run from an oversized battery: the two
 runs agree within 0.03% in cost (14.3 kWh against 14.6 kWh; the cost is flat
 near the optimum). It takes about 50 seconds on a CPU.
 
-### `truss_layout.py`
+### `truss/truss_layout.py`
 
 A bracket is fixed to a wall on its left and carries a load on its right. Each
 possible bar has a tension `t` or a compression `s`, and needs material in
@@ -125,7 +127,7 @@ evaluations needs one LP solve. The script takes about 30 seconds on an RTX
 5070 Ti laptop GPU, and about the same on a CPU with its smaller grid. The
 first run on a GPU takes longer, because JAX has to compile.
 
-### `bridge_layout.py`
+### `truss/bridge_layout.py`
 
 One side of an 80 m steel bridge, pinned at one end and on a roller at the other.
 The road hangs from it at seven cross-beams. Each bar has one size, and its own
@@ -167,7 +169,7 @@ The script takes about 20 seconds on an RTX 5070 Ti laptop GPU, and about 40 on 
 CPU, where the fixed grid is smaller. The first run takes longer, because JAX has
 to compile.
 
-### `twisted_truss.py`
+### `truss/twisted_truss.py`
 
 One ring of joints is held and another, 4.6 radii above it, is twisted. The LP is
 that of `truss_layout.py`, in 3D. The best truss can have the symmetry of the
@@ -194,6 +196,34 @@ steel, 1000 times stiffer than it is strong. It covers the truss as a whole and
 not single bars that bow between their joints.
 
 The script takes about 15 seconds on an RTX 5070 Ti laptop GPU, and about 40 on a
+CPU. The first run takes longer, because JAX has to compile.
+
+### `truss/sunflower_arm.py`
+
+A hub of radius 1 holds an arm whose tip, 8 from the centre, is pushed sideways. The
+LP is that of `truss_layout.py`, with 36 joints on each of 13 rings:
+
+| | Possible bars | Weight | Lower bound for these joints and bars |
+|---|---|---|---|
+| Even rings | 15,228 | 34.223 | 34.223 |
+| Rings moved | 15,228 | 33.444 | 33.444 |
+| Any truss at all (Michell) | | | 33.271 |
+
+The rings move with only the 1,728 shortest bars allowed, so that none is passed
+over. With those bars the arm's weight falls from 40.31 to 33.444, and the longer
+bars then make it no lighter. Each ring ends 1.18 to 1.19 times as large as the one
+inside it. Spirals at 45 degrees to the spokes need 1.191.
+
+Michell's movement of the plane proves the last row for trusses with any number of
+joints in any places. It covers every load around the hub at once, so 18 arms on one
+hub, which share their joints, are within 0.5% of the best truss for all 18 loads.
+
+Unlike the lightest ball in `twisted_truss.py`, the arm has no way to fold freely, and
+buckles in its own plane at 11 times the load, whichever way it is pushed. The check
+assumes steel, 1000 times stiffer than it is strong. It does not cover single bars
+that bow between their joints, or a flat arm that topples sideways.
+
+The script takes about 20 seconds on an RTX 5070 Ti laptop GPU, and about 30 on a
 CPU. The first run takes longer, because JAX has to compile.
 
 ### `decision_focused_routing.py`

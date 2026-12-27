@@ -28,9 +28,10 @@ def has(module):
     [
         ("lp/intro_example.py", []),
         ("lp/cvxpy_transport.py", ["cvxpy"]),
-        ("lp/truss_layout.py", ["matplotlib"]),
-        ("lp/bridge_layout.py", ["matplotlib"]),
-        ("lp/twisted_truss.py", ["matplotlib"]),
+        ("lp/truss/truss_layout.py", ["matplotlib"]),
+        ("lp/truss/bridge_layout.py", ["matplotlib"]),
+        ("lp/truss/twisted_truss.py", ["matplotlib"]),
+        ("lp/truss/sunflower_arm.py", ["matplotlib"]),
         ("mip/facility_location.py", []),
         ("mip/cvxpy_facility_location.py", ["cvxpy"]),
         ("mip/cvxpy_drone_swarm.py", ["cvxpy", "matplotlib"]),
