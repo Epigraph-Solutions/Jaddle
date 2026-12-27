@@ -295,7 +295,7 @@ fn rc_tighten_inplace(
     moved: &mut Vec<usize>,
 ) -> bool {
     moved.clear();
-    let room = cutoff - bound;
+    let room = crate::bound::reduced_cost_room(cutoff, bound);
     if !(room.is_finite() && room >= 0.0) {
         return false;
     }

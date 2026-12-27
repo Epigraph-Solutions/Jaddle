@@ -913,6 +913,40 @@ def test_eval_batch_dual_polish_matches_rigorous_sign_fix():
                     )
 
 
+def test_eval_batch_reduced_costs_ignore_rounding_at_the_cutoff():
+    """``eval_batch`` fixes by reduced costs as ``reduced_cost_tightening``
+    does: with the bound at the cutoff, a reduced cost of 3e-14 is rounding
+    and must not fix its variable; one of 0.5 must."""
+    batch_mod = jm._native_batch()
+    if batch_mod is None:
+        pytest.skip("native batch module not built")
+    c = np.array([3e-14, -3e-14, 0.5])
+    n = c.size
+    lp = LP(
+        c, sp.csc_matrix((0, n)), np.zeros(0), sp.csc_matrix(np.ones((1, n))),
+        np.array([10.0]), np.zeros(n), np.ones(n),
+    )
+    mip = jm.MIP(lp, np.ones(n, bool))
+    A_T = mip.A.T.tocsr()
+    pol = jm.DualPolish(mip, mip.integrality, sweeps=4)
+    z = np.zeros(n)
+    out = batch_mod.eval_batch(
+        np.asarray(mip.c, np.float64), A_T.indptr, A_T.indices,
+        np.asarray(A_T.data, np.float64), np.asarray(mip.b, np.float64), 0,
+        mip.integrality,
+        np.zeros(1), np.full(n, 0.5), np.zeros(n), np.ones(n),  # y, x, box
+        np.full(1, -1e9), np.zeros(1, bool), np.ones(1, bool),
+        pol.ptr, pol.idx, pol.val, pol.cptr, pol.cidx, pol.margin, 4, 10, np.inf,
+        *[None] * 10, False, 1e-6, 1e-6,
+        *[z] * 13, None,
+        -2.9e-14, -2.9e-14, 0.0, 1e-7, 1e-5, True, 1,  # cutoffs: 1e-15 of room
+    )
+    assert out["rigorous"][0] and out["raws"][0] == -3e-14
+    lo, up = out["rc_boxes"][0]
+    np.testing.assert_array_equal(lo, [0.0, 0.0, 0.0])
+    np.testing.assert_array_equal(up, [1.0, 1.0, 0.0])
+
+
 def test_cognito_log_row_parses_inf_and_lean_mark():
     """COGNITO's ``LOG_ROW`` regex must parse ``-inf``/``inf``/``nan`` bounds
     as well as ``j``/``h``/``s``/``n`` holder marks."""

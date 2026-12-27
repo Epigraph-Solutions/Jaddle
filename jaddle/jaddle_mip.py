@@ -2364,10 +2364,13 @@ def reduced_cost_tightening(r, bound, cutoff, lower, upper, integrality):
 
         xⱼ <= lⱼ + (cutoff − bound)/rⱼ     or     xⱼ >= uⱼ − (cutoff − bound)/|rⱼ|.
 
-    Valid for any duals; the bound must be rigorous. Returns
+    Valid for any duals; the bound must be rigorous. The cutoff is taken a
+    hair higher, as ``CutoffPropagator`` takes it: with ``bound`` at the
+    cutoff there is no room, and a reduced cost of 1e-15 that is only
+    rounding would fix its variable, and lose the optimum. Returns
     ``(lower, upper, changed)`` (new arrays when ``changed``).
     """
-    room = cutoff - bound
+    room = cutoff + 1e-9 * (1.0 + abs(cutoff)) - bound
     if not (np.isfinite(room) and room >= 0):
         return lower, upper, False
     ints = integrality
@@ -13701,6 +13704,8 @@ class _BranchAndBound:
     # the members on the host, and the host's Lagrangian bounds within that
     # (``dual_terms`` and ``bound_over``, all callers).
     batch_wait_seconds = 0.0
+    # The part of it inside the tree (the root's strong branching waits too).
+    tree_wait_seconds = 0.0
     batch_evaluate_seconds = 0.0
     bound_seconds = 0.0
     # Within or beside that: tree cut refreshes (in the evaluation), the
@@ -20439,7 +20444,7 @@ class _BranchAndBound:
             loop["other"] = max(0.0, tree - sum(loop.values()))
         started = self.tree_started_at
         root = (started if started is not None else time.time()) - self.start
-        wait = getattr(self, "batch_wait_seconds", 0.0)
+        wait = self.tree_wait_seconds
         return {
             "root": root,
             "tree": tree,
@@ -26036,6 +26041,13 @@ class _BranchAndBound:
             self.exact_collect_seconds += spent
             self.exact_service_seconds += spent
 
+    def count_device_wait(self, seconds):
+        """Add ``seconds`` blocked on the device, to the tree's too while it
+        runs (``time_accounting``)."""
+        self.batch_wait_seconds += seconds
+        if self.tree_clock is not None:
+            self.tree_wait_seconds += seconds
+
     def read_batch(self, handle, service=False):
         """The results of a ``launch_batch``, one ``solve_lp``-style result
         per box (padding dropped), whose ``opt_state`` is the member's
@@ -26050,7 +26062,7 @@ class _BranchAndBound:
             )
         # One transfer for the whole batch, then slices on the host.
         out, steps = jax.device_get(launched)
-        self.batch_wait_seconds += (
+        self.count_device_wait(
             time.perf_counter() - started - (self.exact_service_seconds - serviced)
         )
         converged = np.asarray(out.converged)
@@ -26142,7 +26154,7 @@ class _BranchAndBound:
             serviced = self.exact_service_seconds
             if hasattr(pending["out"], "result"):
                 self.await_device(pending["out"])
-            self.batch_wait_seconds += (
+            self.count_device_wait(
                 time.perf_counter() - started
                 - (self.exact_service_seconds - serviced)
             )
@@ -27650,7 +27662,7 @@ class _BranchAndBound:
             out = out.result()
         with jax.enable_x64(True):
             out = jax.device_get(out)
-        self.batch_wait_seconds += time.perf_counter() - started
+        self.count_device_wait(time.perf_counter() - started)
         self.batched_children += 1
         started = time.perf_counter()
         for i, item in enumerate(pending["items"]):
@@ -29480,7 +29492,11 @@ class _BranchAndBound:
 
             cur_cutoff = self.cutoff()
             same_epoch = rows["epoch"] == self.lean_epoch
+            # The batch started from the bound ``node`` had then: a claim that
+            # raised it since (``raise_node``) holds for its children too.
+            claimed, claimed_proven = node.bound, node.proven
             for slo, sup, sbnd, sprov, sest, sdepth, sbranch, sbasis in kept_sibs:
+                sbnd, sprov = max(sbnd, claimed), max(sprov, claimed_proven)
                 if sbnd >= cur_cutoff:
                     self.close(sbnd, True, sprov)
                     continue
@@ -29496,6 +29512,7 @@ class _BranchAndBound:
 
             if cont is not None and fb is None:
                 (clo, cup, cbnd, cprov, cest, cdepth, cbranch, cbasis), chot = cont
+                cbnd, cprov = max(cbnd, claimed), max(cprov, claimed_proven)
                 if cbnd >= cur_cutoff:
                     self.close(cbnd, True, cprov)
                     return None
@@ -29519,7 +29536,8 @@ class _BranchAndBound:
             if is_timeout:
                 with lock:
                     fnode = _Node(
-                        fbnd, fdepth, self.compress(flo, fup), None, fbranch, proven=fprov
+                        max(fbnd, node.bound), fdepth, self.compress(flo, fup), None,
+                        fbranch, proven=max(fprov, node.proven),
                     )
                     if self.out_of_time():
                         self.push(fnode)
@@ -29536,7 +29554,8 @@ class _BranchAndBound:
             # Numerical fallback: run single node via _lean_node (HiGHS fallback).
             with lock:
                 fnode = _Node(
-                    fbnd, fdepth, self.compress(flo, fup), None, fbranch, proven=fprov
+                    max(fbnd, node.bound), fdepth, self.compress(flo, fup), None,
+                    fbranch, proven=max(fprov, node.proven),
                 )
                 if rows["epoch"] == self.lean_epoch and fbasis is not None:
                     fnode.lean_basis = fbasis
@@ -29867,7 +29886,8 @@ class _BranchAndBound:
                     # immediately into the tightened box!
                     with lock:
                         child = _Node(
-                            bound, node.depth, self.compress(lower, upper), None,
+                            max(bound, node.bound), node.depth,
+                            self.compress(lower, upper), None,
                             node.branch, proven=node.proven,
                         )
                         hot_next = solved_native and rows["epoch"] == self.lean_epoch
@@ -29976,6 +29996,7 @@ class _BranchAndBound:
                 observations.append((0 if down else 1, var, gain))
         strong_seconds = time.perf_counter() - started
         with lock:
+            bound = max(bound, node.bound)  # a claim may have raised it since
             stats["strong_lps"] += len(sides)
             stats["strong_seconds"] += strong_seconds
             for side, var, gain in observations:
@@ -30122,6 +30143,7 @@ class _BranchAndBound:
                 cb_floor = self.cutoff_bound()
                 self.close(max(bound, cb_floor), True, max(node.proven, cb_floor))
             cutoff = self.cutoff()
+            bound = max(bound, node.bound)
             live = []  # (down, child, side_basis)
             for down, lo, up in children:
                 side_bound, side_rigorous, side_basis = strong.get(var, {}).get(

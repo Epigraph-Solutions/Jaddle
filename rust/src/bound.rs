@@ -85,6 +85,15 @@ pub(crate) fn widened_box_bound_k(
     (constant + total, rigorous)
 }
 
+/// How far a solution's objective may lie above `bound` and still beat
+/// `cutoff`, for reduced-cost fixing. The cutoff is taken a hair higher, as in
+/// Python's `reduced_cost_tightening`: with no room at all, a reduced cost of
+/// 1e-15 that is only rounding would fix its variable and lose the optimum.
+#[inline]
+pub(crate) fn reduced_cost_room(cutoff: f64, bound: f64) -> f64 {
+    cutoff + 1e-9 * (1.0 + cutoff.abs()) - bound
+}
+
 /// `cⱼ + (Aᵀy)ⱼ` from the CSR rows of `Aᵀ`, in scipy's order.
 #[inline(always)]
 pub(crate) fn reduced_cost(c: &[f64], ptr: Ix, idx: Ix, val: &[f64], y: &[f64], j: usize) -> f64 {

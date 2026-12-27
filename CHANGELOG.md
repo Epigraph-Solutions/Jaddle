@@ -158,6 +158,11 @@
 
 ### Fixed
 
+- **`jm.solve` could return a worse solution as optimal.** When a node's bound
+  equalled the best objective still worth finding, reduced-cost fixing took
+  rounding errors of 1e-15 for real reduced costs and could fix away the
+  optimum. A 10 by 40 assignment problem ended at 639 instead of 638 in about
+  1 run in 20. Earlier releases use the same arithmetic.
 - The Rust simplex could cycle on LPs with many boxed columns and tied reduced
   costs: bound flips and steps within the tolerance counted as progress, so
   the costs were never perturbed. Its primal cleanup prices by Devex instead
@@ -166,6 +171,10 @@
   its starting point; it now carries on from the previous one.
 - `jaddle_cvxpy.solve` and `compile_problem` raised a `TypeError` on many
   problems under CVXPY 1.10, where `huber` became a function.
+- `result["time"]["device_wait_share"]` could exceed 1: the root's waits on
+  the device (strong branching) were counted as the tree's.
+- `tree="lean"` with a `node_queue` could end `"node_limit"` at the optimum: a
+  claim on a node being solved was lost on its children.
 
 ## 0.6.0
 

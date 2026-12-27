@@ -549,7 +549,7 @@ impl TreeLp {
         }
         let bound = if hit_neg_inf { -INF } else { constant + total };
         if rigorous && cutoff.is_finite() && bound.is_finite() && bound < cutoff {
-            let room = cutoff - bound;
+            let room = crate::bound::reduced_cost_room(cutoff, bound);
             if room >= 0.0 {
                 for j in 0..self.n {
                     if !is_int[j] {

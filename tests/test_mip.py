@@ -1250,18 +1250,22 @@ def test_root_heuristics_find_incumbents(seed):
 
 
 def test_feasibility_pump_alone():
-    # Seed 5: the pump succeeds without any fix-and-propagate (on some other
-    # seeds it needs fix-and-propagate as its rounding step).
-    mip = generalised_assignment(5)
-    result = solve(
-        mip,
-        max_nodes=1,
-        cuts=False,
-        fix_and_propagate=False,
-        feasibility_jump=False,
-    )
-    assert result["x"] is not None and mip.is_feasible(result["x"])
-    assert result["history"][0]["source"] == "F"
+    # Without fix-and-propagate as its rounding step the pump succeeds on
+    # about half the seeds, and which ones depends on the LP's exact iterates.
+    found = 0
+    for seed in range(8):
+        mip = generalised_assignment(seed)
+        result = solve(
+            mip,
+            max_nodes=1,
+            cuts=False,
+            fix_and_propagate=False,
+            feasibility_jump=False,
+        )
+        if result["x"] is not None:
+            assert mip.is_feasible(result["x"])
+            found += result["history"][0]["source"] == "F"
+    assert found >= 2
 
 
 def test_kernel_pump_alone():
@@ -3271,6 +3275,18 @@ def test_reduced_cost_tightening_textbook():
     assert not jm.reduced_cost_tightening(r, 10.0, np.inf, lower, upper, ints)[2]
 
 
+def test_reduced_cost_tightening_ignores_rounding_at_the_cutoff():
+    # A bound at the cutoff leaves no room: a reduced cost that is rounding
+    # must not fix its variable (generalised_assignment(10, 40) lost its
+    # optimum of 638 to 639 this way), and a real one still does.
+    r = np.array([1e-14, -1e-14, 0.5])
+    lower, upper, ints = np.zeros(3), np.ones(3), np.ones(3, bool)
+    lo, up, changed = jm.reduced_cost_tightening(r, 638.0, 638.0, lower, upper, ints)
+    assert changed
+    np.testing.assert_array_equal(lo, [0.0, 0.0, 0.0])
+    np.testing.assert_array_equal(up, [1.0, 1.0, 0.0])
+
+
 @pytest.mark.parametrize("make", [knapsack, general_integer, generalised_assignment])
 def test_reduced_cost_tightening_keeps_better_solutions(make):
     mip = make()
@@ -5031,7 +5047,10 @@ def _select_cuts_reference(cuts, x, n, min_efficacy=1e-4, max_cuts=100):
     for _, cut, norm in scored:
         _, idx, coef, _ = cut
         with np.errstate(divide="ignore", invalid="ignore"):
-            direction = sp.csr_matrix((coef / norm, idx, [0, idx.size]), shape=(1, n))
+            # A row of zeros is parallel to nothing (0/0 would make every
+            # later cosine NaN, and let duplicates through).
+            unit = coef / norm if norm > 0 else np.zeros(idx.size)
+            direction = sp.csr_matrix((unit, idx, [0, idx.size]), shape=(1, n))
         if directions and np.abs(sp.vstack(directions) @ direction.T).max() > 0.99:
             continue
         chosen.append(cut)
@@ -7817,9 +7836,11 @@ def test_band_overflow_takes_the_top_of_the_band(monkeypatch, share):
     assert heapq.heappop(search.exact_reserved)[0] == 0.0
 
 
-def test_band_overflow_in_the_search():
+def test_band_overflow_in_the_search(monkeypatch):
     # One lane thread and a wide band: the band outgrows the lane, and its
     # top goes to the device, solved to convergence, with the optimum kept.
+    # The lane is fast enough here to stay within the nodes it keeps.
+    monkeypatch.setattr(jm, "_EXACT_OVERFLOW_KEEP", 0)
     mip = generalised_assignment(agents=10, jobs=40)
     ref = reference(mip)
     options = dict(
@@ -7940,16 +7961,18 @@ def test_crossover_fixes_where_the_points_agree(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "make", [generalised_assignment, lambda: coverage_chains(1)]
+    # Large enough that the tree outlasts the lane's start (17 nodes or more).
+    "make",
+    [generalised_assignment, lambda: coverage_chains(1, sites=14, targets=60)],
 )
 def test_highs_rins_and_crossover_in_the_search(make):
     mip = make()
     # Without cuts, which close coverage_chains at the root before RINS,
     # and without the other sub-MIP heuristics, which share its lane and on
-    # this small tree could take its only turn.
+    # this small tree could take its only turn. HiGHS's presolve closes it too.
     result = jm.solve(
         mip, max_seconds=120, batch_size=4, rins_seconds=5, crossover_seconds=5,
-        cuts=False, dual_fix_seconds=0,
+        cuts=False, dual_fix_seconds=0, presolve=False,
         proximity_seconds=0, local_branching_seconds=0,
         feed_highs=False,  # HiGHS's feed (on by default) closes this model at the root, first
     )
@@ -11891,7 +11914,9 @@ def test_time_accounting_partitions_the_tree():
     assert all(seconds >= 0 for seconds in steps.values())
     # The steps and "other" make up the tree's time.
     assert sum(steps.values()) == pytest.approx(account["tree"], rel=0.05, abs=0.05)
+    # The root's strong branching waits on the device too: not the tree's time.
     assert 0.0 <= account["device_wait_share"] <= 1.0
+    assert account["within"]["device_wait"] <= result["batch_timing"]["wait_seconds"]
 
 
 def test_bound_holder_names_an_open_node_mid_search():
@@ -12028,6 +12053,67 @@ def test_node_queue_with_the_lean_tree(hold):
         # Held nodes wait out of the search for the claim. Without a hold,
         # the lean threads finish this small tree before a claim comes back.
         assert stats["applied"] >= 1
+
+
+@pytest.mark.parametrize(
+    "method, call", [("_lean_plunge_batch", "run_plunge"), ("_lean_node", "strong_branch")]
+)
+def test_lean_children_keep_a_claim_made_while_their_node_is_solved(method, call, monkeypatch):
+    # The claim raises the node once its worker has read its bound. Children
+    # below it would reopen a gap the search may already have stopped on.
+    mip = _tree_mip()
+    ref = reference(mip)
+    search_class = jm._BranchAndBound
+    original, push = getattr(search_class, method), search_class.push
+    working = threading.local()
+    claims, children = [], []
+
+    class Session:
+        """The worker's session; the claim lands as ``call`` returns."""
+
+        def __init__(self, session, claim):
+            self._session, self._claim = session, claim
+
+        def __getattr__(self, name):
+            attribute = getattr(self._session, name)
+            if name != call:
+                return attribute
+
+            def claiming(*args, **kwargs):
+                out = attribute(*args, **kwargs)
+                self._claim()
+                return out
+
+            return claiming
+
+    def run(self, session, state, cols, rows, node, lock, *args):
+        value = self.min_form(ref)
+
+        def claim():
+            with lock:
+                self.raise_node(node, None, value)
+            working.claimed = value
+            claims.append(node)
+
+        try:
+            out = original(self, Session(session, claim), state, cols, rows, node, lock, *args)
+            if out is not None and getattr(working, "claimed", None) is not None:
+                children.append(out[0].bound)
+        finally:
+            working.claimed = None
+        return out
+
+    def recording_push(self, node):
+        if getattr(working, "claimed", None) is not None:
+            children.append(node.bound)
+        push(self, node)
+
+    monkeypatch.setattr(search_class, method, run)
+    monkeypatch.setattr(search_class, "push", recording_push)
+    result = solve(mip, heuristic_effort=0, rins_every=0, tree="lean", lean_threads=1)
+    assert claims and children
+    assert min(children) >= ref - 1e-9
+    assert_solved(result, mip, ref)
 
 
 def test_node_queue_off_by_default():
