@@ -164,6 +164,8 @@
   of largest infeasibility, which could stall for 100,000 pivots.
 - Cutoff probing panicked when a basis turned out singular while it refreshed
   its starting point; it now carries on from the previous one.
+- `jaddle_cvxpy.solve` and `compile_problem` raised a `TypeError` on many
+  problems under CVXPY 1.10, where `huber` became a function.
 
 ## 0.6.0
 

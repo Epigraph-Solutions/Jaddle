@@ -72,7 +72,6 @@ from cvxpy.atoms.affine.vstack import Vstack
 from cvxpy.atoms.elementwise.abs import abs as cvx_abs
 from cvxpy.atoms.elementwise.entr import entr
 from cvxpy.atoms.elementwise.exp import exp as cvx_exp
-from cvxpy.atoms.elementwise.huber import huber
 from cvxpy.atoms.elementwise.logistic import logistic
 from cvxpy.atoms.elementwise.maximum import maximum
 from cvxpy.atoms.elementwise.minimum import minimum
@@ -96,6 +95,11 @@ from cvxpy.reductions.solvers import utilities
 from cvxpy.reductions.solvers.conic_solvers.conic_solver import ConicSolver
 from cvxpy.reductions.solvers.qp_solvers.qp_solver import QpSolver
 from cvxpy.utilities.psd_utils import TriangleKind
+
+try:
+    from cvxpy.atoms.elementwise.huber import HuberAtom
+except ImportError:  # before CVXPY 1.10, ``huber`` is the atom itself
+    from cvxpy.atoms.elementwise.huber import huber as HuberAtom
 
 import jaddle.jaddle_convex as jc
 import jaddle.jaddle_linear as jl
@@ -1253,7 +1257,7 @@ class _Compiler:
         if isinstance(e, log_sum_exp):
             (f,), axis, keepdims = self._args(e), e.axis, e.keepdims
             return lambda x: jss.logsumexp(f(x), axis=axis, keepdims=keepdims)
-        if isinstance(e, huber):
+        if isinstance(e, HuberAtom):
             (f,), M = self._args(e), float(e.M.value)
             return lambda x: _huber(f(x), M)
         if isinstance(e, Pnorm):
