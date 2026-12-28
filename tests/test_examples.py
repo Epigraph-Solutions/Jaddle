@@ -46,6 +46,7 @@ def has(module):
         ("conic/cvxpy_portfolio.py", ["cvxpy"]),
         ("conic/cvxpy_maxcut.py", ["cvxpy"]),
         ("conic/cvxpy_kelly.py", ["cvxpy"]),
+        ("conic/few_xrays.py", ["matplotlib"]),
     ],
 )
 def test_example_runs(script, requires):

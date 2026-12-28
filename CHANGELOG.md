@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Examples
+
+- `examples/conic/few_xrays.py`: a CT scan from very few X-rays. Finds the simplest
+  picture that agrees with them, and uses the duals to prove whether a faint spot is
+  there. The first example to use `jl.Cones` directly.
+
 ## 0.7.0
 
 ### Added

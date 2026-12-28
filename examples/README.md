@@ -347,6 +347,37 @@ is a benchmark now:
 | [`cvxpy_portfolio.py`](conic/cvxpy_portfolio.py) | A second-order cone program in CVXPY: long-only portfolio weights for 500 assets that maximise expected return under a volatility limit, with risk from a factor model. Solved with `jcv.JaddleConicSolver`; sweeps the limit to trace the efficient frontier, warm-starting each solve, and reads the frontier's slope off the risk limit's dual. Checked against Clarabel. | `cvxpy` |
 | [`cvxpy_kelly.py`](conic/cvxpy_kelly.py) | An exponential cone program in CVXPY: a log-optimal (Kelly) portfolio of 20 assets over 1000 return scenarios, one exponential cone per `log`. Solved with `jcv.JaddleConicSolver` for a sweep of per-asset weight caps (later solves reuse the compiled program), printing the growth rate, concentration and the cap's shadow price. Checked against Clarabel. | `cvxpy` |
 | [`cvxpy_maxcut.py`](conic/cvxpy_maxcut.py) | A semidefinite program in CVXPY: the Goemans–Williamson relaxation of Max-Cut on a random 30-node graph, solved with `jcv.JaddleConicSolver` (a PSD projection each step) and rounded to a cut with random hyperplanes. Checks the bound against SCS and against the dual certificate. | `cvxpy` |
+| [`few_xrays.py`](conic/few_xrays.py) | A CT scan from very few X-rays, and what it can prove. Finds the simplest picture that agrees with the X-rays (the least total variation), then the faintest and brightest that a spot could be in all the pictures that agree, and the simplest picture with no spot. The duals prove that no picture is outside these limits. Second-order cone programs written directly with `jl.Cones`, without CVXPY: one cone for the noise and one for each of 16,384 pixels. Writes `few_xrays.gif`, an animation of the pictures and the limits as X-rays are added. | `matplotlib`; a GPU is recommended |
+
+### `few_xrays.py`
+
+A picture agrees if it fits the X-rays up to the noise, has pixels between 0 and 1, and
+has a total variation within a budget, 2% above a healthy head's. The spot is brighter
+than the brain around it by 0.1. On a grid of 128 x 128 pixels:
+
+| X-rays | Contrast in the simplest picture | Proven limits | Simplest picture without a spot | Proven? |
+|---|---|---|---|---|
+| 8 | 0.015 | -0.521 to 0.867 | fits | no |
+| 12 | 0.095 | -0.129 to 0.322 | fits | no |
+| 16 | 0.096 | -0.016 to 0.201 | over the budget | yes |
+| 24 | 0.099 | 0.054 to 0.147 | over the budget | yes |
+
+With 8 X-rays the simplest picture misses the spot. With 12 it shows it almost perfectly,
+but a picture without it agrees with the same X-rays. With 16 there is no such picture:
+the duals prove that one would need a variation of at least 719, and the budget is 670.
+For a healthy head, 24 X-rays prove that there is no such spot.
+
+With 16 X-rays the limits on the contrast still include zero, because the contrast is a
+mean: a blob with a ring around it can have a mean contrast of zero without being flat.
+
+Any duals give a valid limit, so the proofs do not depend on the solver's tolerance. They
+do depend on the budget, and on the noise staying within its allowance, which it does in
+about 399 scans of 400. The X-rays are also made from the pixels themselves. A real head
+is not made of pixels, and the allowance would have to cover that error too, which makes
+the limits wider.
+
+The script takes about 1½ minutes on an RTX 5070 Ti laptop GPU. On a CPU it uses 48 x 48
+pixels and only 8 and 24 X-rays, and takes about a minute.
 
 ## Convex programs (`cp/`)
 
