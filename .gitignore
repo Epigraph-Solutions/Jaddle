@@ -15,6 +15,7 @@
 .pytest_cache
 __pycache__
 *.gif
+crowd_least_action_3d.html
 *.txt
 !/jaddle-cognito/app/static/*.png
 

@@ -4,6 +4,14 @@
 
 ### Examples
 
+- `examples/cp/crowd_least_action.py`: a crowd moves through two gaps in a wall, and
+  pours into a heart through an opening at its top, with the least action, with
+  gravity and without. That is a convex program in density and flow (Benamou and
+  Brenier). A limit on the density makes queues. The duals prove the final plans
+  within 0.01% of the best on their grid, and give the pressure in the queues. Writes
+  an animation.
+- `examples/cp/crowd_least_action_3d.py`: the same in 3D, with 2 million variables.
+  Writes a web page with an animation to grab and rotate, which works offline.
 - `examples/conic/few_xrays.py`: a CT scan from very few X-rays. Finds the simplest
   picture that agrees with them, and uses the duals to prove whether a faint spot is
   there. The first example to use `jl.Cones` directly.

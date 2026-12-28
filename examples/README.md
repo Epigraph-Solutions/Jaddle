@@ -398,6 +398,8 @@ residuals (`≤ 0`), and box bounds. Jaddle differentiates them automatically.
 | [`rag_reranker.py`](cp/rag_reranker.py) | A hybrid retrieval stack for SciFact: BM25 and dense embeddings (bge-small via `fastembed`, computed once and cached) merged by reciprocal rank fusion, then a linear ranking SVM that reranks the top 100 over 17 features per (query, document), including a cross-fitted learned term-weight score. Each regularisation path is one `vmap`-ed `jc.make_qp_solver` call, checked against Clarabel, with bootstrap intervals on the gains. A keyword-only reranker on the same candidates shows what the embeddings add. | `rag_examples` extra, the dataset download, and a ~130 MB model download |
 | [`kernel_svm.py`](cp/kernel_svm.py) | Train an RBF-kernel support vector machine on two interleaved half-moons. The SVM dual is a quadratic program, solved with `jc.quadratic_program`; the intercept is read off the equality constraint's dual. Plots the decision boundary, margins and support vectors. | `matplotlib` |
 | [`monitor_network_design.py`](cp/monitor_network_design.py) | Optimal experimental design on open data: which of 470 candidate EPA PM2.5 sites to monitor so that the daily PM2.5 at 235 held-out target sites is predicted best. A 20-factor model is fitted to 2023 data. The relaxed I-optimal design (one budget row, box bounds) is solved with `jc.solve`, rounded, and improved by Woodbury-updated exchanges, and the relaxation's optimum certifies the result. The chosen networks are checked on 2024 against random, evenly spread, greedy and D-optimal ones. A `vmap`-ed `jc.make_solver` sweeps 16 budgets, and the dual of the budget row gives the marginal value of a monitor. One `jax.grad` of `jc.make_optimal_value` gives the derivatives with respect to the budget and all 705 noise variances. | `matplotlib`, and a ~20 MB download of EPA data |
+| [`crowd_least_action.py`](cp/crowd_least_action.py) | Lagrangian mechanics as a convex program: a crowd moves through two gaps in a wall, and fills a solid heart through an opening at its top, with the least action (Benamou & Brenier's dynamic optimal transport), with and without gravity and with a limit on its density. 385,024 variables, solved coarse to fine with `jc.solve`. The duals give a lower bound that no plan on the grid can beat, everyone's velocity, and the pressure in the queues. Writes `crowd_least_action.gif`, an animation of two plans side by side. | `matplotlib`, and a GPU |
+| [`crowd_least_action_3d.py`](cp/crowd_least_action_3d.py) | The same crowd in a room with depth: 32 x 32 x 32 cells and 16 steps, or 2,015,232 variables, with and without gravity. Writes `crowd_least_action_3d.html`, a page to open in a browser, where you can rotate, zoom and scrub through the animation. It is made from [`crowd_least_action_3d_viewer.html`](cp/crowd_least_action_3d_viewer.html), which uses plain WebGL and no libraries. The duals put both plans within 0.02% of the best on their grid. Takes 3 to 4 minutes on an RTX 5070 Ti laptop GPU. | A GPU |
 
 ### `rag_reranker.py`
 
@@ -457,6 +459,49 @@ ones. The bound is within 5% from about 24 monitors up, but loose (up to 45%)
 below the model's 20 factors. The marginal value of a monitor falls roughly
 as `k^-1.7`. The run takes under 2 minutes on an RTX 5070 Ti laptop GPU and
 about 3½ on the CPU, most of it in the 16-budget sweep.
+
+### `crowd_least_action.py`
+
+With density `ρ`, flow `m = ρv` and gravity `g`, the action is convex and the
+conservation of people is linear:
+
+```
+minimise    ∫∫ |m|² / (2ρ) − g y ρ
+subject to  ∂ρ/∂t + div m = 0,   0 ≤ ρ ≤ 1
+```
+
+The room is 1 wide, the move takes a time of 1, and the crowd starts at a density of
+1, so nobody may ever stand closer than at the start. On a grid of 64 x 64 cells and
+32 steps:
+
+| Gravity | Action per person | Above the best plan, at most | Take the upper gap |
+|---|---|---|---|
+| 0 | 0.4147 | 0.01% | 67% |
+| 2 | -0.7479 | 0.01% | 92% |
+
+Without gravity the crowd flows round the obstacles. With it, most of the crowd flies
+through the upper gap in an arc and drops into the heart. The heart's wall has no
+thickness: the flow is zero on every face between a cell inside it and a cell outside,
+except in the opening.
+
+The third column is a share of the kinetic energy, and comes from the duals: any
+potential proves a lower bound on the action of every plan on the grid. It says nothing
+about the error of the grid itself, which is larger: from 32 x 32 cells to 64 x 64, both
+actions still fall by about 0.04. In an empty room with gravity, where everyone flies
+like a thrown ball and the exact answer is -1.0417, a 32 x 32 grid gives -1.0451.
+
+The density limit's dual is the pressure in the queues. With gravity, it predicts that
+a limit 2% higher saves 0.00177, and solving again saves 0.00175.
+
+A thin crowd of density 0.005 fills the room, so that the energy never divides by
+zero. A much thinner one makes the solver a lot slower.
+
+The dots in the animation are traced through the plan afterwards, and drift by up to
+a few cells. The 8 to 10% that never arrive are left out, and the rest are moved to evenly
+spaced places once they are inside the heart. Half of them move by 0.017 or less.
+
+The script takes about a minute on an RTX 5070 Ti laptop GPU. It is not meant for a
+CPU.
 
 The first two examples use `jc.solve(cp)` with its default settings, so they
 are a good starting template: replace the objective and constraint functions
