@@ -5,8 +5,8 @@ their own precision and that setting is global. The MIPLIB examples are not
 run: they need instances downloaded into data/. The RAG example is not run
 either: it downloads a dataset and embeds it with fastembed, which takes minutes.
 Nor is the monitor network example, which downloads EPA's data and takes
-minutes, or the decision-focused routing and two crowd examples, which take minutes
-on a CPU.
+minutes, or the decision-focused routing, two crowd and two stadium examples, which
+take minutes on a CPU.
 """
 
 import importlib.util

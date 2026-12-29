@@ -398,8 +398,10 @@ residuals (`≤ 0`), and box bounds. Jaddle differentiates them automatically.
 | [`rag_reranker.py`](cp/rag_reranker.py) | A hybrid retrieval stack for SciFact: BM25 and dense embeddings (bge-small via `fastembed`, computed once and cached) merged by reciprocal rank fusion, then a linear ranking SVM that reranks the top 100 over 17 features per (query, document), including a cross-fitted learned term-weight score. Each regularisation path is one `vmap`-ed `jc.make_qp_solver` call, checked against Clarabel, with bootstrap intervals on the gains. A keyword-only reranker on the same candidates shows what the embeddings add. | `rag_examples` extra, the dataset download, and a ~130 MB model download |
 | [`kernel_svm.py`](cp/kernel_svm.py) | Train an RBF-kernel support vector machine on two interleaved half-moons. The SVM dual is a quadratic program, solved with `jc.quadratic_program`; the intercept is read off the equality constraint's dual. Plots the decision boundary, margins and support vectors. | `matplotlib` |
 | [`monitor_network_design.py`](cp/monitor_network_design.py) | Optimal experimental design on open data: which of 470 candidate EPA PM2.5 sites to monitor so that the daily PM2.5 at 235 held-out target sites is predicted best. A 20-factor model is fitted to 2023 data. The relaxed I-optimal design (one budget row, box bounds) is solved with `jc.solve`, rounded, and improved by Woodbury-updated exchanges, and the relaxation's optimum certifies the result. The chosen networks are checked on 2024 against random, evenly spread, greedy and D-optimal ones. A `vmap`-ed `jc.make_solver` sweeps 16 budgets, and the dual of the budget row gives the marginal value of a monitor. One `jax.grad` of `jc.make_optimal_value` gives the derivatives with respect to the budget and all 705 noise variances. | `matplotlib`, and a ~20 MB download of EPA data |
-| [`crowd_least_action.py`](cp/crowd_least_action.py) | Lagrangian mechanics as a convex program: a crowd moves through two gaps in a wall, and fills a solid heart through an opening at its top, with the least action (Benamou & Brenier's dynamic optimal transport), with and without gravity and with a limit on its density. 385,024 variables, solved coarse to fine with `jc.solve`. The duals give a lower bound that no plan on the grid can beat, everyone's velocity, and the pressure in the queues. Writes `crowd_least_action.gif`, an animation of two plans side by side. | `matplotlib`, and a GPU |
-| [`crowd_least_action_3d.py`](cp/crowd_least_action_3d.py) | The same crowd in a room with depth: 32 x 32 x 32 cells and 16 steps, or 2,015,232 variables, with and without gravity. Writes `crowd_least_action_3d.html`, a page to open in a browser, where you can rotate, zoom and scrub through the animation. It is made from [`crowd_least_action_3d_viewer.html`](cp/crowd_least_action_3d_viewer.html), which uses plain WebGL and no libraries. The duals put both plans within 0.02% of the best on their grid. Takes 3 to 4 minutes on an RTX 5070 Ti laptop GPU. | A GPU |
+| [`crowd_least_action.py`](cp/crowd/crowd_least_action.py) | Lagrangian mechanics as a convex program: a crowd moves through two gaps in a wall, and fills a solid heart through an opening at its top, with the least action (Benamou & Brenier's dynamic optimal transport), with and without gravity and with a limit on its density. 385,024 variables, solved coarse to fine with `jc.solve`. The duals give a lower bound that no plan on the grid can beat, everyone's velocity, and the pressure in the queues. Writes `crowd_least_action.gif`, an animation of two plans side by side. | `matplotlib`, and a GPU |
+| [`crowd_least_action_3d.py`](cp/crowd/crowd_least_action_3d.py) | The same crowd in a room with depth: 32 x 32 x 32 cells and 16 steps, or 2,015,232 variables, with and without gravity. Writes `crowd_least_action_3d.html`, a page to open in a browser, where you can rotate, zoom and scrub through the animation. It is made from [`crowd_least_action_3d_viewer.html`](cp/crowd/crowd_least_action_3d_viewer.html), which uses plain WebGL and no libraries. The duals put both plans within 0.02% of the best on their grid. Takes 3 to 4 minutes on an RTX 5070 Ti laptop GPU. | A GPU |
+| [`stadium_entry.py`](cp/stadium/stadium_entry.py) | The last 10,000 people enter a stadium: they arrive over a pedestrian bridge across a river and from two car parks, queue at the turnstiles of the gate on their ticket and find a seat. Minimises the time until they sit, with one crowd per kind of ticket in a shared space, and a walking speed that falls as it gets denser (nonlinear convex constraints). 543,360 variables with four kinds of ticket, solved in stages with `jc.solve`. Compares any gate, the gate on the ticket, and turnstiles shared out like the tickets. The duals bound how far each plan is from the best, and say what one more turnstile at each gate is worth. Writes `stadium_entry.gif`, an animation of the three plans, and `stadium_entry.png`. | `matplotlib`, and a GPU |
+| [`stadium_agents.py`](cp/stadium/stadium_agents.py) | The same stadium with 10,000 separate people who decide for themselves, to compare with the plan of `stadium_entry.py`. An agent-based simulation in NumPy and SciPy that does not use Jaddle. Writes `stadium_agents.gif` and `stadium_agents.png`. | `matplotlib` |
 
 ### `rag_reranker.py`
 
@@ -502,6 +504,82 @@ spaced places once they are inside the heart. Half of them move by 0.017 or less
 
 The script takes about a minute on an RTX 5070 Ti laptop GPU. It is not meant for a
 CPU.
+
+### `stadium_entry.py`
+
+Each kind of ticket `k` has a density `ρₖ`, a flow `mₖ` and arrivals `aₖ`. With their total
+density `ρ`, walking speed `v` and jam density `J`:
+
+```
+minimise    ∫∫ ρ outside the stands
+subject to  ∂ρₖ/∂t + div mₖ = aₖ,   |mₖ| ≤ v ρₖ
+            Σ |mₖ| ≤ v ρ (1 − ρ/J),   0 ≤ ρ ≤ limit
+            inward flow through a gate ≤ its turnstiles' rate, and only with its ticket
+```
+
+The most that can flow is concave in the density, so the limit on the sum is a convex
+constraint. It makes crowds that cross slow each other down. It does not tie their speeds
+together, so one crowd can walk past another that stands still.
+
+A turnstile passes 660 people an hour and a walkway at most 82 per metre and minute, the
+limits in the Guide to Safety at Sports Grounds (6th edition). The venue and the crowd
+are made up. The tickets are 20% each for the West and East gates and 30% each for South
+and North, whichever way people come. With 80 turnstiles, on cells of 8 m and 30 steps:
+
+| Plan | Mean time from arrival to seat | Late for the kick-off | Above the best plan, at most | One more turnstile saves, per person: West, East, South, North |
+|---|---|---|---|---|
+| Any gate, 20 turnstiles each | 3.36 min | 0 | 0.2% | 4.1, 4.1, 3.5, 3.5 s |
+| By ticket, 20 turnstiles each | 4.33 min | 439 | 0.4% | 1.2, 0.8, 4.7, 4.3 s |
+| By ticket, 16, 16, 24 and 24 | 4.03 min | 0 | 0.5% | 3.1, 2.1, 3.7, 3.3 s |
+
+Tickets cost 58 s per person, and 439 people miss the kick-off, as 3,000 people are too
+many for 20 turnstiles in the time. Sharing the turnstiles out like the tickets gets
+everyone in, and wins back 18 s.
+
+The river is closed cells, and the bridge a strip of open ones, 8 m wide. The speed limit
+alone caps it at 656 people a minute. Up to 639 cross, so it is only just wide enough.
+
+With 20 turnstiles at each gate and tickets, the duals predict that two more at the South
+gate save 9.4 s per person, and solving again saves 9.2 s.
+
+The length of a flow has a kink at zero, which the example rounds off. The rounding has
+to be very small: it lets thin crowds walk too fast, and the plan then spreads people out
+to use that. With 2% of the walking speed, 38% of the walking was too fast, and the mean
+time by ticket came out at 3.2 minutes instead of 4.3. The duals do not notice, as they
+bound the program with the rounding in it. So the example solves in stages, down to 0.1%,
+and prints how much of the walking is above the limit: at most 3.4% in the final plans.
+
+Where people wait makes no difference to the time, so a small extra cost, 3% for each
+100 m to their nearest gate, makes them queue there. The bounds are for the cost with
+this extra in it, on the grid.
+
+This is the best that a perfectly coordinated crowd could do, not a forecast. Once
+inside, anyone may take any seat. Do not use it to assess safety or evacuation.
+
+The script takes about 6 minutes on an RTX 5070 Ti laptop GPU that is running hot. It is
+not meant for a CPU. Cells of 4 m and 60 steps give a sharper picture, but take far longer.
+
+### `stadium_agents.py`
+
+The plan of `stadium_entry.py` says what a perfectly coordinated crowd could do. Here each
+person walks the quickest way they can see, picks a turnstile, keeps some space and steps
+around slower people (a collision-free speed model). The venue, tickets, arrivals, mean
+walking speed and mean turnstile rate are the same. The spacing is tuned so that a packed
+bridge passes as many people as in the plan: 659 a minute, against 656. Means of 5 runs:
+
+| Case | The best plan | People who decide for themselves |
+|---|---|---|
+| Any gate, people take the nearest | 3.36 min, 0 late | 6.85 min, 3,977 late |
+| Any gate, people know the queues | 3.36 min, 0 late | 3.73 min, 3 late |
+| By ticket, 20 turnstiles each | 4.33 min, 439 late | 4.65 min, 574 late |
+| By ticket, 16, 16, 24 and 24 | 4.03 min, 0 late | 4.34 min, 1 late |
+
+The plan and the simulation agree about the design: moving the turnstiles saves about
+18 s per person in both. Without tickets or information, half the turnstiles stand idle.
+
+The rules are simple and not fitted to real crowds. With time steps half as long, one run
+of the last case gave 4.33 minutes instead of 4.35. The 22 runs take about 4 minutes on
+6 cores of a laptop.
 
 The first two examples use `jc.solve(cp)` with its default settings, so they
 are a good starting template: replace the objective and constraint functions
