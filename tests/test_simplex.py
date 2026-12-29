@@ -2,7 +2,9 @@
 and its integration into Jaddle's MIP tree (`_ProbeLane`, `_exact_strong`,
 `_ExactLane`, and `_lean_tree`)."""
 
+import itertools
 import time
+import types
 
 import numpy as np
 import pytest
@@ -1917,3 +1919,281 @@ def test_dse_weights_stay_exact_through_phase_one():
     out = sess.solve_cold(mip.lower, mip.upper, mip.integrality, 100_000, 10.0)
     assert out[0] == "optimal" and out[5] > 10
     np.testing.assert_allclose(sess.dse_weights(), sess.dse_weights(exact=True), rtol=1e-5)
+
+
+# %% The lean tree's conflict pool, strong-branching budget and thread sizing
+
+
+def _learned_pool(seed, n=9, rows=12):
+    """A pool of random rows over ``n`` binaries (no-goods, and rows with an
+    objective part), and the points of ``{0, 1}^n``."""
+    rng = np.random.default_rng(seed)
+    pool = jm.ConflictPool(n, np.ones(n, bool))
+    for k in range(rows):
+        size = int(rng.integers(2, 5))
+        idx = np.sort(rng.choice(n, size, replace=False))
+        if k % 2:
+            ones = idx[rng.random(size) < 0.5]
+            pool.add_nogood(ones, np.setdiff1d(idx, ones))
+        else:
+            coef = rng.integers(1, 6, size) * rng.choice([-1.0, 1.0], size)
+            offset = float(np.maximum(coef, 0).sum() - 3.0)
+            pool._add_row(idx, coef, offset, bool(k % 4 == 0), "farkas")
+    points = np.array(list(itertools.product([0.0, 1.0], repeat=n)))
+    return pool, points
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_native_conflict_rows_keep_every_allowed_point(seed):
+    """The native propagation of the pool never cuts off a point that every
+    row allows, and closes a box only when it holds none; run to the end it
+    tightens what ``ConflictPool.propagate`` does."""
+    pool, points = _learned_pool(seed)
+    n, cutoff = points.shape[1], 1.0
+    pool.set_cutoff(cutoff)
+    native, ids = pool.native_rows()
+    assert len(ids) == len(pool.rows)
+    allowed = np.ones(len(points), bool)
+    for idx, coef, offset, objective in pool.rows:
+        allowed &= points[:, idx] @ coef <= offset + (cutoff if objective else 0.0) + 1e-9
+    rng = np.random.default_rng(100 + seed)
+    for _ in range(40):
+        lower, upper = np.zeros(n), np.ones(n)
+        fixed = rng.choice(n, int(rng.integers(0, 6)), replace=False)
+        lower[fixed] = upper[fixed] = rng.integers(0, 2, fixed.size)
+        inside = allowed & np.all((points >= lower) & (points <= upper), axis=1)
+        for changed in (None, fixed.tolist()):
+            lo, up, closed, acted = native.propagate(
+                pool.is_int, lower, upper, cutoff, changed, passes=1000
+            )
+            if closed:
+                assert not inside.any()
+            else:
+                assert np.all((points[inside] >= lo) & (points[inside] <= up))
+            if closed or np.any(lo > lower) or np.any(up < upper):
+                assert acted and all(0 <= i < len(ids) for i in acted)
+        lo, up, closed, _ = native.propagate(pool.is_int, lower, upper, cutoff, passes=1000)
+        plo, pup, pclosed = pool.propagate(lower, upper, max_passes=1000)
+        assert closed == pclosed
+        if not closed:
+            np.testing.assert_allclose(lo, plo)
+            np.testing.assert_allclose(up, pup)
+
+
+def test_conflict_snapshot_is_reused_and_marks_survive_evictions():
+    """``native_rows`` is not rebuilt for each new row, and ``mark_used``
+    finds a snapshot's rows after others were evicted."""
+    pool = jm.ConflictPool(6, np.ones(6, bool), max_rows=3)
+    for j in range(3):
+        pool.add_nogood([j], [j + 1])
+    held = pool.native_rows()
+    assert held[1] == [0, 1, 2]
+    pool.mark_used([0])  # the oldest is now the last used
+    pool.add_nogood([3], [4])  # evicts row 1
+    assert pool._ids == [0, 2, 3]
+    assert pool.native_rows() is held
+    pool.mark_used([1, 2])  # row 1 is gone: skipped
+    assert pool._fresh == [False, False, True]
+    pool._native_at = -np.inf
+    assert pool.native_rows()[1] == [0, 2, 3]
+    # The cutoff is not part of a snapshot.
+    pool.set_cutoff(5.0)
+    assert pool.native_rows()[1] == [0, 2, 3]
+
+
+LEAN_BUDGETS = {
+    "no strong branching": dict(_LEAN_STRONG_SHARE=0.0, _LEAN_STRONG_FREE_PIVOTS=0),
+    "a few pivots": dict(_LEAN_STRONG_SHARE=0.0, _LEAN_STRONG_FREE_PIVOTS=200),
+    "all strong branching": dict(_LEAN_STRONG_FREE_PIVOTS=np.inf),
+    "no conflicts": dict(_LEAN_CONFLICT_SHARE=0.0, _LEAN_CONFLICT_FREE_SECONDS=-1e9),
+    "all conflicts": dict(_LEAN_CONFLICT_FREE_SECONDS=1e9),
+}
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+@pytest.mark.parametrize("budget", LEAN_BUDGETS)
+def test_lean_budgets_keep_the_optimum(monkeypatch, budget, threads):
+    for name, value in LEAN_BUDGETS[budget].items():
+        monkeypatch.setattr(jm, name, value)
+    mip = generalised_assignment()
+    res = solve(mip, **LEAN_ONLY, cuts=False, lean_threads=threads)
+    assert_solved(res, mip, reference(mip))
+    stats = res["lean_tree"]
+    if budget == "no strong branching":
+        assert stats["strong_lps"] == 0 and stats["strong_skipped"] > 0
+    if budget == "all strong branching":
+        assert stats["strong_skipped"] == 0 and stats["strong_lps"] > 0
+    if budget == "no conflicts":
+        assert stats["conflict_off"] > 0 and stats["conflict_seconds"] == 0.0
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_lean_tree_with_eager_conflicts_matches_highs(monkeypatch, seed):
+    """Conflicts at every node, on random MIPs with general integers."""
+    monkeypatch.setattr(jm, "_LEAN_CONFLICT_FREE_SECONDS", 1e9)
+    rng = np.random.default_rng(seed)
+    m, n = 6, 14
+    A = rng.integers(0, 9, (m, n)).astype(float)
+    lp = LP(
+        -rng.integers(1, 20, n).astype(float), sp.csc_matrix((0, n)), np.zeros(0),
+        sp.csc_matrix(A), np.floor(A.sum(axis=1) * 0.6), np.zeros(n),
+        rng.integers(1, 4, n).astype(float),
+    )
+    mip = jm.MIP(lp, np.ones(n, bool))
+    res = solve(mip, **LEAN_ONLY, cuts=False, lean_threads=2)
+    assert_solved(res, mip, reference(mip))
+
+
+def test_lean_thread_target_counts_running_plunges():
+    """A pool whose first plunge is still running can grow: its time is
+    outside the GIL, though no node has been counted yet."""
+    search = types.SimpleNamespace(
+        lean_stats={"native_seconds": 0.0}, lean_node_lp_seconds=0.0, lean_in_native={}
+    )
+    target = jm._BranchAndBound.lean_thread_target
+    assert target(search, 2.0) == 1
+    search.lean_in_native = {1: time.perf_counter() - 1.95}
+    assert target(search, 2.0) > 1
+
+
+# %% ``tree="auto"``: the lean and device trees race from the same root
+AUTO_ONLY = {**LEAN_ONLY, "tree": "auto"}
+
+
+def _race(monkeypatch, winner=None, pause=0.02):
+    """The racing trees slowed down (``pause`` seconds a lean plunge, and a
+    device step), so neither ends before the cutoff, and ``winner`` picked
+    whatever the bounds."""
+    plunge = jm._BranchAndBound._lean_plunge_batch
+    step = jm._BranchAndBound.race_step
+    settle = jm._BranchAndBound.settle_race
+
+    def slow_plunge(self, *args, **kwargs):
+        if self._lean_feed_bridge is not None:
+            time.sleep(pause)
+        return plunge(self, *args, **kwargs)
+
+    def slow_step(self):
+        time.sleep(pause)
+        return step(self)
+
+    def pick(self, reason=None, winner_=None, **kwargs):
+        return settle(self, reason, kwargs.get("winner", winner_) or winner)
+
+    monkeypatch.setattr(jm._BranchAndBound, "_lean_plunge_batch", slow_plunge)
+    monkeypatch.setattr(jm._BranchAndBound, "race_step", slow_step)
+    monkeypatch.setattr(jm._BranchAndBound, "settle_race", pick)
+
+
+@pytest.mark.parametrize("lean_cuts", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 8])
+def test_auto_tree_goes_on_with_the_lean_tree(monkeypatch, batch_size, lean_cuts):
+    _race(monkeypatch, "lean")
+    taken = []
+    take = jm._BranchAndBound.take_over_lean
+
+    def spy(self):
+        before = self.global_bound(), self.proven_bound()
+        take(self)
+        assert self.global_bound() >= before[0] and self.proven_bound() >= before[1]
+        taken.append(len(self.open))
+
+    monkeypatch.setattr(jm._BranchAndBound, "take_over_lean", spy)
+    mip = generalised_assignment()
+    res = solve(
+        mip, **AUTO_ONLY, cuts=False, batch_size=batch_size, lean_cuts=lean_cuts,
+        tree_cut_every=5, lean_threads=2, tree_race_seconds=0.1,
+    )
+    assert_solved(res, mip, reference(mip))
+    choice = res["tree_choice"]
+    assert taken and taken[0] > 0
+    assert choice["tree"] == "lean" and choice["seconds"] >= 0.1
+    assert res["nodes"] >= choice["lean_nodes"] + choice["device_nodes"]
+    assert res["lean_tree"]["nodes"] >= choice["lean_nodes"]
+
+
+@pytest.mark.parametrize("batch_size", [1, 8])
+def test_auto_tree_goes_on_with_the_device_tree(monkeypatch, batch_size):
+    _race(monkeypatch, "jaddle")
+    mip = generalised_assignment()
+    res = solve(mip, **AUTO_ONLY, cuts=False, batch_size=batch_size, tree_race_seconds=0.1)
+    assert_solved(res, mip, reference(mip))
+    assert res["tree_choice"]["tree"] == "jaddle"
+    assert res["nodes"] > res["tree_choice"]["device_nodes"]
+
+
+@pytest.mark.parametrize("winner", ["lean", "jaddle"])
+def test_auto_tree_keeps_a_valid_bound_when_stopped(monkeypatch, winner):
+    _race(monkeypatch, winner)
+    mip = generalised_assignment()
+    best = reference(mip)
+    for limit in (5, 60, 200):
+        res = solve(
+            mip, **AUTO_ONLY, cuts=False, batch_size=4, max_nodes=limit,
+            tree_race_seconds=0.05,
+        )
+        assert res["bound"] <= best + 1e-6
+        assert res["objective"] is None or res["objective"] >= best - 1e-6
+
+
+def test_auto_tree_can_finish_before_the_cutoff():
+    mip = generalised_assignment()
+    res = solve(mip, **AUTO_ONLY, cuts=False, batch_size=4)
+    assert_solved(res, mip, reference(mip))
+    assert res["tree_choice"]["reason"] in ("the search ended first", "solved at the root")
+
+
+def test_auto_tree_picks_the_better_bound():
+    def pick(lean, device, lean_nodes=5, device_nodes=5):
+        search = types.SimpleNamespace(
+            lean_feed=types.SimpleNamespace(bound=lambda: lean, nodes=lean_nodes),
+            race={"started": time.time(), "winner": None}, nodes=device_nodes,
+            round_bound=lambda b: b, proven_bound=lambda feeds: device,
+            model_value=lambda b: b, tree_choice={}, verbose=False,
+        )
+        jm._BranchAndBound.settle_race(search)
+        return search.tree_choice["tree"]
+
+    assert pick(3.0, 2.0) == "lean" and pick(2.0, 3.0) == "jaddle"
+    assert pick(2.0, 2.0, 9, 5) == "lean" and pick(2.0, 2.0, 5, 9) == "jaddle"
+    assert pick(-np.inf, 1.0, 99) == "jaddle" and pick(1.0, -np.inf) == "lean"
+    assert pick(-np.inf, -np.inf, 5, 9) == "jaddle"
+
+
+def test_auto_tree_survives_a_failing_lean_tree(monkeypatch):
+    def broken(self, *args, **kwargs):
+        raise RuntimeError("no lean tree")
+
+    monkeypatch.setattr(jm._BranchAndBound, "_lean_node", broken)
+    _race(monkeypatch)
+    mip = generalised_assignment()
+    res = solve(mip, **AUTO_ONLY, cuts=False, batch_size=4)
+    assert_solved(res, mip, reference(mip))
+    assert res["tree_choice"]["tree"] == "jaddle"
+    assert "no lean tree" in res["tree_choice"]["reason"]
+
+
+@pytest.mark.parametrize("winner", ["lean", "jaddle"])
+def test_auto_tree_resumes_a_checkpoint(monkeypatch, tmp_path, winner):
+    mip = generalised_assignment()
+    path = tmp_path / "tree.npz"
+    solve(mip, **LEAN_ONLY, cuts=False, max_nodes=40, checkpoint=path)
+    _race(monkeypatch, winner)
+    res = solve(
+        mip, **AUTO_ONLY, cuts=False, batch_size=4, resume_from=path, tree_race_seconds=0.05
+    )
+    assert_solved(res, mip, reference(mip))
+
+
+def test_auto_tree_runs_the_device_tree_alone_for_its_options():
+    mip = generalised_assignment()
+    res = solve(mip, **AUTO_ONLY, cuts=False, exact_nodes=2, batch_size=4)
+    assert_solved(res, mip, reference(mip))
+    assert res["tree_choice"] == {"tree": "jaddle", "reason": "exact_nodes"}
+    assert res["lean_tree"] is None
+
+
+@pytest.mark.parametrize("seconds", [0, -1.0, float("nan")])
+def test_tree_race_seconds_must_be_positive(seconds):
+    with pytest.raises(ValueError, match="tree_race_seconds"):
+        solve(generalised_assignment(), **AUTO_ONLY, tree_race_seconds=seconds)

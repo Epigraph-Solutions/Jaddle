@@ -29,6 +29,7 @@ infinite bound, which makes the Lagrangian bound ``-inf``. A small one (within
 the LP tolerance) is dropped, and the result reports ``bound_rigorous=False``.
 """
 
+import bisect
 import collections
 import functools
 import heapq
@@ -1645,6 +1646,13 @@ class ConflictPool:
         self.evicted_unused = 0  # of them, never used after being added
         self._fresh = []  # whether each row is unused since it was added
         self._sides = None  # the propagator's rows, split by sign
+        # Each row's id, ascending: what a snapshot (``native_rows``) names
+        # its rows by, since evictions shift the positions.
+        self._ids = []
+        self._next_id = 0
+        self._native = None  # (native rows, their ids), and when it was built
+        self._native_at = -np.inf
+        self._native_next = 0  # ``_next_id`` then
         self.added = {"objective": 0, "farkas": 0, "nogood": 0}
         # Why offered proofs were not kept (``add``/``_add_row``), for
         # diagnosing a pool that learns little.
@@ -1675,6 +1683,7 @@ class ConflictPool:
         that, so the row stays valid). Returns whether a row is held."""
         self.global_row = None
         self._propagator = None
+        self._native = None
         self.version += 1
         r = np.asarray(r, np.float64)
         if not np.isfinite(constant) or not np.abs(r).max(initial=0.0) > 0.0:
@@ -1792,11 +1801,13 @@ class ConflictPool:
             out = min(range(len(self.rows)), key=self.stamps.__getitem__)
             self.evicted += 1
             self.evicted_unused += self._fresh[out]
-            del self.rows[out], self.stamps[out], self._fresh[out]
+            del self.rows[out], self.stamps[out], self._fresh[out], self._ids[out]
         self._clock += 1
         self.rows.append((idx, coef, float(offset), bool(objective)))
         self.stamps.append(self._clock)
         self._fresh.append(True)
+        self._ids.append(self._next_id)
+        self._next_id += 1
         self.version += 1
         self.added[kind] += 1
         self._propagator = None
@@ -1849,6 +1860,50 @@ class ConflictPool:
             negative.eliminate_zeros()
             self._sides = (A, positive, negative)
         return self._propagator, self.version
+
+    def native_rows(self):
+        """The pool for the lean tree's plunges: ``(rows, ids)``, a
+        ``ConflictRows`` of the native simplex and each row's id for
+        ``mark_used`` (``-1``: the global row), or ``None`` when empty.
+        Rebuilt when a tenth of the rows (at least 16) are new or it is a
+        second old, not for every row: an older snapshot misses the newest
+        rows and may hold evicted ones, and all of them stay valid. The
+        cutoff is not in it. Call under the search lock."""
+        new = self._next_id - self._native_next
+        now = time.monotonic()
+        if self._native is not None and (
+            new == 0
+            or (new < max(16, len(self.rows) // 10) and now - self._native_at < 1.0)
+        ):
+            return self._native
+        rows = self.rows + ([self.global_row] if self.global_row is not None else [])
+        if not rows:
+            return None
+        idx, coef, offsets, objective = zip(*rows)
+        ids = self._ids + ([-1] if self.global_row is not None else [])
+        native = _native_simplex().ConflictRows(
+            self.n,
+            np.cumsum([0] + [i.size for i in idx]).astype(np.int64),
+            np.concatenate(idx).astype(np.int64),
+            np.concatenate(coef).astype(np.float64),
+            np.array(offsets, np.float64),
+            np.array(objective, bool),
+        )
+        self._native, self._native_at = (native, ids), now
+        self._native_next = self._next_id
+        return self._native
+
+    def mark_used(self, ids):
+        """Stamp the rows with these ``ids`` as used (``_credit``, for rows
+        that a native plunge says acted). Evicted ones are skipped."""
+        if not ids:
+            return
+        self._clock += 1
+        for row_id in ids:
+            i = bisect.bisect_left(self._ids, row_id)
+            if i < len(self._ids) and self._ids[i] == row_id:
+                self.stamps[i] = self._clock
+                self._fresh[i] = False
 
     def propagate(self, lower, upper, max_passes=3):
         """``BoundPropagator`` over the pool's rows: ``(lower, upper,
@@ -9684,6 +9739,22 @@ class _ScipFeed:
         }
 
 
+# ``tree="auto"``: what the lean tree that wins the race hands over
+# (``_BranchAndBound.take_over_lean``): the bounds of the regions it closed,
+# and its rows, conflicts and branching history. And the sub-MIP lane's
+# settings, off in it while the race runs.
+_RACE_FLOORS = ("closed_floor", "proven_closed", "unresolved_floor", "unresolved_nodes")
+_RACE_STATE = (
+    "base", "cut_list", "conflicts", "exact_pc_sum", "exact_pc_count",
+    "branch_children", "branch_cutoffs", "inference_sum", "inference_count",
+    "conflict_score", "conflict_bump",
+)
+_RACE_LANE_SETTINGS = (
+    "crossover_seconds", "proximity_seconds", "local_branching_seconds",
+    "product_lns_seconds", "library_lns_seconds", "dual_fix_seconds",
+)
+
+
 class _LeanFeed:
     """Rust dual-simplex lean tree (``_lean_tree``) running on CPU cores as a
     cooperative portfolio companion alongside ``tree="jaddle"`` on GPU
@@ -9715,8 +9786,13 @@ class _LeanFeed:
             self.threads = default_threads
         else:
             self.threads = max(1, int(req_threads))
+        # The state the lean tree starts from in ``tree="auto"``'s race
+        # (``_BranchAndBound.start_race``): attributes of its search and its
+        # open nodes. ``None``: its own root, over the MIP as given.
+        self.start_from = opts.pop("_start_from", None)
+        self.auto_threads = self.start_from is not None and req_threads == "auto"
         self.lean_cuts = bool(opts.pop("lean_cuts", True))
-        self.tree_cut_every = int(opts.pop("tree_cut_every", 100))
+        self.tree_cut_every = int(opts.pop("tree_cut_every", 100) or 0)
         self.base_settings = dict(opts.pop("_base_settings", {}) or {})
         self.shared_root = bool(opts.pop("_shared_root", False))
         self.root_ready = threading.Event()
@@ -9903,6 +9979,8 @@ class _LeanFeed:
                 self.dual_bound = float(pb)
             self.nodes = int(search.nodes)
             self.leaves = int(search.lean_stats.get("leaves", 0))
+            if self.auto_threads:
+                self.threads = int(search.lean_stats["threads"])
 
     def bound(self):
         """Proven dual lower bound so far (min form, without offset);
@@ -9936,7 +10014,7 @@ class _LeanFeed:
                         deadline=dl,
                         start=now,
                         tree="lean",
-                        lean_threads=self.threads,
+                        lean_threads="auto" if self.auto_threads else self.threads,
                         lean_cuts=self.lean_cuts,
                         tree_cut_every=self.tree_cut_every,
                         tree_cut_async=True,
@@ -10001,7 +10079,12 @@ class _LeanFeed:
                     # Pure-CPU root initialization (zero PDHG / zero GPU):
                     lower = np.array(self.mip.lower, np.float64)
                     upper = np.array(self.mip.upper, np.float64)
-                    if search.propagator is not None:
+                    if self.start_from is not None:
+                        for key, value in self.start_from["attributes"].items():
+                            setattr(search, key, value)
+                        search.set_mip(search.base)
+                        lower, upper = search.root_lower, search.root_upper
+                    elif search.propagator is not None:
                         lower, upper, inf = search.propagator(
                             lower, upper, max_passes=20
                         )
@@ -10041,7 +10124,13 @@ class _LeanFeed:
                         if self.cancelled or search.out_of_time():
                             self.status = "Interrupted" if self.cancelled else "TimeLimit"
                             return
-                    search.push(root)
+                    if self.start_from is None:
+                        search.push(root)
+                    else:
+                        for bound, depth, changes, proven in self.start_from["nodes"]:
+                            search.push(
+                                _Node(bound, depth, changes, None, None, proven=proven)
+                            )
                     search.active_bound = search.active_proven = np.inf
                     search.tree_started = True
                     st = search._lean_tree()
@@ -10596,6 +10685,23 @@ def _native_short_jump(mip):
     a second) on academictimetablesmall, and milliseconds on small MIPs,
     where a failing jump (one with an unreachable cutoff) must stay cheap."""
     return max(10_000, 5 * (mip.num_variables + mip.A.shape[0]))
+
+
+def _device_tree_reason(feed_lean, node_policy, node_refinement, interrupt, **options):
+    """Why ``tree="auto"`` runs the device tree alone: an option that only
+    that tree serves, a sub-search, or no native simplex. ``None``: the two
+    trees race (``_BranchAndBound.start_race``)."""
+    if _native_simplex() is None:
+        return "no native kernels"
+    if interrupt is not None:
+        return "sub-search"
+    if feed_lean:
+        return "feed_lean"  # the lean tree already runs beside it
+    if node_policy:
+        return "node_policy"
+    if node_refinement is not None:
+        return "node_refinement"
+    return next((name for name, value in options.items() if value), None)
 
 
 def _search_device(device, nnz):
@@ -13437,12 +13543,20 @@ _EXACT_STRONG_AUTO = (10, 500)
 _LEAN_PROBE_NODES = 200
 _LEAN_PROBE_SECONDS = 2.0
 _LEAN_MAX_THREADS = 8
-# Whether the lean tree propagates its children (``propagator``). Off: a
-# propagation took 0.49 ms on binkar10_1, holding the GIL, against 1.7 ms
-# for the node's LP; without it, 30 s on 4 threads ran 23,451 nodes
-# (bound 6,729.9) against 10,977 (6,726.4), and pk1 on one 56,334
-# against 29,063. HiGHS still finds the infeasible children.
-_LEAN_PROPAGATE = False
+# Sized again this often while it is below the limit (seconds), and at the
+# earliest after this long once it has its first nodes.
+_LEAN_RESIZE_SECONDS = 2.0
+_LEAN_PROBE_MIN_SECONDS = 0.5
+# Strong branching's budget in the lean tree, in pivots (SCIP's rule):
+# ``share`` times the node LPs' plus ``free``. Up to half of it every
+# candidate is tried, then fewer, and past it pseudocosts decide. A free
+# 10,000 was too little: 50v-10's bound after 40 s fell from 3,177 to 3,163.
+_LEAN_STRONG_SHARE = 0.5
+_LEAN_STRONG_FREE_PIVOTS = 100_000
+# The lean tree's conflict pool (``lean_conflict_budget``): the share of the
+# LP time it may take whatever it finds, and the seconds it starts with.
+_LEAN_CONFLICT_SHARE = 0.1
+_LEAN_CONFLICT_FREE_SECONDS = 0.1
 # The adaptive band (``exact_band="auto"``): its limits, and the scale it
 # grows by as the relative gap closes (``band_scale / gap``; at the starting
 # scale, half the gap at a 50% gap, all of it from 25% down).
@@ -13967,6 +14081,7 @@ class _BranchAndBound:
         cut_round_lp="jaddle",
         root_lp="jaddle",
         tree="jaddle",
+        tree_race_seconds=30.0,
         lean_threads="auto",
         lean_cuts=False,
         primal_target=None,
@@ -14289,8 +14404,34 @@ class _BranchAndBound:
         # The solver of the first root LP (``root_lp``): Jaddle's PDHG, or HiGHS with
         # PDHG warm from its vertex (``highs_root_lp``); and its time.
         self.root_lp = _lp_solver(root_lp, "root_lp")
-        if tree not in ("jaddle", "lean", "cupdlpx"):
-            raise ValueError(f"tree must be 'jaddle', 'lean' or 'cupdlpx', not {tree!r}")
+        if tree not in ("auto", "jaddle", "lean", "cupdlpx"):
+            raise ValueError(
+                f"tree must be 'auto', 'jaddle', 'lean' or 'cupdlpx', not {tree!r}"
+            )
+        # ``tree="auto"``: both trees from the same root, and after
+        # ``tree_race_seconds`` only the one with the better bound
+        # (``start_race``).
+        if not float(tree_race_seconds) > 0:
+            raise ValueError(
+                f"tree_race_seconds must be positive, not {tree_race_seconds!r}"
+            )
+        self.tree_race_seconds = float(tree_race_seconds)
+        self.tree_choice = None  # ``result["tree_choice"]``
+        self.tree_auto = tree == "auto"
+        if self.tree_auto:
+            reason = _device_tree_reason(
+                feed_lean=feed_lean, interrupt=interrupt, exact_nodes=exact_nodes,
+                exact_plunges=exact_plunges, node_policy=node_policy,
+                node_crossover=node_crossover, node_refinement=node_refinement,
+                gpu_dive_every=gpu_dive_every, tree_heuristics=tree_heuristics,
+                lagrange_bound=lagrange_bound, dive_every=dive_every,
+                disable_jaddle_lb=disable_jaddle_lb,
+            )
+            self.tree_auto = reason is None
+            tree = "jaddle"  # until the race is decided
+            self.tree_choice = {"tree": "jaddle", "reason": reason}
+        self.race = None  # the running race (``start_race``)
+        self.lean_carried = None  # the lean tree taken over (``take_over_lean``)
         self.tree = tree
         # ``tree="cupdlpx"``: Jaddle's tree, its node LPs solved by cuPDLPx
         # one at a time (``solve_node_lp``); ``None`` otherwise.
@@ -17475,7 +17616,11 @@ class _BranchAndBound:
         cutoff). A new incumbent lowers the cutoff, and root reduced-cost
         fixing against it is what fixes the share, so a restart came due
         just as the incumbent closed the gap: one search ran 14 s of
-        restart presolve and a new root after its gap reached 0%."""
+        restart presolve and a new root after its gap reached 0%. While
+        ``tree="auto"``'s race is open it waits: the two trees share the
+        root's rows and box."""
+        if self.race is not None and np.isfinite(self.tree_race_seconds):
+            return False
         return (
             len(self.restart_log) < self.max_restarts
             and not self.out_of_time()
@@ -20320,7 +20465,7 @@ class _BranchAndBound:
             "Z": self.use_trivial,
             "M": self.feed_highs,
             "m": self.feed_scip,
-            "r": self.feed_lean,
+            "r": self.feed_lean or self.tree_auto,
             "W": self.gpu_jump,
             "A": self.incumbent_queue is not None,
         }
@@ -20915,6 +21060,9 @@ class _BranchAndBound:
             print(f"  {label:<18}{value}")
 
     def result(self, status):
+        self.end_race()
+        if self.tree_auto and self.tree_choice["reason"] is None:
+            self.tree_choice["reason"] = "solved at the root"
         # Background points that are in already (the rest are dropped).
         self.collect_heuristics(schedule=False)
         self.collect_highs_feed()
@@ -20970,7 +21118,11 @@ class _BranchAndBound:
             "nodes": self.nodes,
             "highs_feed": None if self.highs_feed is None else self.highs_feed.stats(),
             "scip_feed": None if self.scip_feed is None else self.scip_feed.stats(),
-            "lean_feed": None if self.lean_feed is None else self.lean_feed.stats(),
+            "lean_feed": (
+                None  # a race's is in ``tree_choice``
+                if self.lean_feed is None or self.lean_feed.start_from is not None
+                else self.lean_feed.stats()
+            ),
             "gpu_jump": self.gpu_jump_stats() if self.gpu_jump else None,
             "tree_parked": {
                 "seconds": self.parked_total(),
@@ -21002,6 +21154,7 @@ class _BranchAndBound:
             "infeasible_nodes": self.infeasible_nodes,
             "unresolved_nodes": self.unresolved_nodes,
             "lean_tree": self.lean_stats,
+            "tree_choice": self.tree_choice,
             "cupdlpx_nodes": (
                 None
                 if self.cupdlpx_lp is None
@@ -27868,7 +28021,12 @@ class _BranchAndBound:
             self.round_root_seconds.append(time.time() - round_started)
             if out is None:
                 self.round_tree_start = time.time()
+                if self.tree_auto:
+                    self.start_race()
                 out = self._lean_tree() if self.tree == "lean" else self._tree()
+                if out == "lean":
+                    self.take_over_lean()
+                    out = self._lean_tree()
             if out != "restart":
                 return out if isinstance(out, dict) else self.result(out)
             lower, upper = self.restart()
@@ -28456,8 +28614,14 @@ class _BranchAndBound:
                 if self.out_of_time():
                     status = "time_limit"
                     break
-                if self.max_nodes is not None and self.nodes >= self.max_nodes:
+                if (
+                    self.max_nodes is not None
+                    and self.nodes + self.race_nodes() >= self.max_nodes
+                ):
                     status = "node_limit"
+                    break
+                if self.race is not None and self.race_step():
+                    status = "lean"
                     break
                 # The global bound against the cutoff every 20 nodes, and at
                 # once when the incumbent changes: a new one can close the
@@ -28560,26 +28724,241 @@ class _BranchAndBound:
             self.tree_seconds += time.time() - started
             self.tree_strong_seconds += self.strong_branch_seconds - strong_before
             self.tree_clock = None
-        if status != "restart":
+        if status not in ("restart", "lean"):
             # Every node is back in the queue: the state to resume from.
             self.maybe_checkpoint(force=True)
         return status
 
+    # -- the race of the two trees (``tree="auto"``) --------------------------
+    def start_race(self):
+        """``tree="auto"``: a lean tree on threads of its own (a
+        ``_LeanFeed``) beside this search's device tree, from the same root:
+        its rows and cuts, box, bound and incumbent (after ``resume_from``,
+        the same open nodes). The two share incumbents, and the reported
+        bound is the better of theirs. ``race_step`` picks one after
+        ``tree_race_seconds``. Once a solve."""
+        if self.race is not None or "seconds" in self.tree_choice:
+            return
+        nodes = list(self.open_nodes())
+        if not nodes or self.root_closed() or self.out_of_time():
+            self.tree_choice["reason"] = "solved at the root"
+            return
+        floors = {}
+        if self.resume is None:
+            starts = [(self.frontier_bound(), 0, None, self.proven_bound(feeds=False))]
+        else:
+            starts = [(node.bound, node.depth, node.changes, node.proven) for node in nodes]
+            floors = {name: getattr(self, name) for name in _RACE_FLOORS}
+        options = {
+            "threads": self.lean_threads,
+            "lean_cuts": self.lean_cuts,
+            "tree_cut_every": self.tree_cut_every,
+            "_base_settings": self.settings,
+            "_start_from": dict(
+                nodes=starts,
+                attributes=dict(
+                    floors,
+                    base=self.base,
+                    cut_list=[dict(cut) for cut in self.cut_list],
+                    root_lower=self.root_lower.copy(),
+                    root_upper=self.root_upper.copy(),
+                    root_terms=self.root_terms,
+                    root_terms_rigorous=self.root_terms_rigorous,
+                    exact_pc_sum=self.exact_pc_sum.copy(),
+                    exact_pc_count=self.exact_pc_count.copy(),
+                    incumbent=self.incumbent,
+                    max_nodes=self.max_nodes,
+                ),
+            ),
+            # This search runs the sub-MIP lane for both.
+            **dict.fromkeys(_RACE_LANE_SETTINGS, 0),
+        }
+        feed = self.start_feed(_LeanFeed, options, self.lean_feed_log)
+        if feed is None:
+            self.tree_choice["reason"] = "the lean tree did not start"
+            return
+        self.lean_feed = feed
+        self.race = {"started": time.time(), "winner": None, "root_cuts": len(self.cut_list)}
+        if self.verbose and np.isfinite(self.tree_race_seconds):
+            print(
+                "Tree: the lean and device trees run together; after "
+                f"{self.tree_race_seconds:g}s the one with the better bound goes on"
+            )
+
+    def race_nodes(self):
+        """The nodes of the racing lean tree, not in ``nodes`` yet."""
+        return 0 if self.race is None else self.lean_feed.nodes
+
+    def settle_race(self, reason=None, winner=None):
+        """Record the race's winner in ``tree_choice``: ``winner``, or the
+        tree with the better proven bound (on a tie, with more nodes)."""
+        feed, race = self.lean_feed, self.race
+        lean = self.round_bound(feed.bound())
+        device = self.round_bound(self.proven_bound(feeds=False))
+        if winner is None:
+            tie = 1e-9 * (1.0 + abs(device)) if np.isfinite(device) else 0.0
+            if abs(lean - device) <= tie or lean == device:
+                ahead = feed.nodes > self.nodes
+            else:
+                ahead = lean > device
+            winner = "lean" if ahead else "jaddle"
+        race["winner"] = winner
+        self.tree_choice.update(
+            tree=winner,
+            reason=reason or "better bound",
+            seconds=time.time() - race["started"],
+            lean_bound=self.model_value(lean),
+            device_bound=self.model_value(device),
+            lean_nodes=feed.nodes,
+            device_nodes=self.nodes,
+        )
+        if self.verbose:
+            choice = self.tree_choice
+            print(
+                f"Tree: {'lean' if winner == 'lean' else 'device'} goes on after "
+                f"{choice['seconds']:.1f}s ({choice['reason']}): bound "
+                f"{choice['lean_bound']:.10g} lean, {choice['device_bound']:.10g} device; "
+                f"{choice['lean_nodes']} and {choice['device_nodes']} nodes"
+            )
+
+    def race_step(self):
+        """The race's step, once a device batch: after ``tree_race_seconds``
+        the winner is picked and the lean tree told to stop, and the device
+        tree goes on until it has. Returns whether to end the device tree
+        and take the lean one over (``take_over_lean``)."""
+        race, feed = self.race, self.lean_feed
+        if feed.done() and self.feed_closed(feed):
+            return False  # it solved the MIP: ``out_of_time`` ends the search
+        if race["winner"] is None:
+            if feed.done() or feed.cancelled or feed.contradiction is not None:
+                self.settle_race(f"the lean tree stopped: {feed.status}", "jaddle")
+            elif time.time() - race["started"] < self.tree_race_seconds:
+                return False
+            else:
+                self.settle_race()
+            feed.cancel()
+        if not feed.done():
+            return False
+        self.collect_highs_feed()  # its last points
+        lean = race["winner"] == "lean"
+        if lean:
+            # Its closed regions hold nothing better than its incumbent, so
+            # this search needs one as good.
+            best = feed.search.incumbent
+            short = best is not None and (
+                self.incumbent is None
+                or self.incumbent[0] > best[0] + 1e-9 * (1.0 + abs(best[0]))
+            )
+            if short or str(feed.status).startswith("error"):
+                lean = False
+                reason = "its incumbent was refused" if short else feed.status
+                self.tree_choice.update(tree="jaddle", reason=f"the lean tree stopped: {reason}")
+        self.retired_feed_floor = max(self.retired_feed_floor, self.highs_floor())
+        self.lean_feed = None
+        self.nodes += feed.nodes
+        self.race = None
+        if lean:
+            self.lean_carried = {
+                "search": feed.search, "root_cuts": race["root_cuts"],
+            }
+        return lean
+
+    def end_race(self):
+        """The search ends with the race open: the lean tree stops, and its
+        points, nodes and bound count."""
+        if self.race is None:
+            return
+        feed = self.lean_feed
+        if self.race["winner"] is None:
+            closed = feed.done() and self.feed_closed(feed)
+            self.settle_race("the search ended first", "lean" if closed else None)
+        feed.cancel()
+        feed.join(_INTERRUPT_WAIT if self.interrupt.is_set() else 10.0)
+        self.nodes += feed.nodes
+        if self.lean_stats is None and feed.lean_stats:
+            self.lean_stats = dict(feed.lean_stats)
+        self.race = None
+
+    def take_over_lean(self):
+        """The race's lean tree in place of the device tree: its open nodes
+        and closed regions (which cover the root box), rows, conflicts and
+        branching history. The better of the two bounds stays as a floor, as
+        at a restart; heuristics and lanes go on."""
+        rival = self.lean_carried["search"]
+        self.bound_floor = max(self.bound_floor, self.frontier_bound())
+        self.proven_floor = max(self.proven_floor, self.proven_bound(feeds=False))
+        for name in _RACE_FLOORS + _RACE_STATE:
+            setattr(self, name, getattr(rival, name))
+        self.bound_rigorous = self.bound_rigorous and rival.bound_rigorous
+        self.infeasible_nodes += rival.infeasible_nodes
+        self.recent_points.extend(rival.recent_points)
+        self.active_bound = self.active_proven = np.inf
+        self.plunge_node, self.plunge_left, self.deferring = None, 0, False
+        self.exact_reserved, self.in_transit = [], []
+        self.deferred_branches, self.deferred_roundings = [], []
+        self.batch_waiting = []
+        # Both boxes hold every better solution. The nodes' changes are
+        # against the lean tree's, and ``expand`` meets them with this one.
+        self.root_lower = np.maximum(self.root_lower, rival.root_lower)
+        self.root_upper = np.minimum(self.root_upper, rival.root_upper)
+        self.root_fixed_at = None  # its conflict pool needs the root's row
+        nodes = [entry[2] for entry in rival.open]
+        for node in nodes:
+            if node.lean_epoch != rival.lean_epoch:
+                node.lean_basis = node.lean_rows = None
+            node.lean_epoch = 0  # ``_lean_tree`` counts from 0
+        self.open = [(0, next(self.counter), node) for node in nodes]
+        self.rekey()
+        self.warm_bytes = 0
+        self.lean_basis_bytes = rival.lean_basis_bytes
+        self.lean_rescan_at = rival.lean_rescan_at
+        self.update_memory_pressure()
+        self.tree = "lean"
+        self.round_tree_start = time.time()
+
     # -- the lean tree (``tree="lean"``) -------------------------------------
     def lean_thread_target(self, seconds):
         """With ``lean_threads="auto"``, the threads the lean tree should
-        run once it has solved ``_LEAN_PROBE_NODES`` nodes on one, over
-        ``seconds`` of it: one more for each node's Python per its HiGHS
-        time, within ``_LEAN_MAX_THREADS`` and half the CPUs. highspy
-        releases the GIL in ``run``, but the Python around each call holds
-        it, so threads only help while the LPs dominate: on pk1 (0.2 ms
-        LPs, as much Python) four threads ran fewer nodes than one, and
-        node-like LPs alone scaled to 5.4 times on binkar10_1 at 8."""
-        stats = self.lean_stats
-        python = max(seconds - stats["lp_seconds"] - stats["strong_seconds"], 1e-9)
-        highs = stats["lp_seconds"] + stats["strong_seconds"]
+        run after ``seconds`` of worker time (summed over its threads): one
+        more for each second of Python per second outside the GIL (native
+        plunges, those still running included, and HiGHS's solves), within
+        ``_LEAN_MAX_THREADS`` and half the CPUs. The Python between those
+        calls holds the GIL and the search lock, so threads only help while
+        the LPs dominate: on pk1 (0.2 ms LPs, as much Python) four threads
+        ran fewer nodes than one, and node-like LPs alone scaled to 5.4
+        times on binkar10_1 at 8."""
+        now = time.perf_counter()
+        parallel = self.lean_stats["native_seconds"] + self.lean_node_lp_seconds
+        parallel += sum(now - since for since in list(self.lean_in_native.values()))
+        python = max(seconds - parallel, 1e-9)
         cap = max(1, min(_LEAN_MAX_THREADS, (os.cpu_count() or 2) // 2))
-        return int(min(cap, max(1, round(1.0 + highs / python - 0.5))))
+        return int(min(cap, max(1, round(0.5 + parallel / python))))
+
+    def lean_conflict_budget(self):
+        """The seconds the next plunge may spend on the conflict pool: what
+        is left of ``_LEAN_CONFLICT_SHARE`` of the LP time plus the time the
+        nodes it has pruned would have taken. On gen-ip054 (30 columns, LPs
+        of 0.02 ms) the pool took nine tenths of the tree's time and pruned
+        one node in 80; without it the tree ran ten times the nodes."""
+        stats = self.lean_stats
+        lp = stats["lp_seconds"] + stats["strong_seconds"]
+        earned = stats["conflict_pruned"] * lp / max(1, stats["nodes"])
+        return (
+            _LEAN_CONFLICT_FREE_SECONDS + _LEAN_CONFLICT_SHARE * lp + earned
+            - stats["conflict_seconds"]
+        )
+
+    def lean_strong_candidates(self):
+        """The candidates ``_lean_node`` strong-branches within the budget
+        (the native plunges' rule, ``strong_allowance``)."""
+        stats = self.lean_stats
+        most = int(self.exact_strong_candidates)
+        quota = _LEAN_STRONG_SHARE * stats["pivots"] + _LEAN_STRONG_FREE_PIVOTS
+        fill = stats["strong_pivots"] / quota if quota > 0 else np.inf
+        if fill >= 1.0:
+            return 0
+        low = min(most, 2)
+        return int(round(most - max(0.0, 2.0 * fill - 1.0) * (most - low)))
 
     def lean_mip(self):
         """The searched MIP for the lean tree: the base rows and the cut
@@ -28613,30 +28992,32 @@ class _BranchAndBound:
     def _lean_tree(self):
         """The tree with ``tree="lean"``: best-bound search (depth first
         before an incumbent, as ``node_selection``) where every node's LP is
-        HiGHS's dual simplex over the searched rows (the root's cuts
-        included), warm from its parent's basis or its strong side's, on
-        ``lean_threads`` threads that share the queue. A node is bounded
-        by its duals (``_exact_side_bound``, rigorous) and branched by
-        reliability branching on the lane's exact pseudocosts
-        (``_exact_strong``: ``exact_strong_candidates`` candidates with fewer
-        than ``reliability_threshold`` observations a side, each side for
-        ``lean_iteration_cap`` pivots); a strong side whose bound reaches
-        the cutoff fixes its variable for both children. Children are
-        not propagated (``_LEAN_PROPAGATE``). There are no device LPs,
-        conflicts or restarts, and tree cuts only with ``lean_cuts``
-        (``_lean_cut_round``); the sub-MIP lane and the background
-        heuristics run as in the tree.
+        the native dual simplex's (HiGHS's when it fails) over the searched
+        rows (the root's cuts included), warm from its parent's basis or its
+        strong side's, on ``lean_threads`` threads that share the queue.
+        Each thread plunges up to 24 nodes in one native call outside the
+        GIL (``_lean_plunge_batch``; ``_lean_node`` for cold starts and
+        fallbacks). A node is bounded by its duals (rigorous) and branched by
+        reliability branching (``exact_strong_candidates`` candidates with
+        fewer than ``reliability_threshold`` observations a side, each side
+        for ``lean_iteration_cap`` pivots) while its pivots stay within
+        ``_LEAN_STRONG_SHARE`` of the node LPs', and by pseudocosts past
+        that; a strong side whose bound reaches the cutoff fixes its variable
+        for both children. Boxes are propagated over the rows, and over the
+        conflict pool within ``lean_conflict_budget``, which also gates
+        learning. There are no device LPs or restarts, and tree cuts only
+        with ``lean_cuts`` (``_lean_cut_round``); the sub-MIP lane and the
+        background heuristics run as in the tree.
 
-        ``lean_threads="auto"`` starts on one thread and sizes the pool
-        after ``_LEAN_PROBE_NODES`` nodes and ``_LEAN_PROBE_SECONDS``
-        (``lean_thread_target``).
-
-        A loop of about 150 lines like this ran 20-30 times more nodes a
-        second than the device tree on small MIPs (one thread, 60 s: pk1
-        4,400 a second against 160, its bound 9.45 against 0.93; mas76
-        39,787 against 39,043), the Python about 0.07 ms a node against
-        0.15 ms for HiGHS. Returns the search's status."""
+        ``lean_threads="auto"`` starts on one thread and sizes the pool from
+        the time spent outside the GIL (``lean_thread_target``), first after
+        ``_LEAN_PROBE_NODES`` nodes or ``_LEAN_PROBE_SECONDS`` and then every
+        ``_LEAN_RESIZE_SECONDS``; it only grows. A tree taken over from
+        ``tree="auto"``'s race (``lean_carried``) keeps its threads and
+        counts. Returns the search's status."""
         status = "optimal"
+        carried, self.lean_carried = self.lean_carried, None
+        before = None if carried is None else carried["search"].lean_stats
         # The cuts as plain rows: a cut block is padded with empty rows to
         # a power of two (``_cut_block``), and HiGHS would solve, copy the
         # basis and duals of every one of them at every node.
@@ -28645,6 +29026,8 @@ class _BranchAndBound:
         n = mip.num_variables
         auto = self.lean_threads == "auto"
         threads = 1 if auto else int(self.lean_threads)
+        if before is not None:
+            threads = max(threads, before["threads"])
         lock = threading.RLock()
         stop = threading.Event()
         self.lean_stats = stats = dict(
@@ -28652,8 +29035,15 @@ class _BranchAndBound:
             pivots=0, strong_lps=0, strong_seconds=0.0, infeasible=0,
             prop_infeasible=0, conflict_pruned=0, rc_fixings=0, failed=0,
             fixings=0, seconds=0.0, cut_rounds=0, cuts=0,
-            gmi_cuts=0, compactions=0,
+            gmi_cuts=0, compactions=0, strong_pivots=0, strong_skipped=0,
+            conflict_seconds=0.0, conflict_off=0, native_seconds=0.0,
         )
+        # Outside the GIL and in all: this tree's own, which size the pool.
+        own = ("threads", "seconds", "native_seconds")
+        if before is not None:
+            stats.update({k: v for k, v in before.items() if k in stats and k not in own})
+        self.lean_node_lp_seconds = 0.0
+        self.lean_in_native = {}
         pc_sum, pc_count = self.exact_pc_sum, self.exact_pc_count
         # Pre-build CSR view of the bound propagator so workers can call
         # incremental Rust ``propagate_changed`` concurrently without locking.
@@ -28662,7 +29052,7 @@ class _BranchAndBound:
         # Tree cuts (``lean_cuts``): max active cut rows over the root's.
         # Idle cuts age out and compact so cuts keep recycling instead of
         # hitting a permanent ceiling.
-        root_rows = len(self.cut_list)
+        root_rows = len(self.cut_list) if carried is None else carried["root_cuts"]
         if self.tree_cut_rows is None:
             cut_rows = max(_TREE_CUT_MIN_ROWS, 2 * self.max_tree_cuts_per_round, root_rows)
         else:
@@ -28843,7 +29233,7 @@ class _BranchAndBound:
 
         started = time.time()
         self.tree_clock = (started, self.strong_branch_seconds)
-        pool = []
+        pool, born = [], []  # the workers, and when each started
 
         def grow(count):
             while len(pool) < count:
@@ -28851,6 +29241,7 @@ class _BranchAndBound:
                     target=worker, name=f"jaddle-lean-{len(pool)}", daemon=True
                 )
                 pool.append(thread)
+                born.append(time.time())
                 thread.start()
             stats["threads"] = len(pool)
 
@@ -28876,9 +29267,9 @@ class _BranchAndBound:
             )
             cut_thread.start()
 
-        sized = not auto
+        sized_at = None  # the pool's last sizing (``lean_threads="auto"``)
         emptied = False
-        checked, checked_at = None, 0.0
+        checked, checked_at, scan_seconds = None, 0.0, 0.0
         try:
             while not stop.is_set():
                 with lock:
@@ -28891,20 +29282,34 @@ class _BranchAndBound:
                     self.feed_submip()
                     self.tree_parked()  # the workers' ``take`` reads ``parked``
                     now = time.time()
-                    if (
-                        not sized
-                        and stats["nodes"] >= _LEAN_PROBE_NODES
-                        and now - started >= _LEAN_PROBE_SECONDS
+                    # Nodes can take seconds each (rococoB10-011000: 38 in
+                    # 20 s), so time alone sizes the pool too.
+                    if auto and len(pool) < _LEAN_MAX_THREADS and (
+                        now - sized_at >= _LEAN_RESIZE_SECONDS
+                        if sized_at is not None
+                        else now - started >= _LEAN_PROBE_SECONDS
+                        or (
+                            stats["nodes"] >= _LEAN_PROBE_NODES
+                            and now - started >= _LEAN_PROBE_MIN_SECONDS
+                        )
                     ):
-                        sized = True
-                        grow(self.lean_thread_target(now - started))
-                    # The global bound scans every open node: four times a
-                    # second, and at once for a new incumbent.
+                        sized_at = now
+                        busy = sum(now - since for since in born)
+                        grow(self.lean_thread_target(busy))
+                    # The global bound scans every open node, holding the
+                    # lock: four times a second, less often once a scan is
+                    # slow (33 ms at 200,000 open nodes: a sixth of the tree's
+                    # time on 50v-10), and at once for a new incumbent.
                     due = self.incumbent is not None and (
-                        self.incumbent[0] != checked or now - checked_at >= 0.25
+                        self.incumbent[0] != checked
+                        or now - checked_at >= max(0.25, 20.0 * scan_seconds)
                     )
+                    closed = False
                     if due:
                         checked, checked_at = self.incumbent[0], now
+                        scan_started = time.perf_counter()
+                        closed = self.global_bound() >= self.cutoff()
+                        scan_seconds = time.perf_counter() - scan_started
                     if self.levels_settled():
                         stop.set()
                     elif self.out_of_time():
@@ -28913,7 +29318,7 @@ class _BranchAndBound:
                     elif self.max_nodes is not None and self.nodes >= self.max_nodes:
                         status = "node_limit"
                         stop.set()
-                    elif due and self.global_bound() >= self.cutoff():
+                    elif closed:
                         stop.set()
                     elif not self.tighten_root():
                         self.close_all()
@@ -28946,6 +29351,9 @@ class _BranchAndBound:
             stats["seconds"] = time.time() - started
             self.tree_seconds += stats["seconds"]
             self.tree_clock = None
+            if before is not None:
+                stats["seconds"] += before["seconds"]
+                stats["native_seconds"] += before["native_seconds"]
         if state["error"] is not None:
             raise state["error"]
         if status == "optimal" and state["node_limit"]:
@@ -29268,29 +29676,24 @@ class _BranchAndBound:
             strong_iters = min(int(self.lean_iteration_cap()), 100)
             strong_look = int(self.exact_strong_lookahead or 0)
             want_cuts = self.lean_cut_points is not None
+            strong_used, node_pivots = stats["strong_pivots"], stats["pivots"]
+            # The conflict pool pays its way or rests (``lean_conflict_budget``).
+            conflict_budget, conflict_rows, conflict_ids = 0.0, None, []
+            conflict_cutoff = float("inf")
             if self.conflicts is not None:
-                self.conflicts.set_cutoff(self.proof_cutoff())
-                cprop, cver = self.conflicts.propagator_snapshot()
-            else:
-                cprop, cver = None, 0
-
-        # Lock-free conflict propagation on freshly popped nodes from the heap.
-        if cprop is not None and not hot_start:
-            clo, cup, cinf = cprop(lower, upper, max_passes=2)
-            if cinf:
-                with lock:
-                    stats["leaves"] += 1
-                    stats["conflict_pruned"] += 1
-                    stats["infeasible"] += 1
-                    self.conflict_pruned += 1
-                    if self.conflicts is not None and self.conflicts.version == cver:
-                        self.conflicts._credit(lower, upper)
-                    self.bump_conflict(lower, upper)
-                    floor = max(node.bound, self.cutoff_bound())
-                    self.close(floor, True, max(node.proven, floor))
-                return None
-            if np.any((clo > lower) | (cup < upper)):
-                lower, upper = clo, cup
+                conflict_budget = self.lean_conflict_budget()
+                if conflict_budget > 0.0:
+                    conflict_cutoff = float(self.proof_cutoff())
+                    held = self.conflicts.native_rows()
+                    if held is not None:
+                        conflict_rows, conflict_ids = held
+                else:
+                    stats["conflict_off"] += 1
+            learning = conflict_budget > 0.0
+            # Its siblings only reach the queue when the call returns: a
+            # short one while other workers wait for nodes.
+            if stats["threads"] > 1 and len(self.open) < stats["threads"]:
+                batch_steps = min(batch_steps, 2)
 
         left = self.seconds_left()
         node_limit = self.lean_node_seconds * 4.0**node.lean_timeouts
@@ -29316,6 +29719,8 @@ class _BranchAndBound:
             if bpval is not None:
                 branch_arg = (int(bv), bool(bd), float(bdist), float(bpval))
 
+        native_started = time.perf_counter()
+        self.lean_in_native[id(session)] = native_started
         res = session.run_plunge(
             lower,
             upper,
@@ -29357,67 +29762,54 @@ class _BranchAndBound:
             bool(self.exact_strong_cutoff),
             int(plunge_mode),
             self.propagator is not None,
-            self.conflicts is not None,
+            learning,
             bool(want_cuts),
             int(gmi_nnz_cap),
             int(gmi_max_cuts),
             float(_CUT_POOL_MIN_EFFICACY),
             float(max(node_limit, 1e-3)),
             float(max(total_limit, 1e-3)),
+            conflict_rows,
+            conflict_cutoff,
+            float(conflict_budget),
+            float(node_pivots),
+            float(strong_used),
+            float(_LEAN_STRONG_SHARE),
+            float(_LEAN_STRONG_FREE_PIVOTS),
         )
+        self.lean_in_native.pop(id(session), None)
+        native_seconds = time.perf_counter() - native_started
 
         if res["lps"] > 0 and res["fallback"] is None:
             worker_state["has_basis"] = True
         elif res["nodes"] > 0:
             worker_state["has_basis"] = True
 
-        # Filter siblings through lock-free conflict propagation before locking.
         raw_sibs = res["siblings"]
-        kept_sibs = []
-        sib_conflict_pruned = 0
-        sib_conflict_bounds = []
-        conflict_used_boxes = []
-        for sib in raw_sibs:
-            slo, sup = sib[0], sib[1]
-            if cprop is not None:
-                clo, cup, cinf = cprop(slo, sup, max_passes=2)
-                if cinf:
-                    sib_conflict_pruned += 1
-                    sib_conflict_bounds.append((sib[2], sib[3]))
-                    conflict_used_boxes.append((slo, sup))
-                    continue
-                if np.any((clo > slo) | (cup < sup)):
-                    conflict_used_boxes.append((slo, sup))
-                    sib = (clo, cup, *sib[2:])
-            kept_sibs.append(sib)
-
         fb = res["fallback"]
         cont = res["continuation"]
 
         with lock:
             self.nodes += res["nodes"]
             stats["nodes"] += res["nodes"]
-            stats["leaves"] += res["leaves"] + sib_conflict_pruned
+            stats["leaves"] += res["leaves"]
             stats["plunges"] += res["plunges"]
             stats["lps"] += res["lps"]
             stats["lp_seconds"] += res["lp_seconds"]
             stats["pivots"] += res["pivots"]
             stats["strong_lps"] += res["strong_lps"]
             stats["strong_seconds"] += res["strong_seconds"]
-            stats["infeasible"] += res["infeasible"] + sib_conflict_pruned
+            stats["native_seconds"] += native_seconds
+            stats["strong_pivots"] += res["strong_pivots"]
+            stats["strong_skipped"] += res["strong_skipped"]
+            stats["infeasible"] += res["infeasible"]
             stats["prop_infeasible"] += res["prop_infeasible"]
-            stats["conflict_pruned"] += sib_conflict_pruned
+            stats["conflict_pruned"] += res["conflict_pruned"]
+            stats["conflict_seconds"] += res["conflict_seconds"]
+            self.conflict_pruned += res["conflict_pruned"]
+            self.conflict_tightenings += res["conflict_tightened"]
             stats["rc_fixings"] += res["rc_fixings"]
             stats["fixings"] += res["fixings"]
-
-            if sib_conflict_pruned:
-                self.conflict_pruned += sib_conflict_pruned
-                cb_floor = self.cutoff_bound()
-                for sbnd, sprov in sib_conflict_bounds:
-                    self.close(max(sbnd, cb_floor), True, max(sprov, cb_floor))
-            if conflict_used_boxes and self.conflicts is not None and self.conflicts.version == cver:
-                for blo, bup in conflict_used_boxes:
-                    self.conflicts._credit(blo, bup)
 
             for side, var, gain in res["pc_obs"]:
                 pc_sum[side, var] += gain
@@ -29451,7 +29843,9 @@ class _BranchAndBound:
             if res["last_x"] is not None:
                 self.recent_points.append(res["last_x"])
 
-            if self.conflicts is not None:
+            if self.conflicts is not None and learning:
+                learn_started = time.perf_counter()
+                self.conflicts.mark_used([conflict_ids[i] for i in res["conflict_acted"]])
                 for flo, fup, fc, fr in res["farkas_proofs"]:
                     self.learn((fc, fr), flo, fup, kind="farkas")
                 for olo, oup, oc, orr in res["obj_proofs"]:
@@ -29460,6 +29854,7 @@ class _BranchAndBound:
                     self.learn_nogood(nlo, nup)
                 for clo, cup in res["conflict_boxes"]:
                     self.bump_conflict(clo, cup)
+                stats["conflict_seconds"] += time.perf_counter() - learn_started
 
             if self.lean_cut_points is not None:
                 pts = self.lean_cut_points
@@ -29495,7 +29890,7 @@ class _BranchAndBound:
             # The batch started from the bound ``node`` had then: a claim that
             # raised it since (``raise_node``) holds for its children too.
             claimed, claimed_proven = node.bound, node.proven
-            for slo, sup, sbnd, sprov, sest, sdepth, sbranch, sbasis in kept_sibs:
+            for slo, sup, sbnd, sprov, sest, sdepth, sbranch, sbasis in raw_sibs:
                 sbnd, sprov = max(sbnd, claimed), max(sprov, claimed_proven)
                 if sbnd >= cur_cutoff:
                     self.close(sbnd, True, sprov)
@@ -29645,6 +30040,7 @@ class _BranchAndBound:
                 with lock:
                     stats["lps"] += 1
                     stats["lp_seconds"] += seconds
+                    self.lean_node_lp_seconds += seconds
                     stats["pivots"] += int(npivs)
             if nst == "optimal":
                 worker_state["has_basis"] = True
@@ -29712,6 +30108,7 @@ class _BranchAndBound:
                 with lock:
                     stats["lps"] += 1
                     stats["lp_seconds"] += seconds
+                    self.lean_node_lp_seconds += seconds
                     stats["pivots"] += highs.getInfo().simplex_iteration_count
                 if hstatus in (MS.kOptimal, MS.kInfeasible) or self.out_of_time():
                     break
@@ -29852,7 +30249,7 @@ class _BranchAndBound:
                     self.lean_cut_due.set()
             request = (
                 self.is_int, self.int_tol, pc_sum, pc_count,
-                self.exact_strong_candidates, self.lean_iteration_cap(),
+                self.lean_strong_candidates(), self.lean_iteration_cap(),
                 self.reliability_threshold,
             )
             objective_bound = cutoff if self.exact_strong_cutoff else None
@@ -29999,6 +30396,11 @@ class _BranchAndBound:
             bound = max(bound, node.bound)  # a claim may have raised it since
             stats["strong_lps"] += len(sides)
             stats["strong_seconds"] += strong_seconds
+            self.lean_node_lp_seconds += strong_seconds
+            # About a node LP's pivots a side: these solves do not say.
+            stats["strong_pivots"] += int(
+                len(sides) * stats["pivots"] / max(1, stats["lps"])
+            )
             for side, var, gain in observations:
                 pc_sum[side, var] += gain
                 pc_count[side, var] += 1
@@ -30469,6 +30871,7 @@ def solve(
     cut_round_lp="jaddle",
     root_lp="jaddle",
     tree="jaddle",
+    tree_race_seconds=30.0,
     lean_threads="auto",
     lean_cuts=False,
     primal_target=None,
@@ -30939,21 +31342,40 @@ def solve(
     * **Lean tree** (``tree``; default ``"jaddle"``, the tree described
       here). With ``tree="lean"`` the root is unchanged (propagation,
       probing, the root LP, cut rounds, root heuristics), and the tree is
-      a best-bound search whose every node LP is HiGHS's dual simplex over
-      the searched rows with the root's cuts, warm from the parent's basis
-      (or its strong side's): no device batches, exact lane, crossovers,
-      tree cuts, conflicts or restarts. Nodes are bounded by their duals
-      (rigorous, as the exact lane's), branched by reliability branching
-      on HiGHS (``exact_strong_candidates``, ``reliability_threshold``,
-      ``exact_strong_iterations``), and a strong side at the cutoff fixes
-      its variable. The sub-MIP lane, objective levels and background
-      heuristics run as in the default tree. ``lean_threads`` (default
-      ``"auto"``: one thread for the first nodes, then one more per node's
-      Python a node's HiGHS time, at most 8) share the queue; highspy
-      releases the GIL in its solves, but the Python between them does
-      not, so small LPs gain little from threads. For small MIPs, whose
-      device LPs cost far more than HiGHS's: on pk1 (45 rows) the lean tree
-      ran about 2,000 nodes a second against about 160.
+      a best-bound search on the CPU whose every node LP is the native dual
+      simplex's (HiGHS's when it fails) over the searched rows with the
+      root's cuts, warm from the parent's basis (or its strong side's): no
+      device batches, exact lane, crossovers or restarts. Nodes are bounded
+      by their duals (rigorous, as the exact lane's), propagated, and
+      branched by reliability branching (``exact_strong_candidates``,
+      ``reliability_threshold``, ``exact_strong_iterations``) until strong
+      branching has used half as many pivots as the node LPs (plus 100,000),
+      then by pseudocosts; a strong side at the cutoff fixes its variable.
+      ``conflicts`` are learned and propagated for a tenth of the LP time,
+      and for more only while they prune nodes. The sub-MIP lane, objective
+      levels and background heuristics run as in the default tree.
+      ``lean_threads`` (default ``"auto"``: one thread for the first nodes,
+      then more by the share of the time spent outside the GIL, at most 8)
+      share the queue. For MIPs whose device LPs cost far more than a few
+      simplex pivots: on gen-ip054 it ran about 18,000 nodes a second
+      against 42.
+    * **Automatic tree** (``tree="auto"``). The lean and the default tree
+      run together from the same root, sharing incumbents, and after
+      ``tree_race_seconds`` (default 30) only the one with the better proven
+      bound goes on (on a tie, the one with more nodes). If the lean tree
+      wins, its open nodes, conflicts and branching history replace the
+      default tree's, so checkpoints and queues go on as with
+      ``tree="lean"``; either way the better bound is kept. ``inf`` runs
+      both to the end. Until then, the reported bound is the better of the
+      two, restarts wait, and ``max_nodes`` counts both trees' nodes, as
+      ``result["nodes"]`` does. Options that only the default tree has
+      (``exact_nodes``, ``feed_lean``, ``node_policy``, ``lagrange_bound``,
+      dives, node crossovers and refinement) run it alone.
+      ``result["tree_choice"]`` has the ``tree`` that went on and the
+      ``reason``, and after a race its ``seconds`` and each tree's bound and
+      nodes then (``lean_bound``, ``device_bound``, ``lean_nodes``,
+      ``device_nodes``).
+    * **The lean tree's result and cuts.**
       ``result["lean_tree"]`` gives its threads, nodes, LPs, pivots,
       strong-branching LPs and times. ``lean_cuts`` (default ``False``)
       adds tree cuts to it (with ``tree_cuts`` on): every
@@ -32345,6 +32767,7 @@ def solve(
         cut_round_lp=cut_round_lp,
         root_lp=root_lp,
         tree=tree,
+        tree_race_seconds=tree_race_seconds,
         lean_threads=lean_threads,
         lean_cuts=lean_cuts,
         primal_target=primal_target,

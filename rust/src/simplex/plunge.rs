@@ -37,7 +37,121 @@ fn round_bound(bound: f64, step: f64) -> f64 {
     step * (q - 1e-6 - 1e-9 * q.abs()).ceil()
 }
 
-/// Reusable lazy-activity incremental bound propagator over `TreeLp`.
+/// Rows `a_i x <= ub_i` (the first `n_eq` are equalities) in both orders:
+/// what `PropEngine` propagates.
+#[derive(Clone, Copy)]
+pub struct RowsView<'a> {
+    pub m: usize,
+    pub n_eq: usize,
+    pub ub: &'a [f64],
+    pub csr_ptr: &'a [usize],
+    pub csr_idx: &'a [u32],
+    pub csr_val: &'a [f64],
+    pub csc_ptr: &'a [usize],
+    pub csc_idx: &'a [u32],
+    pub csc_val: &'a [f64],
+}
+
+impl<'a> RowsView<'a> {
+    pub fn of_lp(lp: &'a TreeLp) -> Self {
+        RowsView {
+            m: lp.m,
+            n_eq: lp.n_eq,
+            ub: &lp.b,
+            csr_ptr: &lp.csr_ptr,
+            csr_idx: &lp.csr_idx,
+            csr_val: &lp.csr_val,
+            csc_ptr: &lp.csc_ptr,
+            csc_idx: &lp.csc_idx,
+            csc_val: &lp.csc_val,
+        }
+    }
+}
+
+/// The conflict pool's rows `coef x <= offset (+ cutoff if objective)`
+/// (`ConflictPool`), immutable and shared by the worker threads.
+pub struct ConflictRows {
+    pub n: usize,
+    pub offset: Vec<f64>,
+    pub objective: Vec<bool>,
+    csr_ptr: Vec<usize>,
+    csr_idx: Vec<u32>,
+    csr_val: Vec<f64>,
+    csc_ptr: Vec<usize>,
+    csc_idx: Vec<u32>,
+    csc_val: Vec<f64>,
+}
+
+impl ConflictRows {
+    /// From CSR; `None` when the arrays do not fit together.
+    pub fn new(
+        n: usize,
+        csr_ptr: Vec<usize>,
+        csr_idx: Vec<u32>,
+        csr_val: Vec<f64>,
+        offset: Vec<f64>,
+        objective: Vec<bool>,
+    ) -> Option<Self> {
+        let m = offset.len();
+        let nnz = csr_val.len();
+        if csr_ptr.len() != m + 1
+            || csr_ptr[0] != 0
+            || csr_ptr[m] != nnz
+            || csr_ptr.windows(2).any(|w| w[0] > w[1])
+            || csr_idx.len() != nnz
+            || objective.len() != m
+            || csr_idx.iter().any(|&j| j as usize >= n)
+        {
+            return None;
+        }
+        let mut csc_ptr = vec![0usize; n + 1];
+        for &j in &csr_idx {
+            csc_ptr[j as usize + 1] += 1;
+        }
+        for j in 0..n {
+            csc_ptr[j + 1] += csc_ptr[j];
+        }
+        let mut next = csc_ptr.clone();
+        let mut csc_idx = vec![0u32; nnz];
+        let mut csc_val = vec![0.0; nnz];
+        for i in 0..m {
+            for k in csr_ptr[i]..csr_ptr[i + 1] {
+                let slot = &mut next[csr_idx[k] as usize];
+                csc_idx[*slot] = i as u32;
+                csc_val[*slot] = csr_val[k];
+                *slot += 1;
+            }
+        }
+        Some(ConflictRows {
+            n, offset, objective, csr_ptr, csr_idx, csr_val, csc_ptr, csc_idx, csc_val,
+        })
+    }
+
+    /// The right-hand sides under `cutoff`.
+    pub fn upper(&self, cutoff: f64) -> Vec<f64> {
+        self.offset
+            .iter()
+            .zip(&self.objective)
+            .map(|(&o, &obj)| if obj { o + cutoff } else { o })
+            .collect()
+    }
+
+    pub fn view<'a>(&'a self, ub: &'a [f64]) -> RowsView<'a> {
+        RowsView {
+            m: self.offset.len(),
+            n_eq: 0,
+            ub,
+            csr_ptr: &self.csr_ptr,
+            csr_idx: &self.csr_idx,
+            csr_val: &self.csr_val,
+            csc_ptr: &self.csc_ptr,
+            csc_idx: &self.csc_idx,
+            csc_val: &self.csc_val,
+        }
+    }
+}
+
+/// Reusable lazy-activity incremental bound propagator over a `RowsView`.
 /// Only computes row activities for rows actually touched by changed variables
 /// (timestamp-guarded), avoiding full O(nnz) scans on sparse branchings.
 pub struct PropEngine {
@@ -50,6 +164,10 @@ pub struct PropEngine {
     queued: Vec<u32>,
     q_stamp: u32,
     ring: Vec<usize>,
+    /// The columns the last call tightened and the rows that did it (or
+    /// closed the box), in order, with repeats.
+    pub moved: Vec<usize>,
+    pub acted: Vec<usize>,
 }
 
 impl PropEngine {
@@ -64,6 +182,8 @@ impl PropEngine {
             queued: vec![0; m],
             q_stamp: 1,
             ring: vec![0; m.max(1)],
+            moved: Vec::new(),
+            acted: Vec::new(),
         }
     }
 
@@ -84,7 +204,7 @@ impl PropEngine {
     }
 
     #[inline]
-    fn compute_row_act(&mut self, lp: &TreeLp, i: usize, lower: &[f64], upper: &[f64]) {
+    fn compute_row_act(&mut self, lp: &RowsView<'_>, i: usize, lower: &[f64], upper: &[f64]) {
         let mut mn = 0.0_f64;
         let mut mx = 0.0_f64;
         let mut nmn = 0i32;
@@ -123,8 +243,28 @@ impl PropEngine {
         changed: &[usize],
         tol: f64,
     ) -> bool {
+        self.propagate_rows(&RowsView::of_lp(lp), is_int, lower, upper, changed, false, 20, tol)
+    }
+
+    /// `propagate_changed` over any rows; `all_rows` starts from every row
+    /// instead of those of the `changed` columns. Stops after about
+    /// `passes` visits of every nonzero.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propagate_rows(
+        &mut self,
+        lp: &RowsView<'_>,
+        is_int: &[bool],
+        lower: &mut [f64],
+        upper: &mut [f64],
+        changed: &[usize],
+        all_rows: bool,
+        passes: usize,
+        tol: f64,
+    ) -> bool {
+        self.moved.clear();
+        self.acted.clear();
         let m = lp.m;
-        if m == 0 || changed.is_empty() {
+        if m == 0 || (changed.is_empty() && !all_rows) {
             for &j in changed {
                 if lower[j] > upper[j] + tol * (1.0 + upper[j].abs()) {
                     return true;
@@ -158,6 +298,13 @@ impl PropEngine {
         let mut head = 0usize;
         let mut tail = 0usize;
         let rlen = self.ring.len();
+        if all_rows {
+            for i in 0..m {
+                self.queued[i] = self.q_stamp;
+                self.ring[i] = i;
+            }
+            tail = m;
+        }
         for &j in changed {
             for k in lp.csc_ptr[j]..lp.csc_ptr[j + 1] {
                 let i = lp.csc_idx[k] as usize;
@@ -169,7 +316,7 @@ impl PropEngine {
             }
         }
 
-        let max_work = (20 * lp.csc_val.len()).max(1024);
+        let max_work = (passes * lp.csc_val.len()).max(1024);
         let mut work = 0usize;
 
         while head < tail && work < max_work {
@@ -181,9 +328,10 @@ impl PropEngine {
                 self.compute_row_act(lp, i, lower, upper);
             }
 
-            let ru = lp.b[i];
+            let ru = lp.ub[i];
             let rl = if i < lp.n_eq { ru } else { -INF };
             if self.n_min_inf[i] == 0 && self.min_act[i] > ru + tol * (1.0 + ru.abs()) {
+                self.acted.push(i);
                 return true;
             }
             if self.n_max_inf[i] == 0 && self.max_act[i] < rl - tol * (1.0 + rl.abs()) {
@@ -245,6 +393,8 @@ impl PropEngine {
                 if new_lo == lo && new_up == up {
                     continue;
                 }
+                self.acted.push(i);
+                self.moved.push(j);
                 if new_lo > new_up {
                     if is_int[j] || new_lo > new_up + tol * (1.0 + new_up.abs()) {
                         lower[j] = new_lo;
@@ -298,6 +448,67 @@ impl PropEngine {
     }
 }
 
+/// Conflict propagation inside one plunge, within a budget of seconds.
+struct ConflictRun<'a> {
+    rows: &'a ConflictRows,
+    ub: Vec<f64>,
+    engine: &'a mut PropEngine,
+    budget: f64,
+}
+
+impl ConflictRun<'_> {
+    /// Propagates the conflict rows over a box: every row, or those of the
+    /// `changed` columns. What they tighten goes on through the LP's rows
+    /// once. Returns whether the box holds no solution below the cutoff.
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        &mut self,
+        prop: &mut PropEngine,
+        lp: &TreeLp,
+        cfg: &PlungeConfig<'_>,
+        lower: &mut [f64],
+        upper: &mut [f64],
+        changed: Option<&[usize]>,
+        out: &mut PlungeOutput,
+    ) -> bool {
+        if out.conflict_seconds >= self.budget {
+            return false;
+        }
+        let t0 = Instant::now();
+        let mut closed = self.engine.propagate_rows(
+            &self.rows.view(&self.ub),
+            cfg.is_int,
+            lower,
+            upper,
+            changed.unwrap_or(&[]),
+            changed.is_none(),
+            2,
+            cfg.prop_tol,
+        );
+        out.conflict_acted.extend_from_slice(&self.engine.acted);
+        out.conflict_tightened += self.engine.moved.len();
+        if !closed && cfg.do_propagate && !self.engine.moved.is_empty() {
+            closed =
+                prop.propagate_changed(lp, cfg.is_int, lower, upper, &self.engine.moved, cfg.prop_tol);
+        }
+        out.conflict_pruned += closed as usize;
+        out.conflict_seconds += t0.elapsed().as_secs_f64();
+        closed
+    }
+}
+
+/// The candidates to strong-branch once `used` of `quota` pivots are spent:
+/// all of them up to half of it, then falling to 2, and none past it.
+pub fn strong_allowance(candidates: usize, used: f64, quota: f64) -> usize {
+    let fill = if quota > 0.0 { used / quota } else { INF };
+    if fill >= 1.0 {
+        return 0;
+    }
+    let low = candidates.min(2) as f64;
+    let cut = ((fill - 0.5) * 2.0).max(0.0);
+    (candidates as f64 - cut * (candidates as f64 - low)).round() as usize
+}
+
 pub type BranchInfo = (usize, bool, f64, f64); // (var, down, distance, parent_value)
 
 pub struct PlungeChild {
@@ -333,6 +544,14 @@ pub struct PlungeOutput {
     pub pivots: usize,
     pub strong_lps: usize,
     pub strong_seconds: f64,
+    pub strong_pivots: usize,
+    /// Nodes with unreliable candidates and no budget to strong-branch them.
+    pub strong_skipped: usize,
+    pub conflict_pruned: usize,
+    pub conflict_tightened: usize,
+    pub conflict_seconds: f64,
+    /// The conflict rows that tightened or closed a box, with repeats.
+    pub conflict_acted: Vec<usize>,
     pub infeasible: usize,
     pub prop_infeasible: usize,
     pub rc_fixings: usize,
@@ -398,6 +617,19 @@ pub struct PlungeConfig<'a> {
     pub gmi_min_eff: f64,
     pub node_seconds: f64,
     pub total_seconds: f64,
+
+    /// The conflict pool, the cutoff its objective rows use, and the
+    /// seconds this call may spend on it.
+    pub conflicts: Option<&'a ConflictRows>,
+    pub conflict_cutoff: f64,
+    pub conflict_budget: f64,
+    /// Strong branching's budget (`strong_allowance`): the search's pivots
+    /// so far in node LPs and in strong branching, and the quota
+    /// `strong_share * node pivots + strong_free`.
+    pub node_pivots: f64,
+    pub strong_pivots: f64,
+    pub strong_share: f64,
+    pub strong_free: f64,
 }
 
 fn mapped_scores(vals: &[f64], out: &mut [f64]) {
@@ -424,6 +656,7 @@ fn mapped_scores(vals: &[f64], out: &mut [f64]) {
 pub fn run_plunge(
     solver: &mut SimplexSolver,
     prop: &mut PropEngine,
+    conflict_prop: &mut PropEngine,
     init_lower: &[f64],
     init_upper: &[f64],
     init_bound: f64,
@@ -452,6 +685,12 @@ pub fn run_plunge(
         pivots: 0,
         strong_lps: 0,
         strong_seconds: 0.0,
+        strong_pivots: 0,
+        strong_skipped: 0,
+        conflict_pruned: 0,
+        conflict_tightened: 0,
+        conflict_seconds: 0.0,
+        conflict_acted: Vec::new(),
         infeasible: 0,
         prop_infeasible: 0,
         rc_fixings: 0,
@@ -479,6 +718,12 @@ pub fn run_plunge(
     let mut pc_sum_u = cfg.pc_sum_up.to_vec();
     let mut pc_cnt_d = cfg.pc_cnt_down.to_vec();
     let mut pc_cnt_u = cfg.pc_cnt_up.to_vec();
+    let mut conflicts = cfg.conflicts.map(|rows| ConflictRun {
+        rows,
+        ub: rows.upper(cfg.conflict_cutoff),
+        engine: conflict_prop,
+        budget: cfg.conflict_budget,
+    });
 
     let mut cur_lo = init_lower.to_vec();
     let mut cur_up = init_upper.to_vec();
@@ -497,6 +742,20 @@ pub fn run_plunge(
     let mut active_cut_seen = vec![false; m.saturating_sub(n_eq + cfg.base_ineq)];
 
     let max_steps = cfg.max_steps.max(1);
+
+    // A node from the queue meets the conflicts learned since it was made.
+    if let (Some(run), false) = (conflicts.as_mut(), init_hot || init_bound >= cfg.cutoff) {
+        if run.apply(prop, &solver.lp, cfg, &mut cur_lo, &mut cur_up, None, &mut out) {
+            out.leaves += 1;
+            out.infeasible += 1;
+            let floor = cur_bound.max(cfg.cutoff_bound);
+            out.closed_leaves.push((floor, true, cur_proven.max(floor)));
+            if cfg.do_conflicts {
+                out.conflict_boxes.push((init_lower.to_vec(), init_upper.to_vec()));
+            }
+            return out;
+        }
+    }
 
     for step in 0..max_steps {
         if cur_bound >= cfg.cutoff {
@@ -782,11 +1041,19 @@ pub fn run_plunge(
         let mut sb_up: Vec<Option<(f64, Option<(f64, bool)>, Option<CompactBasis>, Option<Vec<f64>>, Option<Vec<f64>>)>> =
             vec![None; nf];
 
-        if cfg.strong_candidates > 0 && !unreliable.is_empty() {
+        let strong_candidates = strong_allowance(
+            cfg.strong_candidates,
+            cfg.strong_pivots + out.strong_pivots as f64,
+            cfg.strong_share * (cfg.node_pivots + out.pivots as f64) + cfg.strong_free,
+        );
+        if cfg.strong_candidates > 0 && strong_candidates == 0 && !unreliable.is_empty() {
+            out.strong_skipped += 1;
+        }
+        if strong_candidates > 0 && !unreliable.is_empty() {
             unreliable.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             let chosen: Vec<usize> = unreliable
                 .iter()
-                .take(cfg.strong_candidates)
+                .take(strong_candidates)
                 .map(|&(_, j)| j)
                 .collect();
 
@@ -803,7 +1070,7 @@ pub fn run_plunge(
                 None
             };
 
-            if let Ok((sides, _sb_pivs)) = tree::strong_branch(
+            if let Ok((sides, sb_pivots)) = tree::strong_branch(
                 solver,
                 None,
                 &cur_lo,
@@ -822,6 +1089,7 @@ pub fn run_plunge(
             ) {
                 out.strong_lps += sides.len();
                 out.strong_seconds += sb_t0.elapsed().as_secs_f64();
+                out.strong_pivots += sb_pivots;
 
                 for s in sides {
                     let fi = match frac_vars.iter().position(|&v| v == s.var) {
@@ -1162,7 +1430,30 @@ pub fn run_plunge(
                         out.prop_nogoods.push((lo0.clone(), up0.clone()));
                         out.conflict_boxes.push((lo0, up0));
                     }
+                    // The box may have lost solutions at the cutoff or above
+                    // to reduced-cost fixing and conflicts.
+                    if cfg.cutoff_bound.is_finite() {
+                        let floor = child_bound.max(cfg.cutoff_bound);
+                        out.closed_leaves.push((floor, true, child_proven.max(floor)));
+                    }
                     continue;
+                }
+                if let Some(run) = conflicts.as_mut() {
+                    let mut changed = std::mem::take(&mut prop.moved);
+                    changed.push(var);
+                    let closed =
+                        run.apply(prop, &solver.lp, cfg, &mut lo, &mut up, Some(&changed), &mut out);
+                    if closed {
+                        out.infeasible += 1;
+                        out.leaves += 1;
+                        cut_counts[side_i] += 1;
+                        let floor = child_bound.max(cfg.cutoff_bound);
+                        out.closed_leaves.push((floor, true, child_proven.max(floor)));
+                        if cfg.do_conflicts {
+                            out.conflict_boxes.push((lo0, up0));
+                        }
+                        continue;
+                    }
                 }
                 let mut inf_n = 0u32;
                 for j in 0..n {
@@ -1246,4 +1537,21 @@ pub fn run_plunge(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strong_allowance;
+
+    #[test]
+    fn strong_allowance_falls_to_two_then_stops() {
+        assert_eq!(strong_allowance(8, 0.0, 100.0), 8);
+        assert_eq!(strong_allowance(8, 50.0, 100.0), 8);
+        assert_eq!(strong_allowance(8, 75.0, 100.0), 5);
+        assert_eq!(strong_allowance(8, 99.9, 100.0), 2);
+        assert_eq!(strong_allowance(8, 100.0, 100.0), 0);
+        assert_eq!(strong_allowance(1, 99.0, 100.0), 1);
+        assert_eq!(strong_allowance(8, 0.0, 0.0), 0);
+        assert_eq!(strong_allowance(8, 1e9, f64::INFINITY), 8);
+    }
 }

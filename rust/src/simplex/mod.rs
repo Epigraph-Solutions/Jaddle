@@ -17,7 +17,7 @@ use pyo3::types::PyDict;
 use crate::common::*;
 use dual::{CompactBasis, SimplexSolver};
 use matrix::TreeLp;
-use plunge::{PlungeChild, PlungeConfig, PropEngine};
+use plunge::{ConflictRows, PlungeChild, PlungeConfig, PropEngine};
 
 /// Immutable shared LP matrix (`Arc<TreeLp>`), safe to share across worker
 /// threads with zero matrix copies.
@@ -176,12 +176,79 @@ impl PyBasis {
     }
 }
 
+/// The conflict pool's rows for `run_plunge` (`ConflictPool.native_rows`),
+/// from CSR arrays: row `i` is `coef x <= offset[i]`, plus the cutoff where
+/// `objective[i]`. Immutable, and shared by the worker threads.
+#[pyclass(name = "ConflictRows", frozen)]
+pub struct PyConflictRows {
+    pub inner: Arc<ConflictRows>,
+}
+
+#[pymethods]
+impl PyConflictRows {
+    #[new]
+    fn new(
+        n: usize,
+        indptr: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        coef: &Bound<'_, PyAny>,
+        offset: &Bound<'_, PyAny>,
+        objective: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let (ptr, idx) = (ixs(indptr)?, ixs(indices)?);
+        let (ptr, idx) = (ptr.view(), idx.view());
+        let (coef, offset, objective) = (f64s(coef)?, f64s(offset)?, bools(objective)?);
+        ConflictRows::new(
+            n,
+            (0..ptr.len()).map(|k| ptr.at(k)).collect(),
+            (0..idx.len()).map(|k| idx.at(k) as u32).collect(),
+            slice(&coef).to_vec(),
+            slice(&offset).to_vec(),
+            slice(&objective).to_vec(),
+        )
+        .map(|rows| PyConflictRows { inner: Arc::new(rows) })
+        .ok_or_else(|| PyValueError::new_err("ConflictRows arrays do not fit together"))
+    }
+
+    /// `(lower, upper, infeasible, rows)`: the box tightened by the rows
+    /// (all of them, or those of the `changed` columns) and the rows that
+    /// did it.
+    #[pyo3(signature = (is_int, lower, upper, cutoff, changed=None, passes=2, tol=1e-6))]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn propagate<'py>(
+        &self,
+        py: Python<'py>,
+        is_int: &Bound<'py, PyAny>,
+        lower: &Bound<'py, PyAny>,
+        upper: &Bound<'py, PyAny>,
+        cutoff: f64,
+        changed: Option<Vec<usize>>,
+        passes: usize,
+        tol: f64,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>, bool, Vec<usize>)> {
+        let (lo, up, ii) = (f64s(lower)?, f64s(upper)?, bools(is_int)?);
+        let (mut lo, mut up) = (slice(&lo).to_vec(), slice(&up).to_vec());
+        let n = self.inner.n;
+        let changed_cols = changed.as_deref().unwrap_or(&[]);
+        if lo.len() != n || up.len() != n || slice(&ii).len() != n || changed_cols.iter().any(|&j| j >= n) {
+            return Err(PyValueError::new_err("ConflictRows.propagate dimension mismatch"));
+        }
+        let ub = self.inner.upper(cutoff);
+        let mut engine = PropEngine::new(ub.len());
+        let closed = engine.propagate_rows(
+            &self.inner.view(&ub), slice(&ii), &mut lo, &mut up, changed_cols, changed.is_none(), passes, tol,
+        );
+        Ok((out(py, lo), out(py, up), closed, engine.acted))
+    }
+}
+
 /// Per-worker dual simplex session holding a reusable LU factorization,
 /// PFI eta stack, DSE weights, and scratch buffers.
 #[pyclass(name = "SimplexSession")]
 pub struct PySimplexSession {
     solver: SimplexSolver,
     prop: PropEngine,
+    conflict_prop: PropEngine,
     last_strong_farkas: Vec<(usize, bool, f64, Vec<f64>)>,
 }
 
@@ -210,6 +277,7 @@ impl PySimplexSession {
         PySimplexSession {
             solver,
             prop: PropEngine::new(m),
+            conflict_prop: PropEngine::new(0),
             last_strong_farkas: Vec::new(),
         }
     }
@@ -602,7 +670,8 @@ impl PySimplexSession {
         gmi_max_cuts,
         gmi_min_eff,
         node_seconds,
-        total_seconds
+        total_seconds, conflicts, conflict_cutoff, conflict_budget,
+        node_pivots, strong_pivots, strong_share, strong_free,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn run_plunge<'py>(
@@ -655,7 +724,19 @@ impl PySimplexSession {
         gmi_min_eff: f64,
         node_seconds: f64,
         total_seconds: f64,
+        conflicts: Option<&PyConflictRows>,
+        conflict_cutoff: f64,
+        conflict_budget: f64,
+        node_pivots: f64,
+        strong_pivots: f64,
+        strong_share: f64,
+        strong_free: f64,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let conflict_rows = conflicts.map(|c| Arc::clone(&c.inner));
+        let n = self.solver.lp.n;
+        if conflict_rows.as_ref().is_some_and(|c| c.n != n) {
+            return Err(PyValueError::new_err("run_plunge dimension mismatch"));
+        }
         let (lo, up, ii, rlo, rup) = (
             f64s(lower)?,
             f64s(upper)?,
@@ -733,10 +814,18 @@ impl PySimplexSession {
                 gmi_min_eff,
                 node_seconds,
                 total_seconds,
+                conflicts: conflict_rows.as_deref(),
+                conflict_cutoff,
+                conflict_budget,
+                node_pivots,
+                strong_pivots,
+                strong_share,
+                strong_free,
             };
             plunge::run_plunge(
                 &mut self.solver,
                 &mut self.prop,
+                &mut self.conflict_prop,
                 lo_s,
                 up_s,
                 bound,
@@ -776,6 +865,15 @@ impl PySimplexSession {
         d.set_item("pivots", res.pivots)?;
         d.set_item("strong_lps", res.strong_lps)?;
         d.set_item("strong_seconds", res.strong_seconds)?;
+        d.set_item("strong_pivots", res.strong_pivots)?;
+        d.set_item("strong_skipped", res.strong_skipped)?;
+        d.set_item("conflict_pruned", res.conflict_pruned)?;
+        d.set_item("conflict_tightened", res.conflict_tightened)?;
+        d.set_item("conflict_seconds", res.conflict_seconds)?;
+        let mut acted = res.conflict_acted;
+        acted.sort_unstable();
+        acted.dedup();
+        d.set_item("conflict_acted", acted)?;
         d.set_item("infeasible", res.infeasible)?;
         d.set_item("prop_infeasible", res.prop_infeasible)?;
         d.set_item("rc_fixings", res.rc_fixings)?;
@@ -952,6 +1050,7 @@ fn cutoff_probe<'py>(
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreeLp>()?;
     m.add_class::<PyBasis>()?;
+    m.add_class::<PyConflictRows>()?;
     m.add_class::<PySimplexSession>()?;
     m.add_function(wrap_pyfunction!(cutoff_probe, m)?)?;
     Ok(())

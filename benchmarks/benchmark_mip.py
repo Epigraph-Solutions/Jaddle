@@ -95,10 +95,16 @@ def parse_args():
         "--no-highs", action="store_true", help="skip the HiGHS comparison solve"
     )
     p.add_argument(
+        "--tree",
+        choices=("auto", "jaddle", "lean"),
+        default="jaddle",
+        help="jm.solve's tree (default: jaddle)",
+    )
+    p.add_argument(
         "--lean",
         action="store_true",
-        help='use tree="lean" and lean_cuts=True (default: tree="jaddle", '
-        "lean_cuts=False)",
+        help='tree="lean" and lean_cuts=True, with HiGHS for the root LP and '
+        "its cut rounds",
     )
     p.add_argument(
         "--feed-highs",
@@ -218,7 +224,7 @@ def run_jaddle(path, args, primal_target=None):
         cut_rounds=3,
         objective_cuts=True,
         batch_size=8,
-        tree="lean" if args.lean else "jaddle",
+        tree="lean" if args.lean else args.tree,
         lean_cuts=args.lean,
         symmetry=False,
         support_gate=False,
@@ -231,7 +237,6 @@ def run_jaddle(path, args, primal_target=None):
         parallel_rounding=False,
         jump_threads=1,
         cutoff_probing_threads=0,
-        lean_threads=1,
         highs_feed_options=dict(threads=8),
     )
     row.update(

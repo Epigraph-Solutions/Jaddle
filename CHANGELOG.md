@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Added
+
+- `tree="auto"` in `jm.solve`: runs the lean and the device tree together from
+  the same root, sharing incumbents, and after `tree_race_seconds` (default 30)
+  goes on with the one whose proven bound is better. `result["tree_choice"]`
+  says which one, why, and both bounds.
+- `benchmark_mip.py --tree {auto,jaddle,lean}`. Its lean runs no longer force
+  one thread.
+
+### Changed
+
+- The lean tree (`tree="lean"`) runs many more nodes a second:
+  - Conflicts are propagated inside the native plunges instead of from Python,
+    and conflict work is limited to a tenth of the LP time unless it prunes
+    nodes. On gen-ip054 it took nine tenths of the tree's time (40,138 nodes
+    in 40 s, now 662,762).
+  - Strong branching has a budget: half the node LPs' pivots plus 100,000
+    (SCIP's rule), then pseudocosts. On mcsched it took nine tenths of the LP
+    time.
+  - `lean_threads="auto"` sizes its threads after 200 nodes or 2 s, whichever
+    is first, and again as the tree goes on. It used to wait for both, so a
+    tree with slow nodes stayed on one thread. On mcsched, 113 nodes in 40 s
+    are now 9,987, and the bound 193,826 is 197,602.
+  - `result["lean_tree"]` has `strong_pivots`, `strong_skipped`,
+    `conflict_seconds`, `conflict_off` and `native_seconds`.
+
 ### Examples
 
 - `examples/cp/crowd/crowd_least_action.py`: a crowd moves through two gaps in a wall,
