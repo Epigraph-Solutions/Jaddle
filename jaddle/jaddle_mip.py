@@ -9767,7 +9767,10 @@ class _LeanFeed:
     pool and vice versa. Runs 100% on CPU (zero GPU / JAX usage).
 
     With ``shared_root`` it first waits for the main search's root LP
-    (``offer_root``) and starts from its crossover (``_cross_root``)."""
+    (``offer_root``) and starts from its crossover (``_cross_root``).
+
+    Before its tree it runs root cut rounds of its own on the MIP as given
+    (``root_cuts``, ``_root_cut_rounds``), as HiGHS and SCIP do."""
 
     name, source, mark = "Lean", "r", "n"
 
@@ -9793,6 +9796,13 @@ class _LeanFeed:
         self.auto_threads = self.start_from is not None and req_threads == "auto"
         self.lean_cuts = bool(opts.pop("lean_cuts", True))
         self.tree_cut_every = int(opts.pop("tree_cut_every", 100) or 0)
+        # Root cut rounds (``_root_cut_rounds``), unless the feed takes no
+        # cuts at all. A race's lean tree has the main root's.
+        root_cuts = opts.pop("root_cuts", None)
+        self.root_cuts = self.start_from is None and bool(
+            self.lean_cuts if root_cuts is None else root_cuts
+        )
+        self.root_cut_stats = None
         self.base_settings = dict(opts.pop("_base_settings", {}) or {})
         self.shared_root = bool(opts.pop("_shared_root", False))
         self.root_ready = threading.Event()
@@ -9930,6 +9940,26 @@ class _LeanFeed:
         )
         bound = side[0] if side is not None and side[1] else -np.inf
         return (basis if native is None else native), bound
+
+    def _root_cut_rounds(self, search, root, lower, upper):
+        """Root cut rounds on the feed's own exact root LP
+        (``exact_cut_loop``), from ``root``'s basis if it has one: the tight
+        cuts become rows of the tree's LPs, and ``root`` gets the rounds'
+        bound and last basis. Without a solved LP it is left as it was."""
+        search.active_bound, search.active_proven = root.bound, root.proven
+        final = search.exact_cut_loop(lower, upper, None, basis=root.lean_basis)
+        root.bound = max(root.bound, search.active_bound)
+        root.proven = max(root.proven, search.active_proven)
+        if final is not None:
+            root.lean_basis = final
+            root.lean_rows = self.mip.A.shape[0] + len(search.cut_list)
+        self.root_cut_stats = search.exact_cut_stats
+
+    def _on_root_bound(self, bound):
+        """The rounds' rigorous bound so far (``_root_cut_rounds``)."""
+        with self.lock:
+            if np.isfinite(bound) and bound > self.dual_bound:
+                self.dual_bound = float(bound)
 
     def poll(self):
         """Improving incumbents found by the lean tree since the last poll."""
@@ -10124,6 +10154,15 @@ class _LeanFeed:
                         if self.cancelled or search.out_of_time():
                             self.status = "Interrupted" if self.cancelled else "TimeLimit"
                             return
+                    if self.root_cuts:
+                        self._root_cut_rounds(search, root, lower, upper)
+                        rounds = self.root_cut_stats
+                        if log_fh is not None and rounds is not None:
+                            log_fh.write(
+                                f"Root cuts: {rounds['rounds']} rounds, "
+                                f"{len(search.cut_list)} of {rounds['cuts']} cuts kept, "
+                                f"{rounds['seconds']:.2f}s\n"
+                            )
                     if self.start_from is None:
                         search.push(root)
                     else:
@@ -10221,6 +10260,7 @@ class _LeanFeed:
             "status": self.status,
             "bound": self.mip.sign * (self.bound() + self.mip.offset),
             "shared_root": dict(self.root_stats) if self.shared_root else None,
+            "root_cuts": None if self.root_cut_stats is None else dict(self.root_cut_stats),
             "nodes": self.nodes,
             "leaves": self.leaves,
             "threads": self.threads,
@@ -11418,6 +11458,122 @@ def _shaped_like(solution, template):
         dual_eq=fit(solution.dual_eq, template.dual_eq),
         dual_ineq=fit(solution.dual_ineq, template.dual_ineq),
     )
+
+
+class _HighsCutLP:
+    """The LP of the root cut rounds (``exact_cut_loop``) in one HiGHS model:
+    ``mip``'s rows over a box, then the cuts as rows."""
+
+    name = "highs"
+
+    def __init__(self, mip, is_int, lower, upper, basis=None):
+        n = mip.num_variables
+        self.mip, self.base_rows = mip, mip.A.shape[0]
+        self.highs = _highs_rows(mip)
+        self.highs.changeColsBounds(n, np.arange(n, dtype=np.int32), lower, upper)
+        if basis is not None:
+            self.highs.setBasis(_to_highs_basis(basis))
+
+    def solve(self, seconds):
+        """The vertex, duals (Jaddle's convention) and value, or ``None``
+        (not optimal: infeasible, out of time or failed)."""
+        import highspy
+
+        highs = self.highs
+        highs.setOptionValue("time_limit", highs.getRunTime() + seconds)
+        _run_highs(highs)
+        if highs.getModelStatus() != highspy.HighsModelStatus.kOptimal:
+            return None
+        x = np.asarray(highs.getSolution().col_value, np.float64)
+        y_eq, y_ineq = _jaddle_duals(highs, self.mip)
+        return x, y_eq, y_ineq, float(highs.getInfo().objective_function_value)
+
+    def droppable(self, k):
+        """Whether cut ``k`` can go and the basis stay."""
+        return True
+
+    def change(self, keep, new, cuts):
+        """Drop the cuts not in ``keep`` (their positions) and append
+        ``new``; ``cuts`` is the whole list then."""
+        kept = set(keep)
+        held = self.highs.getNumRow() - self.base_rows
+        drop = [self.base_rows + k for k in range(held) if k not in kept]
+        if drop:
+            self.highs.deleteRows(len(drop), np.array(drop, np.int32))
+        A, b = _cut_rows(new, self.mip.num_variables)
+        self.highs.addRows(
+            len(new), np.full(len(new), -np.inf), b, A.nnz,
+            A.indptr[:-1].astype(np.int32), A.indices.astype(np.int32),
+            A.data.astype(np.float64),
+        )
+
+    def basis(self):
+        return self.highs.getBasis()
+
+
+class _NativeCutLP:
+    """``_HighsCutLP`` on the native dual simplex, for the lean feed's root:
+    its basis is the one the lean tree starts from."""
+
+    name = "native"
+
+    def __init__(self, mip, is_int, lower, upper, basis=None):
+        self.mip, self.is_int, self.lower, self.upper = mip, is_int, lower, upper
+        self.base_rows = mip.A.shape[0]
+        self.lp = _tree_lp(mip)
+        self.session = _native_simplex().SimplexSession(self.lp)
+        self.at = _to_native_basis(basis)
+
+    def solve(self, seconds):
+        box = (self.lower, self.upper, self.is_int)
+        started = time.time()
+        status = None
+        if self.at is not None:
+            status, x, y_eq, y_ineq, basis, _, value = self.session.solve_node(
+                *box, self.at, 10_000_000, seconds
+            )
+        if status in (None, "failed"):  # no basis, or no use: from cold
+            left = max(seconds - (time.time() - started), 1e-3)
+            status, x, y_eq, y_ineq, basis, _, value = self.session.solve_cold(
+                *box, 10_000_000, left
+            )
+        if status != "optimal":
+            return None
+        self.at = basis
+        return np.asarray(x), np.asarray(y_eq), np.asarray(y_ineq), float(value)
+
+    def droppable(self, k):
+        return self.at.row_status_array()[self.base_rows + k] == _BASIC_STATUS
+
+    def change(self, keep, new, cuts):
+        A, b = _cut_rows(cuts, self.mip.num_variables)
+        A = sp.csr_matrix(A, dtype=np.float64)
+        A.sort_indices()
+        lp = _tree_lp(self.mip).with_appended_ineq_rows(
+            _f64(b), A.indptr, A.indices, A.data
+        )
+        self.session.set_lp(lp)
+        self.lp = lp
+        self.at = self.at.compacted(
+            self.base_rows, np.asarray(keep, np.int64), self.base_rows + len(cuts)
+        )
+
+    def basis(self):
+        return self.at
+
+    def gomory(self, integrality, max_cuts, max_nnz):
+        """Gomory cuts at the last vertex, from its factored basis."""
+        raw = self.session.gomory_cuts(
+            self.lower, self.upper, integrality, max_cuts=max_cuts, max_nnz=max_nnz,
+            min_efficacy=_CUT_POOL_MIN_EFFICACY,
+        )
+        return [
+            ("gomory", np.asarray(idx), np.asarray(coef), float(rhs))
+            for idx, coef, rhs, _ in raw
+        ]
+
+
+_BASIC_STATUS = 1  # a basic row or column in ``row_status_array`` (HiGHS's code)
 
 
 def _jaddle_duals(highs, mip):
@@ -20525,7 +20681,7 @@ class _BranchAndBound:
         else:
             gap_text = f"{100 * gap:.2f}%"
         leaves = (
-            self.lean_stats.get("leaves", 0)
+            (self.lean_stats or {}).get("leaves", 0)  # none before the tree
             if self.tree == "lean"
             else max(0, self.nodes - self.branched_nodes)
         )
@@ -21881,7 +22037,7 @@ class _BranchAndBound:
             )
         return result
 
-    def exact_cut_loop(self, lower, upper, result):
+    def exact_cut_loop(self, lower, upper, result, basis=None):
         """
         ``cut_loop``'s rounds on exact LPs (``cut_round_lp="highs"``): one
         HiGHS dual simplex holds the searched rows and the cuts, added and
@@ -21901,19 +22057,25 @@ class _BranchAndBound:
         PDHG rounds took 46 s to reach 661. Returns the root LP result, or
         ``None`` when HiGHS cannot solve the root LP (``cut_loop`` then
         runs on PDHG).
-        """
-        import highspy
 
+        Without a ``result`` (the lean feed's root, ``_LeanFeed``) there is
+        no PDHG, and the LPs are the native dual simplex's (HiGHS's if it
+        cannot solve the first), the first from ``basis`` (``None``: cold),
+        with its own Gomory cuts. ``cut_list`` keeps the cuts tight at the
+        last vertex (the rest stay in the pool), and the return is its basis
+        over the searched rows and those cuts, or ``None`` with no LP solved.
+        """
         started = time.time()
         base = self.base
         n = base.num_variables
         base_rows = base.A.shape[0]
         base_m = base_rows - base.n_eq
+        feed = result is None
         lower = np.asarray(lower, np.float64)
         upper = np.asarray(upper, np.float64)
-        highs = _highs_rows(base)
-        highs.changeColsBounds(n, np.arange(n, dtype=np.int32), lower, upper)
-        optimal = highspy.HighsModelStatus.kOptimal
+        kinds = [_HighsCutLP]
+        if feed and _native_simplex() is not None:
+            kinds.insert(0, _NativeCutLP)
         seconds = {"lp": 0.0, "gomory": 0.0, "separation": 0.0}
 
         def solve():
@@ -21922,15 +22084,10 @@ class _BranchAndBound:
             limit = 60.0 if self.deadline is None else self.deadline - time.time()
             if limit <= 0:
                 return None
-            highs.setOptionValue("time_limit", highs.getRunTime() + limit)
             solve_started = time.time()
-            _run_highs(highs)
+            solved = lp.solve(limit)
             seconds["lp"] += time.time() - solve_started
-            if highs.getModelStatus() != optimal:
-                return None
-            x = np.asarray(highs.getSolution().col_value, np.float64)
-            y_eq, y_ineq = _jaddle_duals(highs, base)
-            return x, y_eq, y_ineq, float(highs.getInfo().objective_function_value)
+            return solved
 
         def rows_and_bound(solved):
             """The LP's rows (the searched ones, then the cuts) and the
@@ -21956,9 +22113,16 @@ class _BranchAndBound:
             ``value``, and the progress line (at its usual pace)."""
             if np.isfinite(value):
                 self.active_bound = max(self.active_bound, self.round_bound(value))
+            if self._lean_feed_bridge is not None:
+                self._lean_feed_bridge._on_root_bound(self.active_proven)
             self.log(" ", None)
 
-        solved = solve()
+        for kind in kinds:
+            lp = kind(base, self.is_int, lower, upper, basis)
+            self.cut_list = []
+            solved = solve()
+            if solved is not None:
+                break
         if solved is None:
             return None
         A_rows, b_rows, value = rows_and_bound(solved)
@@ -21966,12 +22130,14 @@ class _BranchAndBound:
         separators = [self.separator(base, lower, upper)]
         if self.original is not base:
             separators.append(self.separator(self.original, lower, upper))
-        bound, _ = self.lp_bound(result["solution"], lower, upper, result)
+        bound, warm = value, None
+        if not feed:
+            bound, _ = self.lp_bound(result["solution"], lower, upper, result)
+            warm = (result["solution"], result["opt_state"])  # for the heuristics
         self.root_bound_before_cuts = bound
         history = [solved[3]]
         times = [time.time()]
-        warm = (result["solution"], result["opt_state"])  # for the heuristics
-        self.cut_list = []
+        last = ([], lp.basis()) if feed else None  # the last solved LP's
         rounds = 0
         # Exact duals show a cut idle for good sooner than PDHG's.
         age_limit = min(self.cut_age, _EXACT_CUT_AGE)
@@ -21987,7 +22153,17 @@ class _BranchAndBound:
             round_started = time.time()
             x = solved[0]
             candidates = []
-            if self.gomory:
+            if lp.name == "native":
+                # As the lean tree's cut rounds: cheap from its basis, and
+                # capped, as every node LP would carry a dense row.
+                gomory_started = time.time()
+                candidates += lp.gomory(
+                    self.cut_int,
+                    self.gomory_candidates or 2 * self.max_cuts_per_round,
+                    max(self.tree_cut_max_nnz, min(n, max(128, n // 4))),
+                )
+                seconds["gomory"] += time.time() - gomory_started
+            elif self.gomory:
                 gomory_started = time.time()
                 candidates += gomory_cuts(
                     A_rows,
@@ -21996,13 +22172,13 @@ class _BranchAndBound:
                     lower,
                     upper,
                     self.cut_int,
-                    highs.getBasis(),
+                    lp.basis(),
                     x,
                     max_cuts=self.gomory_candidates or 2 * self.max_cuts_per_round,
                     max_nnz=None,
                 )
                 seconds["gomory"] += time.time() - gomory_started
-            if round_number > 1:
+            if round_number > 1 and warm is not None:
                 self.round_heuristics(
                     x, lower, upper, warm, 0.1 * (time.time() - round_started)
                 )
@@ -22027,17 +22203,19 @@ class _BranchAndBound:
             self.archive_cuts(found)
             self.pool_cuts(violated_cuts(candidates, x))
             self.pool_cuts(found)
+            if self._lean_feed_bridge is not None:
+                self._lean_feed_bridge._on_cuts(found)
             seconds["separation"] += time.time() - separation_started
             if not found:
                 break
-            binding = [cut["age"] < age_limit for cut in self.cut_list]
+            binding = [
+                cut["age"] < age_limit or not lp.droppable(k)
+                for k, cut in enumerate(self.cut_list)
+            ]
             if self.max_cut_rows is not None:
                 found = self.cap_cut_rows(binding, found)
                 if not found:
                     break  # the binding cuts fill the room
-            drop = [base_rows + i for i, keep in enumerate(binding) if not keep]
-            if drop:
-                highs.deleteRows(len(drop), np.array(drop, np.int32))
             new = [
                 dict(family=family, idx=idx, coef=coef, rhs=rhs, age=0)
                 for family, idx, coef, rhs in found
@@ -22045,22 +22223,15 @@ class _BranchAndBound:
             self.cut_list = [
                 cut for cut, keep in zip(self.cut_list, binding) if keep
             ] + new
-            add_A, add_b = _cut_rows(new, n)
-            highs.addRows(
-                len(new),
-                np.full(len(new), -np.inf),
-                add_b,
-                add_A.nnz,
-                add_A.indptr[:-1].astype(np.int32),
-                add_A.indices.astype(np.int32),
-                add_A.data.astype(np.float64),
-            )
+            lp.change([k for k, keep in enumerate(binding) if keep], new, self.cut_list)
             rounds += 1
             solved = solve()
             if solved is None:
                 # Infeasible with the cuts, or out of time: the PDHG re-solve
                 # below bounds it (an infeasible LP's bound passes the cutoff).
                 break
+            if feed:
+                last = (list(self.cut_list), lp.basis())
             self.age_cuts_at(solved[0], solved[2][base_m:])
             self.credit_cut_library(history[-1], solved[3], np.asarray(solved[2])[base_m:])
             A_rows, b_rows, value = rows_and_bound(solved)
@@ -22078,6 +22249,20 @@ class _BranchAndBound:
             "seconds": time.time() - started,
             **{f"{key}_seconds": value for key, value in seconds.items()},
         }
+        if feed:
+            # A cut whose slack is basic is not tight: without it the vertex
+            # and its basis are the same.
+            cuts, final = last
+            final = _to_native_basis(final) or final
+            self.exact_cut_stats["solver"] = lp.name
+            if _native_simplex() is not None:
+                status = final.row_status_array()[base_rows:]
+                tight = np.flatnonzero(status != _BASIC_STATUS)
+                cuts = [cuts[k] for k in tight]
+                final = final.compacted(base_rows, tight, base_rows + len(cuts))
+            self.cut_list = cuts
+            self.exact_cut_stats["kept"] = len(cuts)
+            return final
         if not self.cut_list or self.root_closed():
             return result  # with the root closed, the caller closes it
         # Into the PDHG root LP, warm from HiGHS's vertex and duals (the
@@ -29181,14 +29366,13 @@ class _BranchAndBound:
                         if self.mip is not rows["mip"]:
                             self._lean_add_rows(session, worker_state, rows, lock)
                             hot_start = False
-                        # A root with a basis (``shared_root``) goes alone, as
+                        # A feed's root with a basis (``shared_root``, root
+                        # cuts) goes alone, as
                         # a cold one does: a batch from it would keep its
                         # children from the other threads, and its bound
                         # unpublished, for up to 24 nodes.
                         bridge = self._lean_feed_bridge
-                        shared = (
-                            node.depth == 0 and bridge is not None and bridge.shared_root
-                        )
+                        shared = node.depth == 0 and bridge is not None
                         can_rust_plunge = (
                             session is not None
                             and not shared
@@ -32303,7 +32487,12 @@ def solve(
     and starts its tree from that basis. Without a usable point or vertex it
     starts cold. ``result["lean_feed"]["shared_root"]`` has whether it was
     ``used`` (``reason`` if not), the wait, and the crossover's time, pushes
-    and pivots.
+    and pivots. Before its tree it runs its own root cut rounds on the MIP
+    as given (those of ``cut_round_lp="highs"``, but with the native dual
+    simplex and its Gomory cuts; ``cut_rounds`` and the other cut options hold), as HiGHS and SCIP do, and keeps the tight cuts
+    as rows; ``result["lean_feed"]["root_cuts"]`` counts them.
+    ``feed_lean_options={"root_cuts": False}`` turns them off, and
+    ``feed_lean_cuts=False`` them and its tree cuts.
 
     ``highs_feed_log`` and ``scip_feed_log``: file paths for the feeds' own
     logs (they run silent otherwise). COGNITO sets them to

@@ -13,6 +13,10 @@
 
 ### Changed
 
+- `feed_lean=True` runs its own root cut rounds before its tree, as the HiGHS and
+  SCIP feeds do, with the Rust simplex. It had none, and got root cuts only through the shared pool.
+  `feed_lean_options={"root_cuts": False}` turns them off;
+  `result["lean_feed"]["root_cuts"]` counts them.
 - The lean tree (`tree="lean"`) runs many more nodes a second:
   - Conflicts are propagated inside the native plunges instead of from Python,
     and conflict work is limited to a tenth of the LP time unless it prunes

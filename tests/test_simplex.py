@@ -2063,14 +2063,20 @@ AUTO_ONLY = {**LEAN_ONLY, "tree": "auto"}
 def _race(monkeypatch, winner=None, pause=0.02):
     """The racing trees slowed down (``pause`` seconds a lean plunge, and a
     device step), so neither ends before the cutoff, and ``winner`` picked
-    whatever the bounds."""
+    whatever the bounds. The lean tree also waits after its first nodes until
+    the race stops it: the device tree's first batch compiles, for seconds
+    on a slow machine, and the lean tree would solve the MIP meanwhile."""
     plunge = jm._BranchAndBound._lean_plunge_batch
     step = jm._BranchAndBound.race_step
     settle = jm._BranchAndBound.settle_race
 
     def slow_plunge(self, *args, **kwargs):
-        if self._lean_feed_bridge is not None:
+        feed = self._lean_feed_bridge
+        if feed is not None:
             time.sleep(pause)
+            give_up = time.time() + 60.0
+            while feed.nodes >= 20 and not feed.cancelled and time.time() < give_up:
+                time.sleep(0.005)
         return plunge(self, *args, **kwargs)
 
     def slow_step(self):
@@ -2197,3 +2203,97 @@ def test_auto_tree_runs_the_device_tree_alone_for_its_options():
 def test_tree_race_seconds_must_be_positive(seconds):
     with pytest.raises(ValueError, match="tree_race_seconds"):
         solve(generalised_assignment(), **AUTO_ONLY, tree_race_seconds=seconds)
+
+
+# %% The lean feed's own root cuts
+@pytest.mark.parametrize("make", [generalised_assignment, facility_location, coverage_chains])
+def test_lean_feed_cuts_its_own_root(make):
+    mip = make()
+    feed = _lean_feed(mip, _shared_root=False)
+    feed.start()
+    feed.join(60.0)
+    assert feed.optimal(), feed.status
+    x, value = feed.search.incumbent[1], feed.search.incumbent[0]
+    assert mip.is_feasible(x, 1e-6)
+    assert mip.sign * (value + mip.offset) == pytest.approx(reference(mip), abs=1e-6)
+    assert feed.stats()["root_cuts"]["seconds"] > 0
+
+
+@pytest.mark.parametrize("solver", ["native", "highs"])
+def test_lean_feed_root_rounds_end_at_an_optimal_basis(monkeypatch, solver):
+    from test_mip import jm_settings
+
+    mip = facility_location()
+    settings = {**jm_settings(), "tree": "lean", "cut_rounds": 5, "symmetry": False}
+    search = jm._BranchAndBound(mip, **settings)
+    search.start = time.time()
+    search.active_bound = search.active_proven = -np.inf
+    lower, upper = np.array(mip.lower, float), np.array(mip.upper, float)
+    search.root_lower, search.root_upper = lower, upper
+    if solver == "highs":  # the native simplex cannot solve the first LP
+        monkeypatch.setattr(jm._NativeCutLP, "solve", lambda self, seconds: None)
+    final = search.exact_cut_loop(lower, upper, None)
+    stats = search.exact_cut_stats
+    assert stats["solver"] == solver
+    assert stats["rounds"] > 0 and 0 < stats["kept"] <= stats["cuts"]
+    # The basis fits the kept rows, and nothing is left to pivot there.
+    cut = search.lean_mip()
+    assert len(final.row_status_array()) == cut.A.shape[0] == mip.A.shape[0] + stats["kept"]
+    highs = jm._highs_rows(cut)
+    highs.changeColsBounds(lower.size, np.arange(lower.size, dtype=np.int32), lower, upper)
+    highs.setBasis(jm._to_highs_basis(final))
+    jm._run_highs(highs)
+    assert highs.getInfo().simplex_iteration_count <= 1
+    value = highs.getInfo().objective_function_value
+    assert mip.sign * (value + mip.offset) == pytest.approx(stats["lp_bound"], abs=1e-6)
+    assert value > search.root_bound_before_cuts + 1e-6
+    assert search.active_proven <= mip.sign * reference(mip) - mip.offset + 1e-6
+
+
+@pytest.mark.parametrize("off", [{"feed_lean_cuts": False}, {"feed_lean_options": {"root_cuts": False}}])
+def test_lean_feed_root_cuts_off(off):
+    mip = generalised_assignment()
+    res = solve(mip, feed_lean=True, feed_lean_threads=1, max_seconds=60.0, **off)
+    assert_solved(res, mip, reference(mip))
+    assert res["lean_feed"]["root_cuts"] is None
+
+
+def test_lean_feed_root_cuts_from_a_shared_root():
+    mip = facility_location()
+    feed = _lean_feed(mip)
+    feed.start()
+    feed.offer_root(_root_point(mip))
+    feed.join(60.0)
+    assert feed.optimal(), feed.status
+    assert feed.root_stats["used"] and feed.root_cut_stats is not None
+    value = feed.search.incumbent[0]
+    assert mip.sign * (value + mip.offset) == pytest.approx(reference(mip), abs=1e-6)
+
+
+def test_native_cut_lp_matches_highs():
+    # Rounds of cuts added and dropped as rows: the same values as HiGHS's.
+    mip = facility_location()
+    ints = np.asarray(mip.integrality, bool)
+    box = np.array(mip.lower, float), np.array(mip.upper, float)
+    rng = np.random.default_rng(0)
+    native, highs = (kind(mip, ints, *box) for kind in (jm._NativeCutLP, jm._HighsCutLP))
+    cuts, rounds = [], 0
+    for _ in range(8):
+        solved, reference_ = native.solve(10.0), highs.solve(10.0)
+        assert (solved is None) == (reference_ is None)
+        if solved is None:
+            break  # the cuts left no point
+        x, y_eq, y_ineq, value = solved
+        assert value == pytest.approx(reference_[3], abs=1e-7)
+        rounds += 1
+        assert y_ineq.size == mip.A.shape[0] - mip.n_eq + len(cuts) and np.all(y_ineq >= -1e-9)
+        keep = [k for k in range(len(cuts)) if not native.droppable(k) or rng.random() < 0.5]
+        new = []
+        for _ in range(4):
+            idx = np.sort(rng.choice(x.size, 6, replace=False))
+            coef = rng.uniform(0.5, 1.5, 6)
+            new.append(dict(family="t", idx=idx, coef=coef, rhs=float(coef @ x[idx]) * 0.98 + 0.01))
+        cuts = [cuts[k] for k in keep] + new
+        native.change(keep, new, cuts)
+        highs.change(keep, new, cuts)
+    assert rounds >= 4
