@@ -12,7 +12,8 @@
   to single nodes, and only their children keep them, so other nodes' LPs
   stay small. After 45 s on 2 threads, pg5_34's gap is 0.7% and 1.0% where it
   was 6.2% and 6.4%; pk1, timtab1 and rococoC10-001000 also end closer.
-  Models with very small LPs can lose: neos5 does.
+  Models with very small LPs can lose: neos5 does. `feed_lean_cuts="node"`
+  does the same for the lean feed.
 - `benchmark_mip.py --lean-cuts {off,on,node}`.
 - `benchmark_mip.py --tree {auto,jaddle,lean}`. Its lean runs no longer force
   one thread.

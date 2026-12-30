@@ -2525,3 +2525,21 @@ def test_node_cuts_keep_every_solution_and_travel_with_the_basis(make):
 def test_lean_cuts_rejects_other_words():
     with pytest.raises(ValueError, match="lean_cuts"):
         jm.solve(_knapsack_mip(0), device="cpu", tree="lean", verbose=False, lean_cuts="nodes")
+
+
+def test_lean_feed_gives_cuts_to_single_nodes():
+    """``feed_lean_cuts="node"`` reaches the feed's tree, which cuts at
+    single nodes and keeps the optimum; another word is refused."""
+    mip = _knapsack_mip(1, n=30)
+    feed = _lean_feed(mip, time_limit=60, lean_cuts="node", root_cuts=False)
+    feed.start()
+    feed.offer_root(None)  # no root point to wait for
+    feed.thread.join(120)
+    out = feed.stats()
+    plain = jm.solve(mip, device="cpu", tree="lean", verbose=False, lean_threads=1, max_seconds=60)
+    assert feed.search.lean_node_cuts and not feed.search.lean_cuts
+    assert out["status"] == "Optimal" and out["contradiction"] is None
+    assert out["lean_tree"]["node_cuts"] > 0
+    assert feed.search.incumbent[0] == pytest.approx(plain["objective"], rel=1e-4)
+    with pytest.raises(ValueError, match="feed_lean_cuts"):
+        jm.solve(mip, device="cpu", verbose=False, feed_lean=True, feed_lean_cuts="nodes")

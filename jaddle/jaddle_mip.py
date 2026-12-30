@@ -9803,7 +9803,7 @@ class _LeanFeed:
         # open nodes. ``None``: its own root, over the MIP as given.
         self.start_from = opts.pop("_start_from", None)
         self.auto_threads = self.start_from is not None and req_threads == "auto"
-        self.lean_cuts = bool(opts.pop("lean_cuts", True))
+        self.lean_cuts = _lean_cuts_option("feed_lean_cuts", opts.pop("lean_cuts", True))
         self.tree_cut_every = int(opts.pop("tree_cut_every", 100) or 0)
         # Root cut rounds (``_root_cut_rounds``), unless the feed takes no
         # cuts at all. A race's lean tree has the main root's.
@@ -10038,7 +10038,7 @@ class _LeanFeed:
                     log_fh = open(str(self.log_file), "w", encoding="utf-8", buffering=1)
                     log_fh.write(
                         f"Lean tree feed (Rust dual simplex, {self.threads} thread(s), "
-                        f"lean_cuts={'on' if self.lean_cuts else 'off'})\n"
+                        f"lean_cuts={ {True: 'on', False: 'off'}.get(self.lean_cuts, self.lean_cuts)})\n"
                     )
                     log_fh.flush()
                 cpu = jax.devices("cpu")[0]
@@ -13986,6 +13986,13 @@ def _cut_key(cut):
 _DEFAULT_REFINEMENT_TOLERANCE = 1e-8
 
 
+def _lean_cuts_option(name, value):
+    """``lean_cuts`` or ``feed_lean_cuts``: ``True``, ``False`` or ``"node"``."""
+    if isinstance(value, str) and value != "node":
+        raise ValueError(f"{name} must be True, False or 'node', not {value!r}")
+    return value if isinstance(value, str) else bool(value)
+
+
 def _refinement_tolerance(name, value):
     """The refinement tolerance an option gives: ``None`` / ``False`` off,
     ``True`` the default (``_DEFAULT_REFINEMENT_TOLERANCE``), else a
@@ -14339,7 +14346,8 @@ class _BranchAndBound:
         self.feed_lean_options = dict(feed_lean_options or {})
         if feed_lean_threads is not None:
             self.feed_lean_options["threads"] = feed_lean_threads
-        self.feed_lean_options.setdefault("lean_cuts", bool(feed_lean_cuts))
+        self.feed_lean_options.setdefault("lean_cuts", feed_lean_cuts)
+        _lean_cuts_option("feed_lean_cuts", self.feed_lean_options["lean_cuts"])
         # The lean feed waits for the first root LP and starts from its
         # crossover (``shared_root``, ``publish_root``). ``settled``: the
         # point is in, or none will come. The lock covers handing it over.
@@ -14636,8 +14644,7 @@ class _BranchAndBound:
         # Tree cuts in the lean tree (``_lean_cut_round``), and the node
         # points its next round separates at (``None``: no more rounds).
         # ``"node"``: cuts at single nodes, inside the native plunges.
-        if isinstance(lean_cuts, str) and lean_cuts != "node":
-            raise ValueError(f"lean_cuts must be True, False or 'node', not {lean_cuts!r}")
+        lean_cuts = _lean_cuts_option("lean_cuts", lean_cuts)
         self.lean_node_cuts = lean_cuts == "node"
         self.lean_cuts = bool(lean_cuts) and not self.lean_node_cuts
         self.lean_cut_points = None
@@ -29053,7 +29060,7 @@ class _BranchAndBound:
             floors = {name: getattr(self, name) for name in _RACE_FLOORS}
         options = {
             "threads": self.lean_threads,
-            "lean_cuts": self.lean_cuts,
+            "lean_cuts": "node" if self.lean_node_cuts else self.lean_cuts,
             "tree_cut_every": self.tree_cut_every,
             "_base_settings": self.settings,
             "_start_from": dict(
@@ -32658,7 +32665,8 @@ def solve(
     simplex and its Gomory cuts; ``cut_rounds`` and the other cut options hold), as HiGHS and SCIP do, and keeps the tight cuts
     as rows; ``result["lean_feed"]["root_cuts"]`` counts them.
     ``feed_lean_options={"root_cuts": False}`` turns them off, and
-    ``feed_lean_cuts=False`` them and its tree cuts.
+    ``feed_lean_cuts=False`` them and its tree cuts. ``feed_lean_cuts="node"``
+    keeps them and gives its tree cuts to single nodes (``lean_cuts="node"``).
 
     ``highs_feed_log`` and ``scip_feed_log``: file paths for the feeds' own
     logs (they run silent otherwise). COGNITO sets them to
