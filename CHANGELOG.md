@@ -29,6 +29,10 @@
     is first, and again as the tree goes on. It used to wait for both, so a
     tree with slow nodes stayed on one thread. On mcsched, 113 nodes in 40 s
     are now 9,987, and the bound 193,826 is 197,602.
+  - Propagation skips rows with room for every one of their columns. On
+    mas76, whose rows are dense, it took three quarters of the plunges' time:
+    4,632 nodes a second on one thread are now 7,909.
+    `result["lean_tree"]` has `prop_seconds` and `prop_work`.
   - `result["lean_tree"]` has `strong_pivots`, `strong_skipped`,
     `conflict_seconds`, `conflict_off` and `native_seconds`.
 

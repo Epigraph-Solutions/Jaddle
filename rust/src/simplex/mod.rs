@@ -773,6 +773,7 @@ impl PySimplexSession {
             (slice(&isd), slice(&isu), slice(&icd), slice(&icu));
         let b_clone = basis.map(|b| b.inner.clone());
 
+        let (prop_seconds, prop_work) = (self.prop.seconds, self.prop.work);
         let res = py.detach(|| {
             let cfg = PlungeConfig {
                 is_int: ii_s,
@@ -876,6 +877,8 @@ impl PySimplexSession {
         d.set_item("conflict_acted", acted)?;
         d.set_item("infeasible", res.infeasible)?;
         d.set_item("prop_infeasible", res.prop_infeasible)?;
+        d.set_item("prop_seconds", self.prop.seconds - prop_seconds)?;
+        d.set_item("prop_work", self.prop.work - prop_work)?;
         d.set_item("rc_fixings", res.rc_fixings)?;
         d.set_item("fixings", res.fixings)?;
         d.set_item("closed_leaves", res.closed_leaves)?;

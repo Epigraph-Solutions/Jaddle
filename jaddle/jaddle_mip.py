@@ -29222,6 +29222,7 @@ class _BranchAndBound:
             fixings=0, seconds=0.0, cut_rounds=0, cuts=0,
             gmi_cuts=0, compactions=0, strong_pivots=0, strong_skipped=0,
             conflict_seconds=0.0, conflict_off=0, native_seconds=0.0,
+            prop_seconds=0.0, prop_work=0,
         )
         # Outside the GIL and in all: this tree's own, which size the pool.
         own = ("threads", "seconds", "native_seconds")
@@ -29988,6 +29989,8 @@ class _BranchAndBound:
             stats["strong_skipped"] += res["strong_skipped"]
             stats["infeasible"] += res["infeasible"]
             stats["prop_infeasible"] += res["prop_infeasible"]
+            stats["prop_seconds"] += res["prop_seconds"]
+            stats["prop_work"] += res["prop_work"]
             stats["conflict_pruned"] += res["conflict_pruned"]
             stats["conflict_seconds"] += res["conflict_seconds"]
             self.conflict_pruned += res["conflict_pruned"]

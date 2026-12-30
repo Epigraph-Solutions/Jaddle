@@ -159,6 +159,9 @@ pub struct PropEngine {
     max_act: Vec<f64>,
     n_min_inf: Vec<i32>,
     n_max_inf: Vec<i32>,
+    /// The row's largest `|a| (up - lo)` when its activity was summed. Boxes
+    /// only shrink within a call, so it stays an upper bound.
+    span: Vec<f64>,
     act_stamp: Vec<u32>,
     cur_stamp: u32,
     queued: Vec<u32>,
@@ -168,6 +171,10 @@ pub struct PropEngine {
     /// closed the box), in order, with repeats.
     pub moved: Vec<usize>,
     pub acted: Vec<usize>,
+    /// Since the engine was made: the nonzeros visited, and the seconds in
+    /// `propagate_changed`.
+    pub work: usize,
+    pub seconds: f64,
 }
 
 impl PropEngine {
@@ -177,6 +184,7 @@ impl PropEngine {
             max_act: vec![0.0; m],
             n_min_inf: vec![0; m],
             n_max_inf: vec![0; m],
+            span: vec![0.0; m],
             act_stamp: vec![0; m],
             cur_stamp: 1,
             queued: vec![0; m],
@@ -184,6 +192,8 @@ impl PropEngine {
             ring: vec![0; m.max(1)],
             moved: Vec::new(),
             acted: Vec::new(),
+            work: 0,
+            seconds: 0.0,
         }
     }
 
@@ -193,6 +203,7 @@ impl PropEngine {
             self.max_act.resize(m, 0.0);
             self.n_min_inf.resize(m, 0);
             self.n_max_inf.resize(m, 0);
+            self.span.resize(m, 0.0);
             self.act_stamp.resize(m, 0);
             self.act_stamp.fill(0);
             self.cur_stamp = 1;
@@ -209,10 +220,12 @@ impl PropEngine {
         let mut mx = 0.0_f64;
         let mut nmn = 0i32;
         let mut nmx = 0i32;
+        let mut span = 0.0_f64;
         for k in lp.csr_ptr[i]..lp.csr_ptr[i + 1] {
             let a = lp.csr_val[k];
             let j = lp.csr_idx[k] as usize;
             let (cmin, cmax) = contributions(a, lower[j], upper[j]);
+            span = span.max(cmax - cmin);
             if cmin.is_finite() {
                 mn += cmin;
             } else {
@@ -228,6 +241,7 @@ impl PropEngine {
         self.max_act[i] = mx;
         self.n_min_inf[i] = nmn;
         self.n_max_inf[i] = nmx;
+        self.span[i] = span;
         self.act_stamp[i] = self.cur_stamp;
     }
 
@@ -243,7 +257,11 @@ impl PropEngine {
         changed: &[usize],
         tol: f64,
     ) -> bool {
-        self.propagate_rows(&RowsView::of_lp(lp), is_int, lower, upper, changed, false, 20, tol)
+        let t0 = Instant::now();
+        let closed =
+            self.propagate_rows(&RowsView::of_lp(lp), is_int, lower, upper, changed, false, 20, tol);
+        self.seconds += t0.elapsed().as_secs_f64();
+        closed
     }
 
     /// `propagate_changed` over any rows; `all_rows` starts from every row
@@ -338,6 +356,17 @@ impl PropEngine {
                 return true;
             }
 
+            // No column can move when each fits in the row's room: the scan
+            // and its divisions are most of the cost on dense rows.
+            if self.n_min_inf[i] == 0
+                && self.span[i] <= ru - self.min_act[i]
+                && (rl == -INF
+                    || (self.n_max_inf[i] == 0 && self.span[i] <= self.max_act[i] - rl))
+            {
+                continue;
+            }
+
+            self.work += lp.csr_ptr[i + 1] - lp.csr_ptr[i];
             for q in lp.csr_ptr[i]..lp.csr_ptr[i + 1] {
                 work += 1;
                 let j = lp.csr_idx[q] as usize;
@@ -1541,7 +1570,86 @@ pub fn run_plunge(
 
 #[cfg(test)]
 mod tests {
-    use super::strong_allowance;
+    use super::{strong_allowance, PropEngine, RowsView, INF};
+
+    /// Random boxes over rows with equalities, continuous columns and
+    /// infinite bounds: skipping rows with room (`span`) leaves no row that
+    /// could still tighten an integer column, and loses no integer point.
+    #[test]
+    fn rows_with_room_are_skipped_only_when_nothing_can_move() {
+        let mut state = 12345u64;
+        let mut draw = |k: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % k
+        };
+        let (n, m, n_eq) = (6usize, 4usize, 1usize);
+        let (mut skipped_all, mut tightened) = (0, 0);
+        for _ in 0..3000 {
+            let a: Vec<Vec<f64>> = (0..m)
+                .map(|_| (0..n).map(|_| draw(9) as f64 - 4.0).collect())
+                .collect();
+            let is_int: Vec<bool> = (0..n).map(|j| j != 0).collect();
+            let point: Vec<f64> = (0..n).map(|_| draw(4) as f64).collect();
+            let act = |i: usize, x: &[f64]| (0..n).map(|j| a[i][j] * x[j]).sum::<f64>();
+            let ub: Vec<f64> = (0..m)
+                .map(|i| act(i, &point) + if i < n_eq { 0.0 } else { draw(12) as f64 })
+                .collect();
+            let (mut ptr, mut idx, mut val) = (vec![0], vec![], vec![]);
+            for row in &a {
+                for (j, &v) in row.iter().enumerate().filter(|(_, v)| **v != 0.0) {
+                    idx.push(j as u32);
+                    val.push(v);
+                }
+                ptr.push(idx.len());
+            }
+            let (mut cptr, mut cidx, mut cval) = (vec![0], vec![], vec![]);
+            for j in 0..n {
+                for (i, row) in a.iter().enumerate().filter(|(_, r)| r[j] != 0.0) {
+                    cidx.push(i as u32);
+                    cval.push(row[j]);
+                }
+                cptr.push(cidx.len());
+            }
+            let view = RowsView {
+                m, n_eq, ub: &ub, csr_ptr: &ptr, csr_idx: &idx, csr_val: &val,
+                csc_ptr: &cptr, csc_idx: &cidx, csc_val: &cval,
+            };
+            let mut lower = vec![0.0; n];
+            let mut upper: Vec<f64> = (0..n)
+                .map(|_| if draw(8) == 0 { INF } else { 3.0 })
+                .collect();
+            let fixed = draw(n as u64) as usize;
+            lower[fixed] = point[fixed];
+            upper[fixed] = point[fixed];
+            let mut engine = PropEngine::new(m);
+            let run = |e: &mut PropEngine, lo: &mut [f64], up: &mut [f64]| {
+                e.propagate_rows(&view, &is_int, lo, up, &[], true, 100_000, 1e-6)
+            };
+            assert!(!run(&mut engine, &mut lower, &mut upper));
+            assert!((0..n).all(|j| lower[j] <= point[j] + 1e-6 && point[j] <= upper[j] + 1e-6));
+            tightened += engine.moved.len();
+            skipped_all += (engine.work == 0) as usize;
+            // No integer column can still be tightened, by brute force.
+            for i in 0..m {
+                let low = |j: usize| if a[i][j] > 0.0 { a[i][j] * lower[j] } else if a[i][j] < 0.0 { a[i][j] * upper[j] } else { 0.0 };
+                let high = |j: usize| if a[i][j] > 0.0 { a[i][j] * upper[j] } else if a[i][j] < 0.0 { a[i][j] * lower[j] } else { 0.0 };
+                for j in (1..n).filter(|&j| a[i][j] != 0.0) {
+                    let rest_low: f64 = (0..n).filter(|&k| k != j).map(low).sum();
+                    let rest_high: f64 = (0..n).filter(|&k| k != j).map(high).sum();
+                    let end = (ub[i] - rest_low) / a[i][j];
+                    let other = if i < n_eq { (ub[i] - rest_high) / a[i][j] } else { f64::NAN };
+                    let (up, lo) = if a[i][j] > 0.0 { (end, other) } else { (other, end) };
+                    if up.is_finite() {
+                        assert!((up + 1e-5).floor() >= upper[j], "missed an upper bound");
+                    }
+                    if lo.is_finite() {
+                        assert!((lo - 1e-5).ceil() <= lower[j], "missed a lower bound");
+                    }
+                }
+            }
+        }
+        assert!(skipped_all > 0 && tightened > 0);
+    }
 
     #[test]
     fn strong_allowance_falls_to_two_then_stops() {
