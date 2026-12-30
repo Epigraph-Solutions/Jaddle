@@ -121,6 +121,7 @@ impl PyBasis {
             inner: CompactBasis {
                 col_status: slice(&cs).to_vec(),
                 row_status: slice(&rs).to_vec(),
+                weights: None,
             },
         })
     }
@@ -133,6 +134,21 @@ impl PyBasis {
     #[getter]
     fn n_rows(&self) -> usize {
         self.inner.row_status.len()
+    }
+
+    /// Its steepest-edge weights, if it holds any (`drop_weights`).
+    #[getter]
+    fn weights<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f32>>> {
+        self.inner.weights.as_ref().map(|w| out(py, w.as_ref().clone()))
+    }
+
+    #[getter]
+    fn nbytes(&self) -> usize {
+        self.inner.nbytes()
+    }
+
+    fn drop_weights(&mut self) {
+        self.inner.weights = None;
     }
 
     #[getter]

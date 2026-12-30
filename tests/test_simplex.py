@@ -2028,6 +2028,49 @@ def test_lean_budgets_keep_the_optimum(monkeypatch, budget, threads):
 
 
 @pytest.mark.parametrize("make", [facility_location, generalised_assignment, _scaled_network_mip])
+def test_bases_keep_their_steepest_edge_weights(make):
+    """A solve leaves its weights in its basis; loading them reaches the same
+    optimum, and appended or dropped rows keep the others' weights."""
+    mip = make()
+    session = spx.SimplexSession(jm._tree_lp(mip))
+    lower, upper = mip.lower.copy(), mip.upper.copy()
+    status, x, _, _, basis, _, _ = session.solve_cold(lower, upper, mip.integrality)
+    m, n = mip.A.shape
+    weights = basis.weights
+    assert status == "optimal" and weights.size == m and np.all(weights > 0)
+    assert basis.nbytes == n + m + 4 * m
+
+    # Loaded and solved without a pivot, they come back as they were.
+    again = session.solve_node(lower, upper, mip.integrality, basis)
+    assert again[0] == "optimal" and again[5] == 0
+    np.testing.assert_allclose(again[4].weights, weights)
+
+    plain = basis.widened(m)
+    plain.drop_weights()
+    assert plain.weights is None and plain.nbytes == n + m and basis.weights is not None
+    for j in np.flatnonzero(mip.integrality & (np.abs(x - np.round(x)) > 1e-6))[:6]:
+        up = upper.copy()
+        up[j] = np.floor(x[j])
+        one = session.solve_node(lower, up, mip.integrality, basis)
+        two = session.solve_node(lower, up, mip.integrality, plain)
+        assert one[0] == two[0]
+        if one[0] == "optimal":
+            assert one[6] == pytest.approx(two[6], rel=1e-7, abs=1e-7)
+
+    # Two rows more (basic), then the first of them and a basic row dropped.
+    wide = basis.widened(m + 2)
+    np.testing.assert_array_equal(wide.weights, weights)
+    np.testing.assert_array_equal(wide.compacted(m, [1], m + 1).weights, [*weights, 1.0])
+    rows = np.asarray(basis.row_status)
+    base = next((k for k in range(m) if rows[k:].min() == rows[k:].max() == 1), None)
+    if base is not None and base < m:  # the last rows are basic: drop one
+        kept = list(range(1, m - base))
+        short = basis.compacted(base, kept, m - 1)
+        first = m - (m - base)
+        np.testing.assert_array_equal(short.weights, np.delete(weights, first))
+
+
+@pytest.mark.parametrize("make", [facility_location, generalised_assignment, _scaled_network_mip])
 def test_node_lp_stops_only_on_a_proven_cutoff(make):
     """A solve that stops at the cutoff has duals that prove it, by a bound no
     better than the LP's optimum; one that ends has its optimum below it."""

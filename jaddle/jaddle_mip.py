@@ -16951,7 +16951,7 @@ class _BranchAndBound:
                     self.trim_warm()
         self.update_memory_pressure()
         if node.lean_basis is not None and self.exact_basis_memory > 0:
-            self.lean_basis_bytes += self.mip.num_variables + (node.lean_rows or 0)
+            self.lean_basis_bytes += self.lean_basis_size(node)
             if self.lean_basis_bytes > self.lean_rescan_at:
                 self.trim_lean_bases()
 
@@ -16993,22 +16993,39 @@ class _BranchAndBound:
         self.pressure_switches += 1
         self.rekey()
 
+    def lean_basis_size(self, node):
+        """The bytes of a node's lean basis: a status for each column and
+        row, and its steepest-edge weights."""
+        size = getattr(node.lean_basis, "nbytes", None)
+        return self.mip.num_variables + (node.lean_rows or 0) if size is None else size
+
     def trim_lean_bases(self):
         """Hold the open nodes' lean bases (one byte a column and row each,
         shared ones once) to ``exact_basis_memory``, dropping the
         worst-bound nodes' to three quarters of it: such a node's LP starts
         from its thread's last basis instead."""
         holders, size = {}, {}
-        n = self.mip.num_variables
         for _, _, node in self.open:
             if node.lean_basis is not None:
                 key = id(node.lean_basis)
-                size.setdefault(key, n + (node.lean_rows or 0))
+                size.setdefault(key, self.lean_basis_size(node))
                 holders[key] = holders.get(key, 0) + 1
         total = sum(size.values())
         budget = self.exact_basis_memory
         if total > budget:
             worst = sorted(self.open, key=lambda entry: -entry[2].bound)
+            for _, _, node in worst:  # the weights first: a basis alone still starts warm
+                if total <= 0.75 * budget:
+                    break
+                if getattr(node.lean_basis, "weights", None) is not None:
+                    try:
+                        node.lean_basis.drop_weights()
+                    except RuntimeError:  # a worker is solving from it
+                        continue
+                    key = id(node.lean_basis)
+                    left = self.lean_basis_size(node)
+                    total -= size[key] - left
+                    size[key] = left
             for _, _, node in worst:
                 if total <= 0.75 * budget:
                     break

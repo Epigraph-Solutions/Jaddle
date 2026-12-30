@@ -67,9 +67,17 @@ pub enum VarStatus {
 pub struct CompactBasis {
     pub col_status: Vec<u8>,
     pub row_status: Vec<u8>,
+    /// Steepest-edge weights of the basic variables, columns then rows in
+    /// index order (rows appended since have none: 1). Shared by clones.
+    pub weights: Option<Arc<Vec<f32>>>,
 }
 
 impl CompactBasis {
+    pub fn nbytes(&self) -> usize {
+        let weights = self.weights.as_ref().map_or(0, |w| 4 * w.len());
+        self.col_status.len() + self.row_status.len() + weights
+    }
+
     /// Extend a basis from an older row count (`row_status.len() < new_m`)
     /// by marking appended cut rows basic (slack basic, `y_new = 0`).
     pub fn widened(&self, new_m: usize) -> Self {
@@ -80,6 +88,7 @@ impl CompactBasis {
         CompactBasis {
             col_status: self.col_status.clone(),
             row_status,
+            weights: self.weights.clone(),
         }
     }
 
@@ -119,9 +128,35 @@ impl CompactBasis {
             }
         }
         new_row_status.resize(new_m, HS_BASIC);
+        // A dropped row was basic: the other basic variables keep their
+        // weights, but the kept rows may come in another order.
+        let weights = self.weights.as_ref().map(|w| {
+            let basic = |status: &[u8]| status.iter().filter(|&&s| s == HS_BASIC).count();
+            let base = basic(&self.col_status) + basic(&self.row_status[..base_m]);
+            let mut at = base;
+            let of_cut: Vec<f32> = self.row_status[base_m..]
+                .iter()
+                .map(|&s| {
+                    let weight = w.get(at).copied().unwrap_or(1.0);
+                    at += (s == HS_BASIC) as usize;
+                    weight
+                })
+                .collect();
+            let mut new = w[..base.min(w.len())].to_vec();
+            new.resize(base, 1.0);
+            for &k in keep_cuts {
+                if k >= old_cuts {
+                    new.push(1.0);
+                } else if self.row_status[base_m + k] == HS_BASIC {
+                    new.push(of_cut[k]);
+                }
+            }
+            Arc::new(new)
+        });
         Some(CompactBasis {
             col_status: self.col_status.clone(),
             row_status: new_row_status,
+            weights,
         })
     }
 }
@@ -469,9 +504,14 @@ impl SimplexSolver {
                 _ => HS_UPPER,
             };
         }
+        let weights = (0..n + m)
+            .filter(|&v| self.status[v] == VarStatus::Basic)
+            .map(|v| self.dse[self.var_pos[v]] as f32)
+            .collect();
         CompactBasis {
             col_status,
             row_status,
+            weights: Some(Arc::new(weights)),
         }
     }
 
@@ -707,6 +747,14 @@ impl SimplexSolver {
             self.compute_exact_dse();
         } else {
             self.dse.fill(1.0);
+            if let Some(weights) = &basis.weights {
+                // `basic_var` was filled in the weights' order.
+                for (d, &w) in self.dse.iter_mut().zip(weights.iter()) {
+                    if w.is_finite() {
+                        *d = (w as f64).max(MIN_DSE);
+                    }
+                }
+            }
         }
         self.has_basis = true;
         Ok(true)

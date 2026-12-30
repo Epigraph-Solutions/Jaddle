@@ -36,6 +36,9 @@
   - A node LP stops as soon as its duals prove the cutoff, instead of going on
     to its optimum: 17.1 pivots an LP are now 14.9 on timtab1.
     `result["lean_tree"]["cutoff_stops"]` counts the stops.
+  - Queued nodes keep their steepest-edge weights with their bases, as 32-bit
+    floats. On rococoC10-001000, 57.6 pivots an LP are now 45.7. Under memory
+    pressure the weights go before the bases.
   - `result["lean_tree"]` has `strong_pivots`, `strong_skipped`,
     `conflict_seconds`, `conflict_off` and `native_seconds`.
 
