@@ -2783,3 +2783,54 @@ def test_lean_tree_repairs_points_without_pdhg(monkeypatch, seed):
     assert mip.is_feasible(search.incumbent[1], search.feas_tol)
     fixed = np.where(mip.integrality, 0.0, mip.lower)  # nothing open: no point
     assert search.exact_repair(fixed, np.where(mip.integrality, 0.0, mip.upper)) is None
+
+
+def test_bounds_crossed_by_rounding_are_not_an_empty_box():
+    # A continuous column at [0, -5e-10], as propagation leaves it, is fixed;
+    # one crossed by more is empty.
+    # min -x0 - x1  s.t.  x0 + x1 <= 1.5,  0 <= x <= 1
+    A_eq, b_eq = sp.csc_matrix((0, 2)), np.zeros(0)
+    A_ineq, b_ineq = sp.csc_matrix(np.array([[1.0, 1.0]])), np.array([1.5])
+    lp = LP(np.array([-1.0, -1.0]), A_eq, b_eq, A_ineq, b_ineq, np.zeros(2), np.ones(2))
+    mip = jm.MIP(lp, np.zeros(2, bool))
+    session = spx.SimplexSession(jm._tree_lp(mip))
+    is_int = np.zeros(2, bool)
+    cold = session.solve_cold(np.zeros(2), np.ones(2), is_int)
+    basis = cold[4]
+    lower = np.zeros(2)
+    for start in (basis, None):  # loaded, and changed in place
+        out = session.solve_node(lower, np.array([-5e-10, 1.0]), is_int, basis=start)
+        assert out[0] == "optimal"
+        np.testing.assert_allclose(out[1], [0.0, 1.0], atol=1e-6)
+    assert session.solve_node(lower, np.array([-1e-2, 1.0]), is_int, basis=basis)[0] == "infeasible"
+
+
+@pytest.mark.parametrize("plunge_depth", [0, 60])
+def test_lean_leaf_whose_rounding_costs_is_split(plunge_depth):
+    # x <= 1e6 y carries the demand of 0.5 at y = 5e-7, integral to the
+    # tolerance. Rounded to y = 0 the dear z serves it (1.5 a pair), and y = 1
+    # costs 1: closing the node on its LP point called 1.5 a pair optimal.
+    pairs = 4
+    n = 3 * pairs  # x, z, y of each pair
+    A_eq, A_ineq = np.zeros((pairs, n)), np.zeros((pairs, n))
+    c, is_int = np.zeros(n), np.zeros(n, bool)
+    for k in range(pairs):
+        x, z, y = 3 * k, 3 * k + 1, 3 * k + 2
+        A_eq[k, [x, z]] = 1.0
+        A_ineq[k, [x, y]] = 1.0, -1e6
+        c[z], c[y], is_int[y] = 3.0, 1.0, True
+    mip = jm.MIP(
+        LP(
+            c, sp.csc_matrix(A_eq), np.full(pairs, 0.5),
+            sp.csc_matrix(A_ineq), np.zeros(pairs), np.zeros(n), np.ones(n),
+        ),
+        is_int,
+    )
+    result = solve(
+        mip, tree="lean", lean_threads=1, presolve=False, propagate=False,
+        coefficient_tightening=False, cuts=False, plunge_depth=plunge_depth,
+        max_seconds=60.0,
+    )
+    assert result["status"] == "optimal"
+    assert result["objective"] == pytest.approx(pairs)
+    assert result["gap"] <= 1e-4

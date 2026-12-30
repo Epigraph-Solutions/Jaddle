@@ -3923,6 +3923,30 @@ def test_with_rows_never_tightens_a_cut():
     assert mip.rows_with(row, [rhs])[1][-1] >= rhs
 
 
+def test_host_rows_are_exact_at_float32():
+    # The device LP may hold float32; bounds, propagation and HiGHS read the
+    # host rows, and a rounded cut there cuts off feasible points.
+    rng = np.random.default_rng(3)
+    A = rng.normal(size=(4, 3)) * 7
+    b = rng.normal(size=4) * 7
+    lower, upper = np.array([0.0, 0.1, -0.7]), np.array([3.0, 5.3, 9.9])
+    with jl.jo.local_settings(precision="float32"):
+        mip = jm.MIP(
+            jm.LP(np.array([0.1, 0.2, 0.3]), A[:1], b[:1], A[1:], b[1:], lower, upper),
+            [True, False, False],
+        )
+        cut, rhs = rng.normal(size=(1, 3)), 5.480769230769231
+        more = mip.with_rows(cut, [rhs])
+        boxed = jm.MIP(more.lp, more.integrality, host=more, box=(lower, upper))
+    assert more.lp.c.dtype == np.float32
+    for m in (more, boxed):
+        assert np.array_equal(m.A.toarray(), np.vstack([A, cut]))
+        assert np.array_equal(m.b, np.append(b, rhs))
+        assert np.array_equal(m.lower, lower) and np.array_equal(m.upper, upper)
+    # The device's inequality rows are only ever looser.
+    assert np.all(np.asarray(more.lp.b_ineq, np.float64) >= more.b[1:])
+
+
 def test_lifting_beats_the_extended_cover():
     # 8 x0 + 8 x1 + 8 x2 + 3 x3 + 3 x4 <= 17 at (0.9, 0.9, 0.9, 0, 0): the
     # extended cover of {0, 1, 2} adds nothing (no item weighs 8). Lifting
@@ -5838,9 +5862,9 @@ def test_strong_backend_is_checked():
 
 def test_reliability_branching_in_float32():
     mip = general_integer()
-    # Without cut post-processing, which closes this instance at the root
-    # (no branching, so no strong branching to test).
-    result = solve(mip, branching="reliability", precision="float32", cut_postprocess=False)
+    # Without cuts, which close this instance at the root (no branching, so no
+    # strong branching to test).
+    result = solve(mip, branching="reliability", precision="float32", cuts=False)
     assert_solved(result, mip, reference(mip))
     assert result["strong_branch_lps"] > 0
 
@@ -11857,6 +11881,76 @@ def test_checkpoint_keeps_unresolved_floor(tmp_path):
     resumed = solve(mip, resume_from=path)
     assert resumed["status"] == "unresolved"
     assert resumed["unresolved_nodes"] >= 1
+
+
+def test_bounds_crossed_by_rounding_do_not_empty_a_node(monkeypatch):
+    # Propagation lets crossed continuous bounds meet halfway, here just
+    # below the root's lower bound. Taken for empty, the node was closed with
+    # the optimum in it (binkar10_1: a flow column at [0, -5e-10]).
+    mip = facility_location(seed=5, n_fac=4, n_cust=6)
+    search = search_for(mip, monkeypatch)
+    search.root_lower = np.array(mip.lower, np.float64)
+    search.root_upper = np.array(mip.upper, np.float64)
+    cont = int(np.flatnonzero(~search.is_int)[0])
+    whole = int(np.flatnonzero(search.is_int)[0])
+    base = search.root_lower[cont]
+
+    def expand(col, value):
+        at = np.array([col], np.int32)
+        return search.expand((at, np.array([value]), np.array([value])))
+
+    lower, upper = expand(cont, base - 5e-10)
+    assert lower[cont] == upper[cont] == base
+    lower, upper = expand(cont, base - 1e-2)  # really empty
+    assert lower[cont] > upper[cont]
+    lower, upper = expand(whole, search.root_lower[whole] - 1.0)
+    assert lower[whole] > upper[whole]
+
+
+def _at_the_tolerance(monkeypatch, short):
+    """A search with an incumbent and a feed whose bound is ``short``
+    (relative) below the cutoff, ready for ``result``."""
+    mip = knapsack()
+    search = search_for(mip, monkeypatch, mip_rel_gap=1e-3)
+    search.objective_step = None
+    x = np.zeros(mip.num_variables)
+    search.incumbent = (-1000.0 - mip.offset, x)
+    search.active_bound = search.active_proven = np.inf
+    bound = search.cutoff() - short * 1001.0
+
+    class Feed:
+        name, contradiction, source = "HiGHS", None, "h"
+        infeasible = optimal = staticmethod(lambda: False)
+
+    Feed.bound = staticmethod(lambda: bound)
+    return search, Feed()
+
+
+def test_a_bound_at_the_cutoff_closes_the_gap(monkeypatch):
+    # Regions close at the cutoff itself, so the gap comes out as
+    # ``mip_rel_gap`` give or take a rounding error (binkar10_1:
+    # 0.001000000000000016), which counts as closed, and no more than that.
+    search, feed = _at_the_tolerance(monkeypatch, 1e-12)
+    assert feed.bound() < search.cutoff()
+    assert search.feed_closed(feed)
+    assert search.gap(feed.bound()) == search.rel_gap
+    search, feed = _at_the_tolerance(monkeypatch, 1e-6)
+    assert not search.feed_closed(feed)
+    assert search.gap(feed.bound()) > search.rel_gap
+
+
+@pytest.mark.parametrize("short, status", [(0.0, "optimal"), (1e-3, "unresolved")])
+def test_a_feeds_proof_covers_unresolved_nodes(monkeypatch, short, status):
+    # The main loop ends on the global bound, which a feed's can hold: its
+    # own unresolved nodes then no longer matter.
+    search, feed = _at_the_tolerance(monkeypatch, short)
+    search.unresolved_nodes = 1
+    search.unresolved_floor = search.cutoff() - 5.0
+    search.close(search.unresolved_floor)
+    search.retired_feed_floor = feed.bound()
+    result = search.result("optimal")
+    assert result["status"] == status
+    assert result["converged"] == (status == "optimal")
 
 
 # -- status / node_queue / shutdown ----------------------------------------------

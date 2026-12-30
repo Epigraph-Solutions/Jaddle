@@ -1022,6 +1022,7 @@ impl PySimplexSession {
             Some((xv, b, rig, prov)) => d.set_item("incumbent", (out(py, xv), b, rig, prov))?,
             None => d.set_item("incumbent", py.None())?,
         }
+        d.set_item("incumbent_node", res.incumbent_node.map(pack_child).transpose()?)?;
         let mut py_sibs = Vec::with_capacity(res.siblings.len());
         for s in res.siblings {
             py_sibs.push(pack_child(s)?);

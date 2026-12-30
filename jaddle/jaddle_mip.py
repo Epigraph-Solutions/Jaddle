@@ -75,14 +75,41 @@ class MIP:
     splits them only with ``solve(branch_implied=True)``. They count as integral only for the objective's step
     (``objective_step``), as HiGHS's "objective function is integral" does.
     Default: none.
+
+    The host copies (``c``, ``A``, ``b``, ``lower``, ``upper``) that bounds,
+    propagation and HiGHS use are the model's own float64 numbers, whatever
+    dtype the device LP stores. A ``JaddleLP`` brings only its device
+    numbers: ``host`` is then the ``MIP`` of the same rows and objective to
+    take the exact ones from, and ``box`` the exact ``(lower, upper)``.
     """
 
-    def __init__(self, lp, integrality, offset=0.0, maximise=False, implied=None):
-        exact_c = None
+    def __init__(
+        self,
+        lp,
+        integrality,
+        offset=0.0,
+        maximise=False,
+        implied=None,
+        host=None,
+        box=None,
+    ):
+        # Read back from a float32 device LP, a cut's coefficients are half an
+        # ulp off, and the row cuts off feasible points by up to 5e-7: node
+        # LPs in tight boxes were then infeasible with the optimum inside.
+        exact = None
+        if host is not None:
+            exact = host.c, host.A, host.b, host.n_eq
         if isinstance(lp, LP):
-            # The objective at full width: the device LP may store it at
-            # float32, which moves a value of 1e5 by a few 1e-3.
-            exact_c = np.array(lp.c, dtype=np.float64)
+            exact = _host_rows(lp)
+            box = (lp.lower_bounds, lp.upper_bounds)
+            if exact is not None:
+                # The device's rows may only be looser than the model's.
+                dtype = jl._model_dtype()
+                b_ineq = _round_up(lp.b_ineq, dtype)
+                lp = LP(
+                    lp.c, lp.A_eq, lp.b_eq, lp.A_ineq, b_ineq,
+                    lp.lower_bounds, lp.upper_bounds, cones=lp.cones,
+                )
             lp = jl.to_jaddle_sparse(lp)
         elif not isinstance(lp, JaddleLP):
             raise TypeError(f"lp must be an LP or JaddleLP, not {type(lp).__name__}")
@@ -104,15 +131,17 @@ class MIP:
         self.offset = float(offset)
         self.maximise = bool(maximise)
 
-        lower = np.array(lp.lower_bounds, dtype=np.float64)
-        upper = np.array(lp.upper_bounds, dtype=np.float64)
+        if box is None:
+            box = (lp.lower_bounds, lp.upper_bounds)
+        lower = np.array(box[0], dtype=np.float64)
+        upper = np.array(box[1], dtype=np.float64)
         lower[integrality] = np.ceil(lower[integrality] - _ROUND_SLACK)
         upper[integrality] = np.floor(upper[integrality] + _ROUND_SLACK)
+        dtype = lp.c.dtype
         if not (
-            np.array_equal(lower, np.asarray(lp.lower_bounds))
-            and np.array_equal(upper, np.asarray(lp.upper_bounds))
+            np.array_equal(lower.astype(dtype), np.asarray(lp.lower_bounds))
+            and np.array_equal(upper.astype(dtype), np.asarray(lp.upper_bounds))
         ):
-            dtype = lp.c.dtype
             lp = lp.with_values(
                 lp.values()._replace(
                     lower_bounds=jnp.asarray(lower, dtype),
@@ -122,19 +151,11 @@ class MIP:
         self.lp = lp
 
         # Float64 host copies, for propagation, bounds and feasibility checks.
-        host = lp.to_scipy()
-        self.c = (
-            exact_c
-            if exact_c is not None and exact_c.shape == host.c.shape
-            else np.asarray(host.c, dtype=np.float64)
+        self.c, self.A, self.b, self.n_eq = (
+            _host_rows(lp.to_scipy()) if exact is None else exact
         )
-        self.n_eq = host.A_eq.shape[0]
-        self.A = sp.vstack([host.A_eq, host.A_ineq], format="csr")
-        self.A.eliminate_zeros()
-        self.b = np.concatenate([host.b_eq, host.b_ineq]).astype(np.float64)
-        self.row_lower = np.concatenate(
-            [host.b_eq, np.full(host.b_ineq.shape, -np.inf)]
-        ).astype(np.float64)
+        self.row_lower = self.b.copy()
+        self.row_lower[self.n_eq :] = -np.inf
         self.row_upper = self.b.copy()
         self.lower, self.upper = lower, upper
         # Column names (``from_highs`` sets them), used by the learned LNS
@@ -184,16 +205,13 @@ class MIP:
     def with_rows(self, A_rows, b_rows):
         """A ``MIP`` with the rows ``A_rows x <= b_rows`` appended to the
         inequality rows. Explicit zero entries of ``A_rows`` are kept in the
-        device LP (they pad its shape). The new right-hand sides are rounded
-        up to the LP's dtype (``_round_up``), so a cut stored at float32 is
-        never tighter than the cut."""
-        b_rows = _round_up(b_rows, self.lp.c.dtype)
+        device LP (they pad its shape)."""
         lp = LP(
             self.c,
             self.A[: self.n_eq].tocsc(),
             self.b[: self.n_eq],
             sp.vstack([self.A[self.n_eq :], sp.csr_matrix(A_rows)], format="csr"),
-            np.concatenate([self.b[self.n_eq :], b_rows]),
+            np.concatenate([self.b[self.n_eq :], np.asarray(b_rows, np.float64)]),
             self.lower,
             self.upper,
         )
@@ -201,19 +219,33 @@ class MIP:
 
     def rows_with(self, A_rows, b_rows):
         """``(A, b)`` as ``with_rows(A_rows, b_rows)`` holds them on the host,
-        without building its device LP: the new rows' numbers pass through
-        the LP's dtype, as the device copy rounds them."""
-        dtype = self.lp.c.dtype
+        without building its device LP."""
         rows = sp.csr_matrix(A_rows, dtype=np.float64)
         rows.sum_duplicates()
-        rows.data = np.asarray(rows.data, dtype).astype(np.float64)
         A = sp.vstack([self.A, rows], format="csr")
         A.eliminate_zeros()
-        return A, np.concatenate([self.b, _round_up(b_rows, dtype)])
+        return A, np.concatenate([self.b, np.asarray(b_rows, np.float64)])
 
     def is_feasible(self, x, tol=1e-6):
         """Whether every entry of ``violation(x)`` is at most ``tol``."""
         return all(v <= tol for v in self.violation(x).values())
+
+
+def _host_rows(lp):
+    """``(c, A, b, n_eq)`` of an ``LP`` of NumPy and SciPy arrays in float64,
+    the equality rows first, or ``None`` if its matrices are neither."""
+    blocks = []
+    for A in (lp.A_eq, lp.A_ineq):
+        if not (sp.issparse(A) or isinstance(A, np.ndarray)):
+            return None
+        blocks.append(sp.csr_matrix(A, dtype=np.float64))
+    A = sp.vstack(blocks, format="csr")
+    A.sum_duplicates()
+    A.eliminate_zeros()
+    b = np.concatenate(
+        [np.asarray(v, np.float64).reshape(-1) for v in (lp.b_eq, lp.b_ineq)]
+    )
+    return np.array(lp.c, dtype=np.float64), A, b, blocks[0].shape[0]
 
 
 def _round_up(values, dtype):
@@ -8306,6 +8338,11 @@ def integer_roundings(x, integrality, lower, upper, snap=1e-6):
     return out
 
 
+# Rounding allowed between a bound and the cutoff, relative to the incumbent,
+# before the gap counts as open (``_BranchAndBound.gap_closed``).
+_GAP_ROUNDOFF = 1e-9
+
+
 def _relative_gap(value, bound):
     """The relative gap between an incumbent's min-form ``value`` and a
     lower ``bound`` (both with the objective's offset)."""
@@ -10350,7 +10387,7 @@ class _LeanFeed:
                     if st == "optimal" and search.unresolved_nodes == 0:
                         if search.incumbent is not None:
                             gap_closed = np.isfinite(pb) and (
-                                search.round_bound(pb) >= search.cutoff()
+                                search.gap_closed(search.round_bound(pb))
                             )
                             if tree_empty or gap_closed:
                                 self.status = "Optimal"
@@ -16423,7 +16460,7 @@ class _BranchAndBound:
             return False
         if feed.optimal() or feed.infeasible():
             return True
-        return self.incumbent is not None and self.round_bound(feed.bound()) >= self.cutoff()
+        return self.gap_closed(self.round_bound(feed.bound()))
 
     def start_highs_feed(self):
         """Start the outside solvers asked for (``feed_highs``,
@@ -16912,6 +16949,17 @@ class _BranchAndBound:
         q = bound / step
         return step * math.ceil(q - 1e-6 - 1e-9 * abs(q))
 
+    def gap_closed(self, bound):
+        """Whether ``bound`` puts the incumbent within the gaps, so the
+        search is over. Regions close at the cutoff itself, so the last bound
+        is often the cutoff to the last digit, and another solver's (or one
+        from an incumbent a rounding error apart) can fall just short of it:
+        hence the ``_GAP_ROUNDOFF`` allowance."""
+        if self.incumbent is None:
+            return False
+        slack = _GAP_ROUNDOFF * (1.0 + abs(self.incumbent[0] + self.mip.offset))
+        return bound >= self.cutoff() - slack
+
     def cutoff_bound(self):
         """The bound of a region shown to hold no solution below the cutoff."""
         return self.round_bound(self.cutoff())
@@ -16925,7 +16973,7 @@ class _BranchAndBound:
         lane had the bound at 302 with the root LP's at 129, and the rounds,
         root heuristics and root strong branching ran 22 s past an
         incumbent of 302."""
-        return self.incumbent is not None and self.global_bound() >= self.cutoff()
+        return self.gap_closed(self.global_bound())
 
     def global_bound(self):
         bound = max(self.frontier_bound(), self.highs_floor())
@@ -17230,7 +17278,11 @@ class _BranchAndBound:
         if self.incumbent is None:
             return np.inf
         offset = self.mip.offset
-        return _relative_gap(self.incumbent[0] + offset, bound + offset)
+        gap = _relative_gap(self.incumbent[0] + offset, bound + offset)
+        # A bound at the cutoff is ``rel_gap`` away: not a rounding error more.
+        if self.rel_gap < gap <= self.rel_gap + _GAP_ROUNDOFF:
+            return self.rel_gap
+        return gap
 
     def model_value(self, value):
         """A min-form value (without offset) in the model's own sense."""
@@ -18543,7 +18595,10 @@ class _BranchAndBound:
         # Min form with the base's offset: HiGHS's objective is this
         # search's value plus ``base.offset``, and so is the reduced MIP's
         # (its own value plus its offset).
-        boxed = MIP(lp, self.is_int, base.offset, False, base.implied)
+        boxed = MIP(
+            lp, self.is_int, base.offset, False, base.implied,
+            host=base, box=(self.lp_lower(lower), self.lp_upper(upper)),
+        )
         try:
             model = to_highs(boxed)
             # Named by index: the reduced MIP's names say which of these
@@ -19908,6 +19963,16 @@ class _BranchAndBound:
             idx, lo, up = changes
             lower[idx] = np.maximum(lo, lower[idx])
             upper[idx] = np.minimum(up, upper[idx])
+            crossed = lower[idx] > upper[idx]
+            if crossed.any():
+                # Continuous bounds crossed by rounding error, not empty:
+                # propagation lets them meet a hair outside the root box.
+                # (Closing the node there lost binkar10_1's optimum, at
+                # [0, -5e-10].)
+                at = idx[crossed]
+                near = lower[at] <= upper[at] + self.feas_tol * (1.0 + np.abs(upper[at]))
+                at = at[near & ~self.is_int[at]]
+                upper[at] = lower[at]
         return lower, upper
 
     def compress(self, lower, upper):
@@ -21686,7 +21751,10 @@ class _BranchAndBound:
                     status = "unresolved"
                 else:
                     status = "infeasible"
-            elif self.unresolved_floor < self.cutoff():
+            elif self.unresolved_floor < self.cutoff() and not self.gap_closed(
+                self.highs_floor()
+            ):
+                # (A feed's bound covers the whole MIP, those nodes too.)
                 status = "unresolved"
         elif status == "optimal_highs":
             # HiGHS's proof (``feed_highs``) covers the whole MIP.
@@ -25538,7 +25606,10 @@ class _BranchAndBound:
                 upper_bounds=jnp.asarray(upper, dtype),
             )
         )
-        sub_mip = MIP(lp, self.is_int, base.offset, base.maximise, base.implied)
+        sub_mip = MIP(
+            lp, self.is_int, base.offset, base.maximise, base.implied,
+            host=base, box=(lower, upper),
+        )
         started = time.time()
         settings = dict(
             self.settings,
@@ -29289,7 +29360,7 @@ class _BranchAndBound:
                     self.nodes % 20 == 0 or self.incumbent[0] != checked
                 ):
                     checked = self.incumbent[0]
-                    if self.global_bound() >= self.cutoff():
+                    if self.gap_closed(self.global_bound()):
                         break
                 if not self.tighten_root():
                     self.close_all()
@@ -29976,7 +30047,7 @@ class _BranchAndBound:
                     if due:
                         checked, checked_at = self.incumbent[0], now
                         scan_started = time.perf_counter()
-                        closed = self.global_bound() >= self.cutoff()
+                        closed = self.gap_closed(self.global_bound())
                         scan_seconds = time.perf_counter() - scan_started
                     if self.levels_settled():
                         stop.set()
@@ -30027,7 +30098,7 @@ class _BranchAndBound:
         if status == "optimal" and state["node_limit"]:
             status = "node_limit"
         if status == "optimal" and (self.open or self.lean_active):
-            if not (self.incumbent is not None and self.global_bound() >= self.cutoff()):
+            if not self.gap_closed(self.global_bound()):
                 if self.interrupt.is_set():
                     status = "interrupted"
                 elif self.out_of_time():
@@ -30577,10 +30648,13 @@ class _BranchAndBound:
             inc = res["incumbent"]
             if inc is not None:
                 ix, ibound, irig, iprov = inc
-                if not self.try_incumbent(ix, "T", None):
-                    self.unresolved_nodes += 1
-                    self.unresolved_floor = min(self.unresolved_floor, ibound)
-                self.close(ibound, irig, iprov)
+                leaf = res["incumbent_node"]
+                ilo, iup, _, _, _, idepth, ibranch, ibasis = leaf
+                self._lean_integral_leaf(
+                    ix, max(ibound, node.bound), irig, max(iprov, node.proven),
+                    ilo, iup, idepth, ibranch,
+                    (ibasis, m) if rows["epoch"] == self.lean_epoch else None,
+                )
 
             cur_cutoff = self.cutoff()
             same_epoch = rows["epoch"] == self.lean_epoch
@@ -30658,6 +30732,59 @@ class _BranchAndBound:
                 pc_sum, pc_count, max(0, plunge_left - len(raw_sibs)), False,
             )
         return None
+
+    def _lean_integral_leaf(
+        self, x, bound, rigorous, proven, lower, upper, depth, branch, warm
+    ):
+        """Settle a lean node whose LP point ``x`` is integral (to
+        ``int_tol``), under the lock: ``x`` rounded is offered as an
+        incumbent, and the node closes if that reaches its bound. It need
+        not: behind a large capacity the last 1e-6 of a binary carries flow,
+        and rounding it costs (binkar10_1's optimum by 1.6, 0.024%), or the
+        rounded point is infeasible. Better points may then be left in the
+        box, and closing it would hold the bound there for good, so it is
+        split on the integer furthest from its rounding, as the device
+        tree's are (``evaluate``). ``warm``: the node's basis and its rows,
+        or ``None``."""
+        feasible = self.try_incumbent(x, "T", None)
+        if feasible and self.incumbent is not None:
+            # With (nearly) no gap allowed, rounding error is not a gap.
+            value = self.incumbent[0]
+            target = min(self.cutoff(), value - 1e-6 * (1.0 + abs(value + self.mip.offset)))
+        else:
+            target = self.cutoff()  # ``initial_cutoff`` or none
+        free = np.flatnonzero(self.is_int & (lower < upper))
+        if bound >= target or free.size == 0:
+            if not feasible:
+                # Every integer fixed, off the rows' tolerance: unproven.
+                self.unresolved_nodes += 1
+                self.unresolved_floor = min(self.unresolved_floor, bound)
+            self.close(bound, rigorous, proven)
+            return
+        off = np.abs(x[free] - np.round(x[free]))
+        if off.max() > 1e-12:
+            var = int(free[np.argmax(off)])
+        else:
+            var = self.integral_split_variable(x, lower, upper, (0.0, self.mip.c))
+        self.integral_splits += 1
+        self.bound_rigorous &= rigorous
+        at = round(float(x[var]))
+        below = at if at < upper[var] else at - 1  # the down side's upper bound
+        for down in (True, False):
+            lo, up = lower.copy(), upper.copy()
+            if down:
+                up[var] = below
+            else:
+                lo[var] = below + 1
+            # No pseudocost is learnt from it (no parent value).
+            child = _Node(
+                bound, depth + 1, self.compress(lo, up), None,
+                (var, down, 0.0, None), proven=proven,
+            )
+            if warm is not None and warm[0] is not None:
+                child.lean_basis, child.lean_rows = warm
+                child.lean_epoch = self.lean_epoch
+            self.push(child)
 
     def _lean_node(
         self, session, worker_state, cols, rows, node, lock, pc_sum, pc_count,
@@ -30924,11 +31051,11 @@ class _BranchAndBound:
                 return None
             if not fractional.any():
                 stats["leaves"] += 1
-                if not self.try_incumbent(x, "T", None):
-                    # Integral, but off the rows' tolerance: unproven.
-                    self.unresolved_nodes += 1
-                    self.unresolved_floor = min(self.unresolved_floor, bound)
-                self.close(bound, rigorous, node.proven)
+                self._lean_integral_leaf(
+                    x, bound, rigorous, node.proven, lower, upper, node.depth,
+                    node.branch,
+                    (basis, m) if rows["epoch"] == self.lean_epoch else None,
+                )
                 return None
             points = self.lean_cut_points
             if points is not None:
@@ -33586,6 +33713,8 @@ def _solve_model(model, presolve, precision, highs_options, feasibility_toleranc
                         mip.offset,
                         mip.maximise,
                         mip.implied,
+                        host=mip,
+                        box=(mip.lower, mip.upper),
                     )
                     mip.col_names = model.col_names
         else:

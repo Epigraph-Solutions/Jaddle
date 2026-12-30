@@ -110,6 +110,24 @@
   picture that agrees with them, and uses the duals to prove whether a faint spot is
   there. The first example to use `jl.Cones` directly.
 
+### Fixed
+
+- `jm.solve` could stop at exactly `mip_rel_gap` without converging. Nodes
+  close at the cutoff the gap gives, so the last bound can equal the tolerance,
+  or be a rounding error over it. Such a bound now counts as closing the gap,
+  and a feed's proof now covers nodes the main search left unresolved.
+- The lean tree could lose the optimum and report a worse point as optimal
+  (binkar10_1: 6746.76, where the optimum is 6742.20). Four causes:
+  - With 32-bit JAX (the default without `configure_jax("float64")`), the rows
+    and cuts that bounds, propagation and HiGHS use were rounded to float32. They
+    are now the model's own float64 numbers.
+  - A node whose continuous bounds crossed by a rounding error was taken as
+    empty.
+  - A node with an integral LP point was closed at the LP's bound even when the
+    rounded point cost more. It is now split until the bound proves it.
+  - Gomory cuts treated rounding-size coefficients as zero, and could cut off
+    feasible points by about 1e-8.
+
 ## 0.7.0
 
 ### Added

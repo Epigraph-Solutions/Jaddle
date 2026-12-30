@@ -5196,6 +5196,11 @@ def __profile_dtypes():
     return float_dtype, jnp.promote_types(float_dtype, jnp.float32)
 
 
+def _model_dtype():
+    """The dtype ``to_jaddle_sparse`` stores an LP's numbers in."""
+    return __profile_dtypes()[0]
+
+
 def __pad_empty_blocks(lp):
     """Give an empty constraint block a single all-zero row (``0 = 0`` /
     ``0 <= 0``) so downstream code never sees a zero-size constraint class.

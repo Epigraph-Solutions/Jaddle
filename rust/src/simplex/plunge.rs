@@ -593,7 +593,10 @@ pub struct PlungeOutput {
     pub fixings: usize,
 
     pub closed_leaves: Vec<(f64, bool, f64)>,
+    /// An integral LP point: `(x, bound, rigorous, proven)`, and its node,
+    /// for when rounding `x` costs too much to close it.
     pub incumbent: Option<(Vec<f64>, f64, bool, f64)>,
+    pub incumbent_node: Option<PlungeChild>,
     pub siblings: Vec<PlungeChild>,
     pub continuation: Option<(PlungeChild, bool)>,
     pub fallback: Option<PlungeFallback>,
@@ -761,6 +764,7 @@ pub fn run_plunge(
         fixings: 0,
         closed_leaves: Vec::new(),
         incumbent: None,
+        incumbent_node: None,
         siblings: Vec::new(),
         continuation: None,
         fallback: None,
@@ -997,6 +1001,16 @@ pub fn run_plunge(
         }
         if frac_vars.is_empty() {
             out.leaves += 1;
+            out.incumbent_node = Some(PlungeChild {
+                lower: cur_lo,
+                upper: cur_up,
+                bound,
+                proven,
+                estimate: bound,
+                depth: cur_depth,
+                branch: cur_branch,
+                basis: node_basis,
+            });
             out.incumbent = Some((x, bound, rigorous, proven));
             break;
         }

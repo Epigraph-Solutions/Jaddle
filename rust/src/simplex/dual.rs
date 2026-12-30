@@ -75,6 +75,14 @@ pub struct CompactBasis {
     pub cuts: Option<Arc<CutRows>>,
 }
 
+/// Whether bounds leave a box empty: crossed by more than the rounding error
+/// propagation can leave between two continuous bounds. (Crossed integer
+/// bounds are at least 1 apart.)
+#[inline]
+fn bounds_cross(lo: f64, up: f64) -> bool {
+    lo > up + (1e-6 * (1.0 + up.abs())).min(0.5)
+}
+
 impl CompactBasis {
     pub fn nbytes(&self) -> usize {
         let weights = self.weights.as_ref().map_or(0, |w| 4 * w.len());
@@ -640,10 +648,11 @@ impl SimplexSolver {
         self.orig_up.copy_from_slice(upper);
         for j in 0..n {
             let (lo, up) = (lower[j], upper[j]);
-            if lo > up + 1e-12 {
+            if bounds_cross(lo, up) {
                 return Ok(false);
             }
             let (lo, up) = if lo > up { (lo, lo) } else { (lo, up) };
+            self.orig_up[j] = up;
             let inv_cs = self.lp.inv_col_scale[j];
             self.sc_lo[j] = if lo.is_finite() { lo * inv_cs } else { -INF };
             self.sc_up[j] = if up.is_finite() { up * inv_cs } else { INF };
@@ -823,7 +832,7 @@ impl SimplexSolver {
         self.changed_cols.clear();
         if was_perturbed {
             for j in 0..n {
-                if lower[j] > upper[j] + 1e-12 {
+                if bounds_cross(lower[j], upper[j]) {
                     return Ok(false);
                 }
                 self.changed_cols.push(j);
@@ -835,7 +844,7 @@ impl SimplexSolver {
                 if lo == self.orig_lo[j] && up == self.orig_up[j] {
                     continue;
                 }
-                if lo > up + 1e-12 {
+                if bounds_cross(lo, up) {
                     return Ok(false);
                 }
                 self.changed_cols.push(j);
@@ -1080,7 +1089,7 @@ impl SimplexSolver {
     /// + immediate dual objective lift! Returns `false` if `[new_lo, new_up]`
     /// is empty.
     pub fn tighten_col_bound(&mut self, col: usize, new_lo: f64, new_up: f64) -> bool {
-        if new_lo > new_up + 1e-12 {
+        if bounds_cross(new_lo, new_up) {
             return false;
         }
         let (new_lo, new_up) = if new_lo > new_up {
@@ -1406,7 +1415,7 @@ impl SimplexSolver {
         self.last_farkas = None;
         for j in 0..n {
             let (lo, up) = (lower[j], upper[j]);
-            if lo > up + 1e-12 {
+            if bounds_cross(lo, up) {
                 return SolveOutcome {
                     status: SolveStatus::Infeasible,
                     pivots: 0,
@@ -1764,7 +1773,7 @@ impl SimplexSolver {
         self.good_basis.clear();
         for j in 0..n {
             let (lo, up) = (lower[j], upper[j]);
-            if lo > up + 1e-12 {
+            if bounds_cross(lo, up) {
                 return SolveOutcome {
                     status: SolveStatus::Infeasible,
                     pivots: 0,
@@ -3288,12 +3297,13 @@ impl SimplexSolver {
             // 5. Shift nonbasic structurals to finite ROOT bounds for global validity!
             let mut tilde_b = rhs_row;
             shifted.clear();
+            // The row must hold exactly, so rounding error left on the basic
+            // columns is shifted too (as continuous, `x_k`'s past its 1):
+            // taken for 0 it made cuts that cut points off by up to 5e-8.
             for &j in &abar.indices {
-                if self.status[j] == VarStatus::Basic {
-                    continue;
-                }
-                let aj = abar.values[j];
-                if aj.abs() <= 1e-12 {
+                let basic = self.status[j] == VarStatus::Basic;
+                let aj = if j == k { abar.values[j] - 1.0 } else { abar.values[j] };
+                if aj == 0.0 {
                     continue;
                 }
                 let (rlo, rup) = (root_lower[j], root_upper[j]);
@@ -3318,7 +3328,7 @@ impl SimplexSolver {
                     (rlo, 1.0_f64, aj)
                 };
                 tilde_b -= aj * bound;
-                let t_is_int = is_int[j] && (bound - bound.round()).abs() <= 1e-9;
+                let t_is_int = !basic && is_int[j] && (bound - bound.round()).abs() <= 1e-9;
                 shifted.push((j, a_tilde, bound, sign, t_is_int));
             }
             if !reliable || !tilde_b.is_finite() {
@@ -3359,9 +3369,6 @@ impl SimplexSolver {
                     continue;
                 }
                 let ui = u_vec.values[i];
-                if ui.abs() <= 1e-12 {
-                    continue;
-                }
                 let pi_s = if ui >= 0.0 {
                     ui * inv_f0
                 } else {
@@ -3387,7 +3394,7 @@ impl SimplexSolver {
             if !max_abs.is_finite() || max_abs <= 1e-12 || !cut_rhs.is_finite() {
                 continue;
             }
-            let tiny = (1e-10 * max_abs).max(1e-12);
+            let tiny = (1e-6 * max_abs).max(1e-12);
             let mut idx_vec: Vec<i64> = Vec::with_capacity(cut_coef.indices.len());
             let mut val_vec: Vec<f64> = Vec::with_capacity(cut_coef.indices.len());
             let mut min_abs = INF;
@@ -3425,7 +3432,7 @@ impl SimplexSolver {
                 continue;
             }
             // Tiny safety margin on RHS against floating-point roundoff.
-            cut_rhs += 1e-10 * (1.0 + cut_rhs.abs());
+            cut_rhs += 1e-9 * (1.0 + cut_rhs.abs());
 
             let mut lhs = 0.0_f64;
             let mut norm2 = 0.0_f64;
