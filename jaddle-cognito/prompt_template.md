@@ -155,6 +155,7 @@ settings = dict(
     checkpoint_every=600.0,
     resume_from=resume,
     verbose=True,
+    log_bound="jaddle",  # the log has Jaddle's own bound; status.json has every solver's
 )
 settings.update(extra)
 res = jm.solve(MODEL, **settings)

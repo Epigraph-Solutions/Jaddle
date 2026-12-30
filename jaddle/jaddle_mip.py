@@ -10893,9 +10893,10 @@ _LOG_SOURCES = (
 )
 
 
-def _log_legend(sources, width=80):
+def _log_legend(sources, width=80, best_bound=False):
     """The progress table's source legend, for the marks in ``sources``
-    only (the heuristics the solve has on), wrapped to ``width``."""
+    only (the heuristics the solve has on), wrapped to ``width``; with
+    ``best_bound`` also that of the bound's holder (``log_bound``)."""
     entries = [f"{mark} => {name}" for mark, name in _LOG_SOURCES if mark in sources]
     lines, line = [], "Src:"
     for i, entry in enumerate(entries):
@@ -10905,6 +10906,10 @@ def _log_legend(sources, width=80):
             line = "    "
         line += " " + entry
     lines.append(line)
+    feeds = [("M", "h => HiGHS"), ("m", "s => SCIP"), ("r", "n => Lean")]
+    held = [text for mark, text in feeds if mark in sources]
+    if held and best_bound:
+        lines.append("BestBound: j => Jaddle; " + "; ".join(held))
     return "\n".join(lines)
 
 
@@ -14084,6 +14089,7 @@ class _BranchAndBound:
         lp_options,
         verbose,
         log_every_seconds,
+        log_bound="best",
         start,
         device=None,
         rins_nodes=200,
@@ -15738,6 +15744,9 @@ class _BranchAndBound:
         self.infeas_tol = infeasibility_tolerance
         self.heuristic_every = heuristic_every
         self.verbose, self.log_every = verbose, log_every_seconds
+        if log_bound not in ("best", "jaddle"):
+            raise ValueError(f"log_bound must be 'best' or 'jaddle', not {log_bound!r}")
+        self.log_bound = log_bound
         self.start = start
         self.lp_kwargs = dict(
             primal_feasibility_tolerance=lp_tolerance,
@@ -20770,7 +20779,7 @@ class _BranchAndBound:
         flush = stream is not None
         if not self.log_header_printed:
             self.log_header_printed = True
-            print(_log_legend(self.log_sources()), file=stream, flush=flush)
+            print(_log_legend(self.log_sources(), best_bound=self.log_bound == "best"), file=stream, flush=flush)
             print(file=stream, flush=flush)
             print(_LOG_HEADER, file=stream, flush=flush)
             print(file=stream, flush=flush)
@@ -20793,10 +20802,19 @@ class _BranchAndBound:
                 # falls, so the search's last one is a floor that holds.
                 bound = min(bound, self.search_logged_bound)
         best = np.inf if self.incumbent is None else self.incumbent[0]
-        # The Jaddle progress table tracks Jaddle's own proven bound only;
-        # overall multi-solver bounds are tracked in status.json's
-        # ``solver_bounds`` (COGNITO's Proven bound panel dropdown).
-        bound_text = _log_value(self.model_value(bound))
+        # The best bound of the search and its feeds, marked with who holds
+        # it. With ``log_bound="jaddle"`` the search's own: COGNITO's, whose
+        # chart has a line for each solver.
+        holder = ""
+        if self.outside_feed and self.log_bound == "best":
+            outside = self.highs_floor()
+            if np.isfinite(outside) and outside >= bound:
+                bound = outside if self.incumbent is None else min(outside, self.incumbent[0])
+                feed = self.floor_holder()
+                holder = {"HiGHS": "h", "SCIP": "s", "Lean": "n"}.get(getattr(feed, "name", None), "")
+            elif np.isfinite(bound):
+                holder = "j"
+        bound_text = _log_value(self.model_value(bound)) + holder
         gap = self.gap(bound)
         if not np.isfinite(gap):
             gap_text = "inf"
@@ -31121,6 +31139,7 @@ def solve(
     node_lp_options=None,
     verbose=False,
     log_every_seconds=1.0,
+    log_bound="best",
     device="auto",
     precision="float64",
     node_precision="float64",
@@ -32649,8 +32668,10 @@ def solve(
     either one closing the search ends it. ``park_tree`` and
     ``disable_jaddle_lb`` work with either or both. Results go in
     ``"scip_feed"``, which also counts the points SCIP refused (its feastol
-    is 1e-6). The log marks each BestBound with its holder: ``j`` the
-    search, ``h`` HiGHS, ``s`` SCIP.
+    is 1e-6). With any feed the log's BestBound is the best of the search's
+    and the feeds', marked with its holder: ``j`` the search, ``h`` HiGHS,
+    ``s`` SCIP, ``n`` the lean feed. ``log_bound="jaddle"`` shows the
+    search's own instead (``-inf`` with ``disable_jaddle_lb``).
 
     ``feed_lean=True`` runs the lean tree (``tree="lean"``, Jaddle-Simplex)
     on the CPU in the same way. By default it solves its own root LP from
@@ -32985,6 +33006,7 @@ def solve(
         node_lp_options=node_lp_options,
         verbose=verbose,
         log_every_seconds=log_every_seconds,
+        log_bound=log_bound,
         start=start,
         device=device,
         conflicts=conflicts,

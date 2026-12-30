@@ -1013,6 +1013,7 @@ def test_jaddle_log_tracks_only_jaddle_while_solver_bounds_tracks_overall(capsys
         disable_jaddle_lb=True,
         status=status,
         verbose=True,
+        log_bound="jaddle",
         max_seconds=10.0,
     )
     out = capsys.readouterr().out
@@ -2543,3 +2544,25 @@ def test_lean_feed_gives_cuts_to_single_nodes():
     assert feed.search.incumbent[0] == pytest.approx(plain["objective"], rel=1e-4)
     with pytest.raises(ValueError, match="feed_lean_cuts"):
         jm.solve(mip, device="cpu", verbose=False, feed_lean=True, feed_lean_cuts="nodes")
+
+
+@pytest.mark.parametrize("own_bound", [True, False])
+def test_log_shows_the_best_bound_of_every_solver(capsys, own_bound):
+    """The table's BestBound is the best over the search and its feeds,
+    marked with its holder, and COGNITO's parser still reads the rows."""
+    import re
+
+    mip = generalised_assignment(seed=3, agents=4, jobs=8)
+    result = solve(
+        mip, tree="jaddle", batch_size=8, cuts=False, tree_cuts=False, feed_lean=True,
+        feed_lean_threads=1, disable_jaddle_lb=not own_bound, verbose=True, max_seconds=30.0,
+    )
+    out = capsys.readouterr().out
+    assert "BestBound: j => Jaddle; n => Lean" in out
+    rows = re.findall(r"^ .{9,}? +[\d.]+% +(-?inf|[^\s*jhsn]+)([jhsn]?) +\S+ +\S+ +\d+ .*s$", out, re.M)
+    assert rows, out
+    value, holder = rows[-1]
+    assert holder in (("j", "n") if own_bound else ("n",))
+    assert float(value) == pytest.approx(result["bound"], rel=1e-3)
+    with pytest.raises(ValueError, match="log_bound"):
+        solve(mip, verbose=False, log_bound="all")

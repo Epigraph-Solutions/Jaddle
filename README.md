@@ -857,6 +857,7 @@ reports `bound_rigorous=False`.
 | `cut_age` | `10` | Root cut rounds: the rounds in a row a cut stays in the LP while idle (slack, with a zero dual). |
 | `conflicts`, `conflict_pool_size`, `conflict_max_nnz` | `True`, `2000`, `None` | Learn dual proofs and no-goods from closed nodes and propagate them at every node before its LP (`None`: at most `max(25, n // 10)` variables per proof). |
 | `presolve`, `highs_options` | `False`, `None` | HiGHS presolve and postsolve, and options for the HiGHS instance. |
+| `log_bound` | `"best"` | The log's bound with a feed running: the best of the search's and the feeds', marked with its holder (`j`, `h`, `s`, `n`), or `"jaddle"` for the search's own. |
 | `verbose`, `log_every_seconds` | `False`, `1.0` | Progress table and solving report, laid out as HiGHS's MIP log (source, nodes, queue, leaves, explored share, bounds, gap, cuts in the pool and the LP, conflicts, PDHG epochs, time). |
 
 Use the `float64` profile for the default tolerances.

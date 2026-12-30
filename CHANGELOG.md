@@ -20,6 +20,10 @@
 
 ### Changed
 
+- With `feed_highs`, `feed_scip` or `feed_lean`, the log's BestBound and gap are
+  the best over all the solvers, marked with the one that holds it. They were
+  Jaddle's own, so `-inf` with `disable_jaddle_lb`. `log_bound="jaddle"` keeps
+  that, and COGNITO's run script sets it.
 - `feed_lean=True` runs its own root cut rounds before its tree, as the HiGHS and
   SCIP feeds do, with the Rust simplex. It had none, and got root cuts only through the shared pool.
   `feed_lean_options={"root_cuts": False}` turns them off;
