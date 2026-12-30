@@ -29222,7 +29222,7 @@ class _BranchAndBound:
             fixings=0, seconds=0.0, cut_rounds=0, cuts=0,
             gmi_cuts=0, compactions=0, strong_pivots=0, strong_skipped=0,
             conflict_seconds=0.0, conflict_off=0, native_seconds=0.0,
-            prop_seconds=0.0, prop_work=0,
+            prop_seconds=0.0, prop_work=0, cutoff_stops=0,
         )
         # Outside the GIL and in all: this tree's own, which size the pool.
         own = ("threads", "seconds", "native_seconds")
@@ -29982,6 +29982,7 @@ class _BranchAndBound:
             stats["lps"] += res["lps"]
             stats["lp_seconds"] += res["lp_seconds"]
             stats["pivots"] += res["pivots"]
+            stats["cutoff_stops"] += res["cutoff_stops"]
             stats["strong_lps"] += res["strong_lps"]
             stats["strong_seconds"] += res["strong_seconds"]
             stats["native_seconds"] += native_seconds

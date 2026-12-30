@@ -346,8 +346,11 @@ impl PySimplexSession {
     /// Solve one node LP warm-started from `basis` (or from this session's
     /// current basis when `basis` is `None`).
     ///
+    /// With `cutoff = (limit, roundoff, rc_tol)` it stops, as "cutoff" with
+    /// its duals and no point, once they prove a bound above `limit`.
+    ///
     /// Returns `(status, x, y_eq, y_ineq, basis, pivots, obj)`.
-    #[pyo3(signature = (lower, upper, is_int, basis=None, max_iters=100_000, seconds=10.0))]
+    #[pyo3(signature = (lower, upper, is_int, basis=None, max_iters=100_000, seconds=10.0, cutoff=None))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn solve_node<'py>(
         &mut self,
@@ -358,6 +361,7 @@ impl PySimplexSession {
         basis: Option<&PyBasis>,
         max_iters: usize,
         seconds: f64,
+        cutoff: Option<(f64, f64, f64)>,
     ) -> PyResult<(
         &'static str,
         Option<Bound<'py, PyArray1<f64>>>,
@@ -379,6 +383,7 @@ impl PySimplexSession {
                 ii_s,
                 max_iters,
                 seconds,
+                cutoff,
             )
         });
         let py_basis = match res.basis {
@@ -864,6 +869,7 @@ impl PySimplexSession {
         d.set_item("lps", res.lps)?;
         d.set_item("lp_seconds", res.lp_seconds)?;
         d.set_item("pivots", res.pivots)?;
+        d.set_item("cutoff_stops", res.cutoff_stops)?;
         d.set_item("strong_lps", res.strong_lps)?;
         d.set_item("strong_seconds", res.strong_seconds)?;
         d.set_item("strong_pivots", res.strong_pivots)?;

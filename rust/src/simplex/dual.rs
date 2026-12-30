@@ -2154,6 +2154,7 @@ impl SimplexSolver {
         let mut degenerate_share = 0.0_f64;
         let mut perturb_level = 1.0_f64;
         let mut dse_rejects = 0usize;
+        let mut next_exact = 0usize;
         if opts.perturb_first {
             self.perturb_costs(1.0);
         }
@@ -2575,8 +2576,11 @@ impl SimplexSolver {
 
             // 16. In-loop cutoff check (early exit once dual bound passes cutoff!).
             if let Some(cut) = opts.obj_cutoff {
-                if self.obj > cut {
+                if self.obj > cut && pivots >= next_exact {
                     if let Some((limit, roundoff, rc_tol)) = opts.exact_cutoff {
+                        // A check reads every nonzero: after one that proved
+                        // too little, the next waits a few pivots.
+                        next_exact = pivots + 4;
                         self.fill_jaddle_duals();
                         let (b, rig) = self.lp.exact_side_bound(
                             &self.y_buf,

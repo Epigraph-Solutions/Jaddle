@@ -2027,6 +2027,49 @@ def test_lean_budgets_keep_the_optimum(monkeypatch, budget, threads):
         assert stats["conflict_off"] > 0 and stats["conflict_seconds"] == 0.0
 
 
+@pytest.mark.parametrize("make", [facility_location, generalised_assignment, _scaled_network_mip])
+def test_node_lp_stops_only_on_a_proven_cutoff(make):
+    """A solve that stops at the cutoff has duals that prove it, by a bound no
+    better than the LP's optimum; one that ends has its optimum below it."""
+    mip = make()
+    session = spx.SimplexSession(jm._tree_lp(mip))
+    lower, upper = mip.lower.copy(), mip.upper.copy()
+    status, x, _, _, basis, _, root = session.solve_cold(lower, upper, mip.integrality)
+    assert status == "optimal"
+    free = np.flatnonzero(mip.integrality & (np.abs(x - np.round(x)) > 1e-6))
+    stops = pivots_saved = 0
+    for j in free[:12]:
+        for down in (True, False):
+            lo, up = lower.copy(), upper.copy()
+            if down:
+                up[j] = np.floor(x[j])
+            else:
+                lo[j] = np.ceil(x[j])
+            full = session.solve_node(lo, up, mip.integrality, basis)
+            if full[0] != "optimal":
+                continue
+            true = full[6]
+            for share in (0.1, 0.9, 1.5):
+                limit = root + share * (true - root) + 1e-7 * (1.0 + abs(root))
+                res = session.solve_node(
+                    lo, up, mip.integrality, basis,
+                    cutoff=(limit, jm._EXACT_DUAL_ROUNDOFF, 1e-6),
+                )
+                if res[0] == "cutoff":
+                    bound, rigorous = jm._exact_side_bound(
+                        mip, mip.A.T.tocsr(), res[2], res[3], lo, up, mip.integrality, 1e-6
+                    )
+                    assert rigorous and res[1] is None and res[4] is None
+                    assert limit - 1e-9 * (1 + abs(limit)) <= bound <= true + 1e-6 * (1 + abs(true))
+                    stops += 1
+                    pivots_saved += full[5] - res[5]
+                else:
+                    assert res[0] == "optimal"
+                    assert res[6] == pytest.approx(true, rel=1e-6, abs=1e-6)
+                    assert true <= limit + 1e-6 * (1 + abs(limit))
+    assert stops > 0 and pivots_saved >= 0
+
+
 @pytest.mark.parametrize("seed", range(6))
 def test_lean_tree_with_eager_conflicts_matches_highs(monkeypatch, seed):
     """Conflicts at every node, on random MIPs with general integers."""

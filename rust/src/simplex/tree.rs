@@ -29,13 +29,15 @@ pub struct StrongSideResult {
 
 /// Result of a single-node solve.
 pub struct NodeSolveResult {
-    pub status: &'static str, // "optimal", "infeasible", "time_limit", "failed"
+    pub status: &'static str, // "optimal", "infeasible", "cutoff", "time_limit", "failed"
     pub x: Option<Vec<f64>>,
     pub y_eq: Option<Vec<f64>>,
     pub y_ineq: Option<Vec<f64>>,
     pub basis: Option<CompactBasis>,
     pub pivots: usize,
     pub obj: f64,
+    /// The rigorous bound a "cutoff" stop rests on.
+    pub bound: Option<f64>,
 }
 
 /// Result of a cutoff probing round.
@@ -51,7 +53,9 @@ pub struct ProbeRoundResult {
 }
 
 /// Solve one tree node LP warm-started from `basis` (or from the solver's
-/// currently held basis if `basis` is `None`).
+/// currently held basis if `basis` is `None`). With `cutoff` (the limit, and
+/// `exact_side_bound`'s roundoff and tolerance) it stops, as "cutoff" with its
+/// duals, once they prove a bound above the limit.
 pub fn solve_node(
     solver: &mut SimplexSolver,
     basis: Option<&CompactBasis>,
@@ -60,6 +64,7 @@ pub fn solve_node(
     is_int: &[bool],
     max_iters: usize,
     seconds: f64,
+    cutoff: Option<(f64, f64, f64)>,
 ) -> NodeSolveResult {
     solver.last_farkas = None;
     let loaded = match basis {
@@ -77,6 +82,7 @@ pub fn solve_node(
                 basis: None,
                 pivots: 0,
                 obj: INF,
+                bound: None,
             };
         }
         Err(_) => {
@@ -88,6 +94,7 @@ pub fn solve_node(
                 basis: None,
                 pivots: 0,
                 obj: 0.0,
+                bound: None,
             };
         }
         Ok(true) => {}
@@ -102,8 +109,8 @@ pub fn solve_node(
     let opts = SolveOptions {
         max_iters,
         deadline,
-        obj_cutoff: None,
-        exact_cutoff: None,
+        obj_cutoff: cutoff.map(|(limit, _, _)| limit),
+        exact_cutoff: cutoff,
         allow_refactor: true,
         strict_optimal: true,
         perturb_first: false,
@@ -124,6 +131,20 @@ pub fn solve_node(
                 basis: Some(b),
                 pivots: out.pivots,
                 obj: out.obj,
+                bound: None,
+            }
+        }
+        SolveStatus::Cutoff => {
+            let (y_eq, y_ineq) = solver.get_jaddle_duals();
+            NodeSolveResult {
+                status: "cutoff",
+                x: None,
+                y_eq: Some(y_eq),
+                y_ineq: Some(y_ineq),
+                basis: None,
+                pivots: out.pivots,
+                obj: out.obj,
+                bound: out.rigorous_bound.map(|(b, _)| b),
             }
         }
         SolveStatus::Infeasible => NodeSolveResult {
@@ -134,6 +155,7 @@ pub fn solve_node(
             basis: None,
             pivots: out.pivots,
             obj: INF,
+            bound: None,
         },
         SolveStatus::TimeLimit => NodeSolveResult {
             status: "time_limit",
@@ -143,6 +165,7 @@ pub fn solve_node(
             basis: Some(solver.get_basis()),
             pivots: out.pivots,
             obj: out.obj,
+            bound: None,
         },
         _ => NodeSolveResult {
             status: "failed",
@@ -152,6 +175,7 @@ pub fn solve_node(
             basis: None,
             pivots: out.pivots,
             obj: out.obj,
+            bound: None,
         },
     }
 }
@@ -207,6 +231,7 @@ pub fn crossover(
         basis: optimal.then(|| solver.get_basis()),
         pivots: out.pivots,
         obj: out.obj,
+        bound: None,
     }
 }
 
@@ -251,6 +276,7 @@ pub fn solve_cold(
                 basis: Some(b),
                 pivots: out.pivots,
                 obj: out.obj,
+                bound: None,
             }
         }
         SolveStatus::Infeasible => NodeSolveResult {
@@ -261,6 +287,7 @@ pub fn solve_cold(
             basis: None,
             pivots: out.pivots,
             obj: INF,
+            bound: None,
         },
         SolveStatus::TimeLimit => NodeSolveResult {
             status: "time_limit",
@@ -270,6 +297,7 @@ pub fn solve_cold(
             basis: None,
             pivots: out.pivots,
             obj: out.obj,
+            bound: None,
         },
         _ => NodeSolveResult {
             status: "failed",
@@ -279,6 +307,7 @@ pub fn solve_cold(
             basis: None,
             pivots: out.pivots,
             obj: out.obj,
+            bound: None,
         },
     }
 }

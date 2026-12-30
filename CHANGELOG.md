@@ -33,6 +33,9 @@
     mas76, whose rows are dense, it took three quarters of the plunges' time:
     4,632 nodes a second on one thread are now 7,909.
     `result["lean_tree"]` has `prop_seconds` and `prop_work`.
+  - A node LP stops as soon as its duals prove the cutoff, instead of going on
+    to its optimum: 17.1 pivots an LP are now 14.9 on timtab1.
+    `result["lean_tree"]["cutoff_stops"]` counts the stops.
   - `result["lean_tree"]` has `strong_pivots`, `strong_skipped`,
     `conflict_seconds`, `conflict_off` and `native_seconds`.
 

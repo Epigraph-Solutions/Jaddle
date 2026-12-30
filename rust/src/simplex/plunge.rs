@@ -571,6 +571,8 @@ pub struct PlungeOutput {
     pub lps: usize,
     pub lp_seconds: f64,
     pub pivots: usize,
+    /// Node LPs that stopped once their duals proved the cutoff.
+    pub cutoff_stops: usize,
     pub strong_lps: usize,
     pub strong_seconds: f64,
     pub strong_pivots: usize,
@@ -712,6 +714,7 @@ pub fn run_plunge(
         lps: 0,
         lp_seconds: 0.0,
         pivots: 0,
+        cutoff_stops: 0,
         strong_lps: 0,
         strong_seconds: 0.0,
         strong_pivots: 0,
@@ -819,10 +822,13 @@ pub fn run_plunge(
         };
         let t0 = Instant::now();
         let b_arg = if cur_hot { None } else { cur_basis.as_ref() };
-        let res = tree::solve_node(solver, b_arg, &cur_lo, &cur_up, cfg.is_int, 100_000, node_sec);
+        let stop = cfg.cutoff.is_finite().then_some((cfg.cutoff, cfg.roundoff, cfg.rc_tol));
+        let res =
+            tree::solve_node(solver, b_arg, &cur_lo, &cur_up, cfg.is_int, 100_000, node_sec, stop);
         let lp_dt = t0.elapsed().as_secs_f64();
 
-        if res.status == "optimal" || res.status == "infeasible" || res.status == "time_limit" {
+        let stopped = res.status == "cutoff";
+        if stopped || matches!(res.status, "optimal" | "infeasible" | "time_limit") {
             out.lps += 1;
             out.lp_seconds += lp_dt;
             out.pivots += res.pivots;
@@ -846,7 +852,7 @@ pub fn run_plunge(
             break;
         }
 
-        if res.status != "optimal" {
+        if res.status != "optimal" && !stopped {
             out.fallback = Some(PlungeFallback {
                 lower: cur_lo,
                 upper: cur_up,
@@ -861,8 +867,11 @@ pub fn run_plunge(
             break;
         }
 
-        // Optimal node LP!
-        let x = res.x.unwrap();
+        // Optimal, or stopped at the cutoff: then there is no point, and the
+        // node closes below on the bound the simplex proved, after its
+        // pseudocost (from the dual objective so far, a lower estimate).
+        out.cutoff_stops += stopped as usize;
+        let x = res.x.unwrap_or_default();
         let y_eq = res.y_eq.unwrap();
         let y_ineq = res.y_ineq.unwrap();
         let node_basis = res.basis;
@@ -895,7 +904,9 @@ pub fn run_plunge(
         );
 
         out.nodes += 1;
-        let bound = round_bound(raw, cfg.objective_step).max(cur_bound);
+        let bound = round_bound(raw, cfg.objective_step)
+            .max(cur_bound)
+            .max(res.bound.unwrap_or(-INF));
         let proven = if rigorous && raw.is_finite() {
             cur_proven.max(round_bound(raw, cfg.objective_step))
         } else {
@@ -929,8 +940,10 @@ pub fn run_plunge(
             if let Some((bv, bd, _, _)) = cur_branch {
                 out.branch_stats.push((bv, 0, 0, if bd { 1 } else { 0 }, if bd { 0 } else { 1 }));
             }
-            out.closed_leaves.push((bound, rigorous, proven));
-            out.last_x = Some(x);
+            out.closed_leaves.push((bound, rigorous || stopped, proven.max(res.bound.unwrap_or(-INF))));
+            if !stopped {
+                out.last_x = Some(x);
+            }
             break;
         }
 
