@@ -12,6 +12,7 @@ use std::time::Instant;
 use crate::common::Rng;
 use crate::simplex::lu::{FtranKind, LuFactor, LuWorkspace, SparseVec};
 use crate::simplex::matrix::TreeLp;
+use crate::simplex::node_cuts::CutRows;
 
 const INF: f64 = f64::INFINITY;
 const NONE: usize = usize::MAX;
@@ -70,12 +71,15 @@ pub struct CompactBasis {
     /// Steepest-edge weights of the basic variables, columns then rows in
     /// index order (rows appended since have none: 1). Shared by clones.
     pub weights: Option<Arc<Vec<f32>>>,
+    /// The cuts of `node_cuts` in its LP: its last rows are theirs.
+    pub cuts: Option<Arc<CutRows>>,
 }
 
 impl CompactBasis {
     pub fn nbytes(&self) -> usize {
         let weights = self.weights.as_ref().map_or(0, |w| 4 * w.len());
-        self.col_status.len() + self.row_status.len() + weights
+        let cuts = self.cuts.as_ref().map_or(0, |c| 16 * (c.val.len() + c.len()));
+        self.col_status.len() + self.row_status.len() + weights + cuts
     }
 
     /// Extend a basis from an older row count (`row_status.len() < new_m`)
@@ -89,6 +93,7 @@ impl CompactBasis {
             col_status: self.col_status.clone(),
             row_status,
             weights: self.weights.clone(),
+            cuts: self.cuts.clone(),
         }
     }
 
@@ -157,6 +162,7 @@ impl CompactBasis {
             col_status: self.col_status.clone(),
             row_status: new_row_status,
             weights,
+            cuts: None,
         })
     }
 }
@@ -316,6 +322,9 @@ struct RatioCand {
 /// Per-worker hyper-sparse Dual Revised Simplex session.
 pub struct SimplexSolver {
     pub lp: Arc<TreeLp>,
+    /// `lp` without the `cuts` of `node_cuts` (the same one if there are none).
+    base_lp: Arc<TreeLp>,
+    cuts: Option<Arc<CutRows>>,
     pub lu: LuFactor,
     ws: LuWorkspace,
 
@@ -388,6 +397,8 @@ impl SimplexSolver {
         work_cost[..n].copy_from_slice(&lp.sc_c);
 
         SimplexSolver {
+            base_lp: Arc::clone(&lp),
+            cuts: None,
             lp,
             lu: LuFactor::empty(),
             ws: LuWorkspace::new(m),
@@ -442,6 +453,41 @@ impl SimplexSolver {
     /// Update the solver's LP (e.g., when tree cuts are appended), resizing
     /// scratch buffers while discarding the old LU.
     pub fn set_lp(&mut self, lp: Arc<TreeLp>) {
+        self.base_lp = Arc::clone(&lp);
+        self.cuts = None;
+        self.replace_lp(lp);
+    }
+
+    /// The rows of the LP before its node cuts.
+    pub fn base_m(&self) -> usize {
+        self.base_lp.m
+    }
+
+    pub fn cut_count(&self) -> usize {
+        self.cuts.as_ref().map_or(0, |c| c.len())
+    }
+
+    /// Make the LP the shared one plus `cuts`. Returns whether it changed (it
+    /// then has no basis).
+    pub fn set_cuts(&mut self, cuts: Option<Arc<CutRows>>) -> bool {
+        let same = match (&self.cuts, &cuts) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        let lp = match &cuts {
+            None => Arc::clone(&self.base_lp),
+            Some(c) => Arc::new(self.base_lp.with_appended_ineq_rows(&c.rhs, &c.ptr, &c.idx, &c.val)),
+        };
+        self.cuts = cuts;
+        self.replace_lp(lp);
+        true
+    }
+
+    fn replace_lp(&mut self, lp: Arc<TreeLp>) {
         let m = lp.m;
         let n = lp.n;
         let total = n + m;
@@ -512,6 +558,7 @@ impl SimplexSolver {
             col_status,
             row_status,
             weights: Some(Arc::new(weights)),
+            cuts: self.cuts.clone(),
         }
     }
 

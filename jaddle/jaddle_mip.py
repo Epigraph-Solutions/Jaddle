@@ -13834,6 +13834,7 @@ class _CutPool:
         self._alive = []
         self._dead = 0
         self._view = None  # (CSR rows, rhs, norms, alive) of the buffers
+        self._native, self._native_of, self._native_at = None, None, 0.0
 
     def __len__(self):
         return len(self.cuts)
@@ -13896,6 +13897,25 @@ class _CutPool:
         if self._dead * 2 > len(self._row_keys):
             self._compact()
         return keys
+
+    def native_rows(self, n):
+        """The kept cuts as the native simplex's ``CutRows`` over ``n``
+        columns, for the lean tree's plunges, or ``None`` when empty. Made
+        again at most once a second: an older snapshot misses the newest
+        cuts and may hold evicted ones, all of them valid."""
+        now, made_of = time.monotonic(), (n, len(self._row_keys), self._dead)
+        if made_of != self._native_of and now - self._native_at >= 1.0:
+            rows = [cut for cut in self.cuts.values() if cut[1].size]
+            self._native_of, self._native_at, self._native = made_of, now, None
+            if rows:
+                self._native = _native_simplex().CutRows(
+                    n,
+                    np.cumsum([0] + [cut[1].size for cut in rows]).astype(np.int64),
+                    np.concatenate([cut[1] for cut in rows]).astype(np.int64),
+                    np.concatenate([cut[2] for cut in rows]).astype(np.float64),
+                    np.array([cut[3] for cut in rows], np.float64),
+                )
+        return self._native
 
     def violated(self, x, exclude=(), min_efficacy=_CUT_POOL_MIN_EFFICACY):
         """The kept cuts that ``x`` violates by an efficacy of at least
@@ -14615,7 +14635,11 @@ class _BranchAndBound:
         self.lean_threads = lean_threads
         # Tree cuts in the lean tree (``_lean_cut_round``), and the node
         # points its next round separates at (``None``: no more rounds).
-        self.lean_cuts = bool(lean_cuts)
+        # ``"node"``: cuts at single nodes, inside the native plunges.
+        if isinstance(lean_cuts, str) and lean_cuts != "node":
+            raise ValueError(f"lean_cuts must be True, False or 'node', not {lean_cuts!r}")
+        self.lean_node_cuts = lean_cuts == "node"
+        self.lean_cuts = bool(lean_cuts) and not self.lean_node_cuts
         self.lean_cut_points = None
         # The lean tree's nodes taken by its workers (``_lean_tree``), held
         # in ``open_nodes`` so the global bound counts them.
@@ -29316,6 +29340,7 @@ class _BranchAndBound:
             gmi_cuts=0, compactions=0, strong_pivots=0, strong_skipped=0,
             conflict_seconds=0.0, conflict_off=0, native_seconds=0.0,
             prop_seconds=0.0, prop_work=0, cutoff_stops=0,
+            node_cut_rounds=0, node_cuts=0,
         )
         # Outside the GIL and in all: this tree's own, which size the pool.
         own = ("threads", "seconds", "native_seconds")
@@ -29963,6 +29988,17 @@ class _BranchAndBound:
             strong_iters = min(int(self.lean_iteration_cap()), 100)
             strong_look = int(self.exact_strong_lookahead or 0)
             want_cuts = self.lean_cut_points is not None
+            node_cuts = (
+                self.lean_node_cuts
+                and self.use_tree_cuts
+                and self.tree_cuts_live
+                and self.incumbent is not None
+            )
+            cut_pool = incumbent_x = None
+            if node_cuts:
+                with self._shared_lock:
+                    cut_pool = self.cut_pool.native_rows(n)
+                incumbent_x = np.ascontiguousarray(self.incumbent[1], np.float64)
             strong_used, node_pivots = stats["strong_pivots"], stats["pivots"]
             # The conflict pool pays its way or rests (``lean_conflict_budget``).
             conflict_budget, conflict_rows, conflict_ids = 0.0, None, []
@@ -30063,6 +30099,9 @@ class _BranchAndBound:
             float(strong_used),
             float(_LEAN_STRONG_SHARE),
             float(_LEAN_STRONG_FREE_PIVOTS),
+            node_cuts=node_cuts,
+            cut_pool=cut_pool,
+            incumbent=incumbent_x,
         )
         self.lean_in_native.pop(id(session), None)
         native_seconds = time.perf_counter() - native_started
@@ -30085,6 +30124,8 @@ class _BranchAndBound:
             stats["lp_seconds"] += res["lp_seconds"]
             stats["pivots"] += res["pivots"]
             stats["cutoff_stops"] += res["cutoff_stops"]
+            stats["node_cut_rounds"] += res["node_cut_rounds"]
+            stats["node_cuts"] += res["node_cuts"]
             stats["strong_lps"] += res["strong_lps"]
             stats["strong_seconds"] += res["strong_seconds"]
             stats["native_seconds"] += native_seconds
@@ -30146,6 +30187,14 @@ class _BranchAndBound:
                     self.bump_conflict(clo, cup)
                 stats["conflict_seconds"] += time.perf_counter() - learn_started
 
+            if node_cuts and res["gmi_cuts"]:
+                best = self.incumbent[1]
+                self.pool_cuts([
+                    ("gomory", gi, gc, float(gr))
+                    for _, gcuts in res["gmi_cuts"]
+                    for gi, gc, gr, _ in gcuts
+                    if float(gc @ best[gi] - gr) <= 1e-6 * (1.0 + abs(gr))
+                ])
             if self.lean_cut_points is not None:
                 pts = self.lean_cut_points
                 for cb, cx in res["cut_points"]:
@@ -30265,6 +30314,11 @@ class _BranchAndBound:
         (already registered in ``self.lean_active``), else ``None``."""
         mip, A_T, stats = rows["mip"], rows["A_T"], self.lean_stats
         m = mip.A.shape[0]
+        # The shared LP only: a batch's node cuts (``lean_cuts="node"``) go.
+        if session is not None and session.drop_cuts():
+            worker_state["has_basis"] = hot_start = False
+        if getattr(node.lean_basis, "cuts", 0):
+            node.lean_basis = node.lean_basis.without_cuts()
         with lock:
             cutoff = self.cutoff()
             if node.bound >= cutoff:
@@ -31679,7 +31733,13 @@ def solve(
       most ``tree_cut_rows`` tree cuts are held at once (``None``: as
       many as the root's, at least ``max(32, 2 *
       max_tree_cuts_per_round)``); idle ones are taken out to make room,
-      so more may be added in all. ``result["lean_tree"]`` then counts
+      so more may be added in all. ``lean_cuts="node"`` gives cuts to
+      single nodes instead, once there is an incumbent: up to 3 rounds of
+      50 violated ones, from the pool and the node's own tableau, at the
+      nodes of depth 6 or less and at every k-th deeper one (k goes by how
+      often they close a twentieth of the node's gap). Its children keep
+      the tight ones and no other node pays for them; ``node_cuts`` and
+      ``node_cut_rounds`` count them. ``result["lean_tree"]`` then counts
       its ``cut_rounds``, ``cuts`` (added) and ``compactions``.
     * **Nodes.** Each child is warm-started from its parent's primal-dual
       point and step-size state; with the compiled solver cached, a small

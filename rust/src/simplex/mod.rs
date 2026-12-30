@@ -4,6 +4,7 @@
 pub mod dual;
 pub mod lu;
 pub mod matrix;
+pub mod node_cuts;
 pub mod plunge;
 pub mod tree;
 
@@ -15,6 +16,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::common::*;
+use crate::simplex::node_cuts::{CutPace, CutRows};
 use dual::{CompactBasis, SimplexSolver};
 use matrix::TreeLp;
 use plunge::{ConflictRows, PlungeChild, PlungeConfig, PropEngine};
@@ -122,6 +124,7 @@ impl PyBasis {
                 col_status: slice(&cs).to_vec(),
                 row_status: slice(&rs).to_vec(),
                 weights: None,
+                cuts: None,
             },
         })
     }
@@ -140,6 +143,22 @@ impl PyBasis {
     #[getter]
     fn weights<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyArray1<f32>>> {
         self.inner.weights.as_ref().map(|w| out(py, w.as_ref().clone()))
+    }
+
+    /// The rows of node cuts it ends with (`run_plunge`, `node_cuts`).
+    #[getter]
+    fn cuts(&self) -> usize {
+        self.inner.cuts.as_ref().map_or(0, |c| c.len())
+    }
+
+    /// It without those rows, for the shared LP, or `None` if one of them
+    /// was tight.
+    fn without_cuts(&self) -> Option<Self> {
+        let Some(cuts) = &self.inner.cuts else {
+            return Some(PyBasis { inner: self.inner.clone() });
+        };
+        let base_m = self.inner.row_status.len() - cuts.len();
+        self.inner.compacted(base_m, &[], base_m).map(|inner| PyBasis { inner })
     }
 
     #[getter]
@@ -258,6 +277,50 @@ impl PyConflictRows {
     }
 }
 
+/// The cut pool's rows for `run_plunge` (`_CutPool.native_rows`), from CSR
+/// arrays: `coef x <= rhs`. Immutable, and shared by the worker threads.
+#[pyclass(name = "CutRows", frozen)]
+pub struct PyCutRows {
+    pub inner: Arc<CutRows>,
+    n: usize,
+}
+
+#[pymethods]
+impl PyCutRows {
+    #[new]
+    fn new(
+        n: usize,
+        indptr: &Bound<'_, PyAny>,
+        indices: &Bound<'_, PyAny>,
+        coef: &Bound<'_, PyAny>,
+        rhs: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let (ptr, idx) = (ixs(indptr)?, ixs(indices)?);
+        let (ptr, idx) = (ptr.view(), idx.view());
+        let (coef, rhs) = (f64s(coef)?, f64s(rhs)?);
+        let rows = CutRows {
+            ptr: (0..ptr.len()).map(|k| ptr.at(k)).collect(),
+            idx: (0..idx.len()).map(|k| idx.at(k)).collect(),
+            val: slice(&coef).to_vec(),
+            rhs: slice(&rhs).to_vec(),
+        };
+        let fits = rows.ptr.len() == rows.rhs.len() + 1
+            && rows.ptr[0] == 0
+            && rows.ptr.windows(2).all(|w| w[0] <= w[1])
+            && rows.ptr[rows.rhs.len()] == rows.idx.len()
+            && rows.idx.len() == rows.val.len()
+            && rows.idx.iter().all(|&j| j < n);
+        if !fits {
+            return Err(PyValueError::new_err("CutRows arrays do not fit together"));
+        }
+        Ok(PyCutRows { inner: Arc::new(rows), n })
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+}
+
 /// Per-worker dual simplex session holding a reusable LU factorization,
 /// PFI eta stack, DSE weights, and scratch buffers.
 #[pyclass(name = "SimplexSession")]
@@ -265,6 +328,7 @@ pub struct PySimplexSession {
     solver: SimplexSolver,
     prop: PropEngine,
     conflict_prop: PropEngine,
+    cut_pace: CutPace,
     last_strong_farkas: Vec<(usize, bool, f64, Vec<f64>)>,
 }
 
@@ -294,8 +358,17 @@ impl PySimplexSession {
             solver,
             prop: PropEngine::new(m),
             conflict_prop: PropEngine::new(0),
+            cut_pace: CutPace::default(),
             last_strong_farkas: Vec::new(),
         }
+    }
+
+    /// Back to the shared LP, without node cuts. Returns whether it had any:
+    /// it then has no basis.
+    fn drop_cuts(&mut self) -> bool {
+        let dropped = self.solver.set_cuts(None);
+        self.prop.resize(self.solver.lp.m);
+        dropped
     }
 
     fn set_lp(&mut self, lp: &PyTreeLp) {
@@ -693,6 +766,7 @@ impl PySimplexSession {
         node_seconds,
         total_seconds, conflicts, conflict_cutoff, conflict_budget,
         node_pivots, strong_pivots, strong_share, strong_free,
+        node_cuts=false, cut_pool=None, incumbent=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn run_plunge<'py>(
@@ -752,10 +826,19 @@ impl PySimplexSession {
         strong_pivots: f64,
         strong_share: f64,
         strong_free: f64,
+        node_cuts: bool,
+        cut_pool: Option<&PyCutRows>,
+        incumbent: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let conflict_rows = conflicts.map(|c| Arc::clone(&c.inner));
         let n = self.solver.lp.n;
         if conflict_rows.as_ref().is_some_and(|c| c.n != n) {
+            return Err(PyValueError::new_err("run_plunge dimension mismatch"));
+        }
+        let pool = cut_pool.map(|p| Arc::clone(&p.inner));
+        let best = incumbent.map(f64s).transpose()?;
+        let best_s = best.as_ref().map(|b| slice(b));
+        if cut_pool.is_some_and(|p| p.n != n) || best_s.is_some_and(|b| b.len() != n) {
             return Err(PyValueError::new_err("run_plunge dimension mismatch"));
         }
         let (lo, up, ii, rlo, rup) = (
@@ -843,11 +926,15 @@ impl PySimplexSession {
                 strong_pivots,
                 strong_share,
                 strong_free,
+                node_cuts,
+                cut_pool: pool.as_deref(),
+                incumbent: best_s,
             };
             plunge::run_plunge(
                 &mut self.solver,
                 &mut self.prop,
                 &mut self.conflict_prop,
+                &mut self.cut_pace,
                 lo_s,
                 up_s,
                 bound,
@@ -886,6 +973,8 @@ impl PySimplexSession {
         d.set_item("lp_seconds", res.lp_seconds)?;
         d.set_item("pivots", res.pivots)?;
         d.set_item("cutoff_stops", res.cutoff_stops)?;
+        d.set_item("node_cut_rounds", res.node_cut_rounds)?;
+        d.set_item("node_cuts", res.node_cuts)?;
         d.set_item("strong_lps", res.strong_lps)?;
         d.set_item("strong_seconds", res.strong_seconds)?;
         d.set_item("strong_pivots", res.strong_pivots)?;
@@ -1076,6 +1165,7 @@ pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreeLp>()?;
     m.add_class::<PyBasis>()?;
     m.add_class::<PyConflictRows>()?;
+    m.add_class::<PyCutRows>()?;
     m.add_class::<PySimplexSession>()?;
     m.add_function(wrap_pyfunction!(cutoff_probe, m)?)?;
     Ok(())

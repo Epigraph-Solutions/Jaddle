@@ -2405,12 +2405,18 @@ def _knapsack_mip(seed, n=24, m=3):
         ("_LEAN_ESTIMATE_EVERY", 0),
         ("_LEAN_ESTIMATE_EVERY", 1),
         ("_LEAN_ESTIMATE_EVERY", 2),
+        ("lean_cuts", "node"),
     ],
 )
 def test_lean_tree_options_keep_the_optimum(seed, option, value, monkeypatch):
     """Propagating ``c·x <= cutoff`` and picking nodes by estimate change the
     nodes, never the optimum."""
-    monkeypatch.setattr(jm, option, value)
+    options = {}
+    if option == "lean_cuts":
+        options = {option: value, "tree_cuts": True}
+    else:
+        options = {"tree_cuts": False}
+        monkeypatch.setattr(jm, option, value)
     mip = _knapsack_mip(seed)
     A_ub, b_ub = np.asarray(mip.lp.A_ineq.todense()), np.asarray(mip.lp.b_ineq)
     best = scipy.optimize.milp(
@@ -2422,12 +2428,14 @@ def test_lean_tree_options_keep_the_optimum(seed, option, value, monkeypatch):
     )
     result = jm.solve(
         mip, device="cpu", tree="lean", verbose=False, feed_highs=False, lean_threads=2, mip_rel_gap=0.0,
-        parallel_heuristics=False, feasibility_jump=False, cuts=False, tree_cuts=False,
-        lns_library=None, cut_library=None, max_seconds=120,
+        parallel_heuristics=False, feasibility_jump=False, cuts=False,
+        lns_library=None, cut_library=None, max_seconds=120, **options,
     )
     assert result["status"] == "optimal"
     assert result["objective"] == pytest.approx(best.fun, abs=1e-6)
     assert mip.is_feasible(result["x"])
+    stats = result["lean_tree"]
+    assert bool(stats["node_cuts"]) == (option == "lean_cuts" and stats["node_cut_rounds"] > 0)
 
 
 def test_open_nodes_taken_by_estimate_and_by_bound():
@@ -2476,3 +2484,44 @@ def test_open_nodes_taken_by_estimate_and_by_bound():
     while alive:
         del alive[tree.take_open(len(alive) % 2 == 0).uid]
     assert tree.take_open() is None and tree.take_open(True) is None and tree.open == []
+
+
+@pytest.mark.parametrize("make", [facility_location, generalised_assignment, lambda: _knapsack_mip(1, n=30)])
+def test_node_cuts_keep_every_solution_and_travel_with_the_basis(make):
+    """``lean_cuts="node"``: the same optimum as without, and a queued basis
+    with cut rows solves to the bound of its own LP, or drops them."""
+    mip = make()
+    options = dict(
+        device="cpu", tree="lean", verbose=False, feed_highs=False, lean_threads=1, mip_rel_gap=0.0,
+        parallel_heuristics=False, feasibility_jump=False, cuts=False, max_seconds=120,
+        lns_library=None, cut_library=None,
+    )
+    plain = jm.solve(mip, **options)
+    seen = []
+    real = jm._BranchAndBound.push
+
+    def push(self, node):
+        if getattr(node.lean_basis, "cuts", 0):
+            seen.append((node.lean_basis, self.mip.A.shape[0]))
+        return real(self, node)
+
+    jm._BranchAndBound.push = push
+    try:
+        cut = jm.solve(mip, **options, lean_cuts="node")
+    finally:
+        jm._BranchAndBound.push = real
+    assert plain["status"] == cut["status"] == "optimal"
+    assert cut["objective"] == pytest.approx(plain["objective"], rel=1e-6, abs=1e-6)
+    for basis, m in seen:
+        assert basis.row_status.size == m + basis.cuts
+        assert basis.nbytes > mip.num_variables + m
+        shared = basis.without_cuts()
+        tight = np.any(np.asarray(basis.row_status)[m:] != 1)
+        assert (shared is None) == tight
+        if shared is not None:
+            assert shared.cuts == 0 and shared.row_status.size == m
+
+
+def test_lean_cuts_rejects_other_words():
+    with pytest.raises(ValueError, match="lean_cuts"):
+        jm.solve(_knapsack_mip(0), device="cpu", tree="lean", verbose=False, lean_cuts="nodes")

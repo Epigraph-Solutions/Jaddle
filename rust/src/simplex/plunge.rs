@@ -9,8 +9,9 @@
 
 use std::time::{Duration, Instant};
 
-use crate::simplex::dual::{CompactBasis, SimplexSolver};
+use crate::simplex::dual::{CompactBasis, SimplexSolver, HS_BASIC};
 use crate::simplex::matrix::TreeLp;
+use crate::simplex::node_cuts::{self, CutPace, CutRows};
 use crate::simplex::tree;
 
 const INF: f64 = f64::INFINITY;
@@ -573,6 +574,9 @@ pub struct PlungeOutput {
     pub pivots: usize,
     /// Node LPs that stopped once their duals proved the cutoff.
     pub cutoff_stops: usize,
+    /// Rounds of cuts at single nodes (`node_cuts`), and the cuts they added.
+    pub node_cut_rounds: usize,
+    pub node_cuts: usize,
     pub strong_lps: usize,
     pub strong_seconds: f64,
     pub strong_pivots: usize,
@@ -661,6 +665,12 @@ pub struct PlungeConfig<'a> {
     pub strong_pivots: f64,
     pub strong_share: f64,
     pub strong_free: f64,
+
+    /// Whether nodes are given cuts of their own (`node_cuts`), the pool to
+    /// take them from, and the incumbent, which every cut must keep.
+    pub node_cuts: bool,
+    pub cut_pool: Option<&'a CutRows>,
+    pub incumbent: Option<&'a [f64]>,
 }
 
 fn mapped_scores(vals: &[f64], out: &mut [f64]) {
@@ -688,6 +698,7 @@ pub fn run_plunge(
     solver: &mut SimplexSolver,
     prop: &mut PropEngine,
     conflict_prop: &mut PropEngine,
+    cut_pace: &mut CutPace,
     init_lower: &[f64],
     init_upper: &[f64],
     init_bound: f64,
@@ -698,8 +709,27 @@ pub fn run_plunge(
     init_hot: bool,
     cfg: &PlungeConfig<'_>,
 ) -> PlungeOutput {
+    // The LP a queued basis was made for: the shared one and its own cuts,
+    // without those that went slack once they are half of them.
+    let init_basis = init_basis.map(|basis| {
+        let base_m = solver.base_m();
+        let slack = basis.cuts.as_ref().map_or(0, |cuts| {
+            let status = &basis.row_status[base_m..base_m + cuts.len()];
+            status.iter().filter(|&&s| s == HS_BASIC).count()
+        });
+        if slack > 0 && 2 * slack >= basis.cuts.as_ref().map_or(0, |cuts| cuts.len()) {
+            node_cuts::without_slack_cuts(&basis, base_m)
+        } else {
+            basis
+        }
+    });
+    if let (Some(basis), false) = (&init_basis, init_hot) {
+        if solver.set_cuts(basis.cuts.clone()) {
+            prop.resize(solver.lp.m);
+        }
+    }
     let n = solver.lp.n;
-    let m = solver.lp.m;
+    let m = solver.base_m();
     let n_eq = solver.lp.n_eq;
     let deadline = if cfg.total_seconds.is_finite() && cfg.total_seconds >= 0.0 {
         Some(Instant::now() + Duration::from_secs_f64(cfg.total_seconds))
@@ -715,6 +745,8 @@ pub fn run_plunge(
         lp_seconds: 0.0,
         pivots: 0,
         cutoff_stops: 0,
+        node_cut_rounds: 0,
+        node_cuts: 0,
         strong_lps: 0,
         strong_seconds: 0.0,
         strong_pivots: 0,
@@ -789,7 +821,12 @@ pub fn run_plunge(
         }
     }
 
-    for step in 0..max_steps {
+    // The cut rounds the current node has had, and its bound before them.
+    let (mut cut_round, mut cut_start) = (0usize, 0.0_f64);
+    let mut next_step = 0usize;
+    while next_step < max_steps {
+        let step = next_step;
+        next_step += 1;
         if cur_bound >= cfg.cutoff {
             out.leaves += 1;
             out.closed_leaves.push((cur_bound, true, cur_proven));
@@ -835,7 +872,7 @@ pub fn run_plunge(
         }
 
         if res.status == "infeasible" {
-            out.nodes += 1;
+            out.nodes += (cut_round == 0) as usize;
             out.leaves += 1;
             out.infeasible += 1;
             if cfg.do_conflicts {
@@ -877,6 +914,7 @@ pub fn run_plunge(
         let node_basis = res.basis;
         let value = res.obj;
 
+        y_full.resize(n_eq + y_ineq.len(), 0.0);
         y_full[..n_eq].copy_from_slice(&y_eq);
         y_full[n_eq..].copy_from_slice(&y_ineq);
 
@@ -903,7 +941,7 @@ pub fn run_plunge(
             &mut rc_moved,
         );
 
-        out.nodes += 1;
+        out.nodes += (cut_round == 0) as usize;
         let bound = round_bound(raw, cfg.objective_step)
             .max(cur_bound)
             .max(res.bound.unwrap_or(-INF));
@@ -914,7 +952,7 @@ pub fn run_plunge(
         };
 
         if let Some((bv, bd, dist, pval)) = cur_branch {
-            if dist > 0.0 && pval.is_finite() {
+            if cut_round == 0 && dist > 0.0 && pval.is_finite() {
                 let gain = (value - pval).max(0.0) / dist;
                 if bd {
                     pc_sum_d[bv] += gain;
@@ -961,6 +999,60 @@ pub fn run_plunge(
             out.leaves += 1;
             out.incumbent = Some((x, bound, rigorous, proven));
             break;
+        }
+
+        // Cuts for this node alone: the violated ones of the pool and of its
+        // own tableau, then its LP again, while that moves the bound.
+        if cfg.node_cuts && cfg.cutoff.is_finite() {
+            let gap = cfg.cutoff - cur_bound.max(if cut_round > 0 { cut_start } else { bound });
+            let go = if cut_round == 0 {
+                cut_start = bound;
+                cut_pace.due(cur_depth)
+            } else {
+                cut_round < node_cuts::MAX_ROUNDS && bound - cur_bound > 0.02 * gap
+            };
+            let room = node_cuts::max_rows(m).saturating_sub(solver.cut_count());
+            if go && room > 0 {
+                let gmi = solver.gomory_cuts(
+                    cfg.root_lower,
+                    cfg.root_upper,
+                    cfg.is_int,
+                    cfg.gmi_max_cuts,
+                    cfg.gmi_max_nnz,
+                    cfg.gmi_min_eff,
+                );
+                let mut fresh = CutRows::new();
+                for (idx, val, rhs, _) in &gmi {
+                    let idx: Vec<usize> = idx.iter().map(|&j| j as usize).collect();
+                    let keeps = cfg.incumbent.is_none_or(|best| {
+                        let act: f64 = idx.iter().zip(val).map(|(&j, a)| a * best[j]).sum();
+                        act <= rhs + 1e-6 * (1.0 + rhs.abs())
+                    });
+                    if keeps {
+                        fresh.push(&idx, val, *rhs);
+                    }
+                }
+                let new = node_cuts::select(cfg.cut_pool, &fresh, &x, room);
+                if cut_round == 0 && !gmi.is_empty() && out.gmi_cuts.len() < 2 {
+                    out.gmi_cuts.push((bound, gmi));
+                }
+                if new.len() > 0 {
+                    cur_basis = Some(node_cuts::exchange(solver, &new));
+                    prop.resize(solver.lp.m);
+                    cur_hot = false;
+                    cur_bound = bound;
+                    cur_proven = proven;
+                    cut_round += 1;
+                    out.node_cut_rounds += 1;
+                    out.node_cuts += new.len();
+                    next_step -= 1; // the same node
+                    continue;
+                }
+            }
+            if cut_round > 0 {
+                cut_pace.record(bound - cut_start >= 0.05 * (cfg.cutoff - cut_start));
+                cut_round = 0;
+            }
         }
 
         // Collect cut point & globally-valid Rust GMI cuts (at most 2 per plunge).
@@ -1576,6 +1668,9 @@ pub fn run_plunge(
         cur_branch = pref.branch;
         cur_basis = pref.basis;
         cur_hot = pref_hot;
+    }
+    if cut_round > 0 {
+        cut_pace.record(out.fallback.is_none()); // closed by its cuts
     }
 
     out

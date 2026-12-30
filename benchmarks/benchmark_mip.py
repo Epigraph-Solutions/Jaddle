@@ -107,6 +107,13 @@ def parse_args():
         "its cut rounds",
     )
     p.add_argument(
+        "--lean-cuts",
+        choices=("off", "on", "node"),
+        default=None,
+        help="the lean tree's cuts (jm.solve(lean_cuts=...)): none, added for "
+        "every node, or for single nodes (default: on with --lean, else off)",
+    )
+    p.add_argument(
         "--feed-highs",
         action="store_true",
         help="run HiGHS alongside Jaddle's search, fed its incumbents "
@@ -225,7 +232,7 @@ def run_jaddle(path, args, primal_target=None):
         objective_cuts=True,
         batch_size=8,
         tree="lean" if args.lean else args.tree,
-        lean_cuts=args.lean,
+        lean_cuts=args.lean if args.lean_cuts is None else {"on": True, "off": False}.get(args.lean_cuts, args.lean_cuts),
         symmetry=False,
         support_gate=False,
         exact_nodes=0,

@@ -8,6 +8,12 @@
   the same root, sharing incumbents, and after `tree_race_seconds` (default 30)
   goes on with the one whose proven bound is better. `result["tree_choice"]`
   says which one, why, and both bounds.
+- `lean_cuts="node"` in `jm.solve` (off by default): the lean tree gives cuts
+  to single nodes, and only their children keep them, so other nodes' LPs
+  stay small. After 45 s on 2 threads, pg5_34's gap is 0.7% and 1.0% where it
+  was 6.2% and 6.4%; pk1, timtab1 and rococoC10-001000 also end closer.
+  Models with very small LPs can lose: neos5 does.
+- `benchmark_mip.py --lean-cuts {off,on,node}`.
 - `benchmark_mip.py --tree {auto,jaddle,lean}`. Its lean runs no longer force
   one thread.
 
