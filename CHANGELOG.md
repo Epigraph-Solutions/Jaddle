@@ -8,6 +8,9 @@
   the same root, sharing incumbents, and after `tree_race_seconds` (default 30)
   goes on with the one whose proven bound is better. `result["tree_choice"]`
   says which one, why, and both bounds.
+- `share_lean_tree` in `jm.solve` (off by default): the lean feed gives its root
+  and node LP points to the main search's RINS and RENS. With
+  `disable_jaddle_lb` the search solves no LP, so neither ran.
 - `lean_cuts="node"` in `jm.solve` (off by default): the lean tree gives cuts
   to single nodes, and only their children keep them, so other nodes' LPs
   stay small. After 45 s on 2 threads, pg5_34's gap is 0.7% and 1.0% where it
@@ -20,6 +23,29 @@
 
 ### Changed
 
+- The lean feed's root cut rounds no longer give up on a flat, very fractional
+  root (the bound stands still and at least 15% of the free integers are
+  fractional). After each round the vertex is moved by primal pivots inside the
+  optimal face towards an integer point, and the rounds go on while the number
+  of fractional integers falls. On CMS750_4 it goes from about 1,600 to
+  60-75 in 13 to 16 rounds; given the optimum, 252, the feed then proves it in
+  3 to 5 s and 19 to 304 nodes (`feed_lean_cuts="node"`), where 134,000 nodes
+  in 170 s left the bound at 250. popso does the same.
+  `result["lean_feed"]["root_cuts"]` has `fractional` (first, last) and
+  `moves_seconds`.
+- The lean tree repairs a rounded point's continuous columns with HiGHS, not
+  PDHG. The repair runs under the tree's lock, so all its threads waited: on
+  CMS750_4 for two minutes, with an optimal incumbent unread.
+- The lean feed no longer runs proximity search, local branching and crossover:
+  the main search runs them beside it, from the incumbents of both.
+  `feed_lean_options={"proximity_seconds": 20}` and the like turn them on.
+- After such a root, the lean feed searches around its last vertex for points: a
+  HiGHS thread fixes a random share of the whole integers there (once there is
+  an incumbent, in every other job only those it agrees on). Counted in
+  `result["lean_feed"]["root_rens"]`;
+  `feed_lean_options={"root_rens": False}` turns it off.
+- `lean_cuts="node"` cuts once there is a cutoff, not only an incumbent: with
+  `presolve=True` a `mip_start` is only a cutoff, and turned the cuts off.
 - `objective_levels` runs in the lean feed too, on a HiGHS thread of its own. The
   search and the feed take different levels and share those shown empty.
   `feed_lean_options={"objective_levels": ...}` sets the feed's alone.

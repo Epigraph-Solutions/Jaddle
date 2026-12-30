@@ -6222,6 +6222,9 @@ def _next_power_of_two(k):
 # the rounds may take.
 _EXACT_CUT_AGE = 10
 _EXACT_CUT_SHARE = 0.25
+# The share of the free integers fractional at the first root LP that makes the
+# rounds of a bound that stands still pivot inside the optimal face.
+_FLAT_FRACTIONAL = 0.15
 
 
 def _cut_rows(cuts, n):
@@ -9764,6 +9767,104 @@ _RACE_LANE_SETTINGS = (
 )
 
 
+# ``_VertexLane``: a job's seconds, the share of the integers it fixes (first,
+# least, most, step), and the jobs in a row without a better point that end it.
+_VERTEX_SECONDS = 10.0
+_VERTEX_RATES = (0.6, 0.2, 0.95, 0.05)
+_VERTEX_PATIENCE = 40
+
+
+class _VertexLane:
+    """Sub-MIPs around the vertex a flat root's rounds end at
+    (``_NativeCutLP.face_moves``), by HiGHS on a thread of the lean feed's.
+
+    That vertex is nearly integral, but fixing all its whole numbers (RENS)
+    leaves nothing feasible on CMS750_4, so a random share of them is fixed.
+    Once there is an incumbent every other job fixes only those it agrees on,
+    a box that holds the incumbent (RINS). Each kind keeps its own share: less
+    after an infeasible or fruitless box, more after one that ran out of time."""
+
+    def __init__(self, search, x, deadline=None, seed=0):
+        self.search, self.deadline = search, deadline
+        self.ints = np.flatnonzero(search.is_int)
+        near = np.round(np.asarray(x, np.float64))
+        self.near = near
+        self.whole = self.ints[np.abs(x[self.ints] - near[self.ints]) <= search.int_tol]
+        # The root's: the search tightens its box later, for a given cutoff.
+        self.lower, self.upper = search.root_lower.copy(), search.root_upper.copy()
+        self.rng = np.random.default_rng(seed)
+        self.rates = {"rens": _VERTEX_RATES[0], "rins": _VERTEX_RATES[0]}
+        self.found = collections.deque()  # for the tree's loop to check
+        self.best = np.inf  # the best value found
+        self.stats = dict(jobs=0, found=0, infeasible=0, seconds=0.0)
+        self.stop = threading.Event()
+        self.thread = threading.Thread(
+            target=self._run, name="jaddle-lean-vertex", daemon=True
+        )
+
+    def box(self, kind, incumbent):
+        """The job's box: ``rates[kind]`` of the vertex's whole integers fixed,
+        for ``"rins"`` only where ``incumbent`` has the same value."""
+        fix = self.whole
+        if kind == "rins":
+            fix = fix[np.round(incumbent[fix]) == self.near[fix]]
+        fix = fix[self.rng.random(fix.size) < self.rates[kind]]
+        lower, upper = self.lower.copy(), self.upper.copy()
+        lower[fix] = upper[fix] = np.clip(self.near[fix], lower[fix], upper[fix])
+        return lower, upper
+
+    def _run(self):
+        try:
+            self._search()
+        except Exception as error:  # a heuristic: the feed goes on
+            self.stats["error"] = str(error)
+
+    def _search(self):
+        import highspy
+
+        search, stats = self.search, self.stats
+        mip = search.base
+        highs = _stop_on(_highs_submip(mip, search.is_int), self.stop)
+        c = np.asarray(mip.c, np.float64)
+        _, least, most, step = _VERTEX_RATES
+        idle, turn = 0, 0
+        while not self.stop.is_set() and idle < _VERTEX_PATIENCE:
+            seconds = _VERTEX_SECONDS
+            if self.deadline is not None:
+                seconds = min(seconds, self.deadline - time.time())
+            if seconds <= 0:
+                return
+            incumbent = search.incumbent
+            turn += 1
+            kind = "rens" if incumbent is None or turn % 2 else "rins"
+            lower, upper = self.box(kind, None if incumbent is None else incumbent[1])
+            # Better than the search's incumbent and than the points it has
+            # not checked yet, by a step where there is one.
+            best = self.best - 0.5 * (search.objective_step or 0.0)
+            started = time.time()
+            x = _submip_job(highs, mip, lower, upper, min(search.cutoff(), best), seconds)
+            stats["seconds"] += time.time() - started
+            stats["jobs"] += 1
+            if self.stop.is_set():
+                return
+            if x is not None:
+                idle = 0
+                stats["found"] += 1
+                self.best = float(c @ x)
+                self.found.append(x)
+                continue
+            idle += 1
+            late = highs.getModelStatus() == highspy.HighsModelStatus.kTimeLimit
+            stats["infeasible"] += not late
+            rate = self.rates[kind] + (step if late else -step)
+            self.rates[kind] = min(most, max(least, rate))
+
+    def shutdown(self, timeout):
+        self.stop.set()
+        if self.thread.is_alive():
+            self.thread.join(timeout)
+
+
 class _LeanFeed:
     """Rust dual-simplex lean tree (``_lean_tree``) running on CPU cores as a
     cooperative portfolio companion alongside ``tree="jaddle"`` on GPU
@@ -9812,9 +9913,17 @@ class _LeanFeed:
             self.lean_cuts if root_cuts is None else root_cuts
         )
         self.root_cut_stats = None
+        # Sub-MIPs around a flat root's last vertex (``_VertexLane``).
+        self.root_rens = bool(opts.pop("root_rens", True))
+        self.vertex_lane = None
         self.level_share = opts.pop("_level_share", None)
         self.base_settings = dict(opts.pop("_base_settings", {}) or {})
         self.shared_root = bool(opts.pop("_shared_root", False))
+        # Its LP points for the main search (``share_lean_tree``).
+        self.share_points = bool(opts.pop("_share_points", False))
+        self.points = collections.deque(maxlen=8)
+        self.last_point = None
+        self.points_sent = 0
         self.root_ready = threading.Event()
         self.root_point = None
         self.root_stats = {
@@ -9964,6 +10073,11 @@ class _LeanFeed:
             root.lean_basis = final
             root.lean_rows = self.mip.A.shape[0] + len(search.cut_list)
         self.root_cut_stats = search.exact_cut_stats
+        x = search.flat_vertex
+        self._share_point(x)
+        if self.root_rens and x is not None and not self.cancelled:
+            self.vertex_lane = _VertexLane(search, x, search.deadline)
+            self.vertex_lane.thread.start()
 
     def _on_root_bound(self, bound):
         """The rounds' rigorous bound so far (``_root_cut_rounds``)."""
@@ -9976,6 +10090,23 @@ class _LeanFeed:
         with self.lock:
             points, self.received = self.received, []
         self.solutions_received += len(points)
+        return points
+
+    def _share_point(self, x):
+        """Put the LP point ``x`` out for the main search, once."""
+        if not self.share_points or x is None or x is self.last_point:
+            return
+        self.last_point = x
+        with self.lock:
+            self.points.append(np.array(x, np.float64))
+            self.points_sent += 1
+
+    def poll_points(self):
+        """The tree's LP points since the last poll, oldest first (the last
+        few; ``share_lean_tree``)."""
+        with self.lock:
+            points = list(self.points)
+            self.points.clear()
         return points
 
     def poll_cuts(self):
@@ -10013,6 +10144,11 @@ class _LeanFeed:
         return pb
 
     def _on_tick(self, search):
+        lane = self.vertex_lane
+        while lane is not None and lane.found:
+            search.try_incumbent(lane.found.popleft(), "E", None)
+        if search.recent_points:
+            self._share_point(search.recent_points[-1])
         pb = self._uncapped_proven(search)
         with self.lock:
             if np.isfinite(pb) and pb > self.dual_bound:
@@ -10068,6 +10204,12 @@ class _LeanFeed:
                         parallel_rounding=False,
                         rins_seconds=0,
                         rens_seconds=0,
+                        # The main search runs these beside the feed, from the
+                        # incumbents of both. Dual-guided fixing stays: it
+                        # needs the feed's duals.
+                        proximity_seconds=0,
+                        local_branching_seconds=0,
+                        crossover_seconds=0,
                         parallel_heuristics=False,
                         gpu_jump=False,
                         symmetry=False,
@@ -10244,6 +10386,8 @@ class _LeanFeed:
             finally:
                 if self.search is not None and self.search.level_lane is not None:
                     self.search.level_lane.shutdown(5.0)
+                if self.vertex_lane is not None:
+                    self.vertex_lane.shutdown(5.0)
                 if log_fh is not None:
                     try:
                         log_fh.flush()
@@ -10273,6 +10417,8 @@ class _LeanFeed:
     def cancel(self):
         self.cancelled = True
         self.root_ready.set()  # a feed waiting for the root stops
+        if self.vertex_lane is not None:
+            self.vertex_lane.stop.set()
         s = self.search
         if s is not None:
             s.request_interrupt()
@@ -10289,6 +10435,8 @@ class _LeanFeed:
             "bound": self.mip.sign * (self.bound() + self.mip.offset),
             "shared_root": dict(self.root_stats) if self.shared_root else None,
             "root_cuts": None if self.root_cut_stats is None else dict(self.root_cut_stats),
+            "points_sent": self.points_sent,
+            "root_rens": None if self.vertex_lane is None else dict(self.vertex_lane.stats),
             "nodes": self.nodes,
             "leaves": self.leaves,
             "threads": self.threads,
@@ -11579,6 +11727,35 @@ class _NativeCutLP:
             return None
         self.at = basis
         return np.asarray(x), np.asarray(y_eq), np.asarray(y_ineq), float(value)
+
+    def face_moves(self, solved, fractional, seconds):
+        """From the vertex just solved (``solved``), another of the same
+        optimal face with fewer fractional integers: up to three passes of
+        pivots towards the rounding, each kept if ``fractional`` (of a
+        point) falls. Returns the solve to go on from."""
+        ends = time.time() + seconds
+        before = fractional(solved[0])
+        for _ in range(3):
+            left = ends - time.time()
+            if not before or left <= 0:
+                break
+            held = self.at
+            moved = self.session.face_moves(self.is_int, max(200, 10 * before), left)
+            after = None
+            if moved is not None:
+                self.at = moved[1]
+                after = self.solve(max(left, 1.0))
+            now = np.inf if after is None else fractional(after[0])
+            if now >= before or abs(after[3] - solved[3]) > 1e-7 * max(1.0, abs(solved[3])):
+                # The session holds the other vertex: back to this one.
+                self.at = held
+                again = self.solve(60.0)
+                return solved if again is None else again
+            solved, slow = after, now > 0.9 * before
+            before = now
+            if slow:
+                break
+        return solved
 
     def droppable(self, k):
         return self.at.row_status_array()[self.base_rows + k] == _BASIC_STATUS
@@ -14376,6 +14553,7 @@ class _BranchAndBound:
         feed_lean_cuts=True,
         feed_lean_options=None,
         shared_root=False,
+        share_lean_tree=False,
         highs_feed_log=None,
         scip_feed_log=None,
         lean_feed_log=None,
@@ -14433,6 +14611,9 @@ class _BranchAndBound:
         # crossover (``shared_root``, ``publish_root``). ``settled``: the
         # point is in, or none will come. The lock covers handing it over.
         self.shared_root = bool(shared_root) and interrupt is None and tree != "lean"
+        # The lean feed's LP points for this search's heuristics.
+        self.share_lean_tree = bool(share_lean_tree) and interrupt is None
+        self.lean_points = 0  # taken so far
         self.shared_root_point = None
         self.shared_root_settled = False
         self.shared_root_lock = threading.Lock()
@@ -14570,6 +14751,9 @@ class _BranchAndBound:
         self.restart_bound_mark = None
         self.restart_refused = {"time": 0, "tree_work": 0, "tree_share": 0}
         self.bound_floor = -np.inf
+        # A flat root's last vertex (``exact_cut_loop``), when the moves at
+        # least halved its fractional integers.
+        self.flat_vertex = None
         self.rins_seen = set()  # neighbourhoods searched by jaddle_rins
         # A warm start for the root LP (a sub-search's, from its parent).
         self.root_warm = None
@@ -15864,6 +16048,7 @@ class _BranchAndBound:
         )
         self.failed_roundings = set()  # integer parts whose repair failed
         self.lp_repairs = 0
+        self.repair_highs = None  # ``exact_repair``'s, built at its first call
         self.lp_repairs_skipped = 0
         self.propagate = propagate
         self.set_mip(mip)
@@ -16263,6 +16448,7 @@ class _BranchAndBound:
             **self.feed_lean_options,
             "_base_settings": self.settings,
             "_shared_root": self.shared_root,
+            "_share_points": self.share_lean_tree,
             "_level_share": None if self.level_lane is None else self.level_lane.share,
         }
 
@@ -16454,6 +16640,13 @@ class _BranchAndBound:
             lean_cuts = self.lean_feed.poll_cuts()
             if lean_cuts:
                 self.pool_cuts(lean_cuts, from_lean=True)
+            points = self.lean_feed.poll_points()
+            if points:
+                # As node points of this search's own: RINS around the last,
+                # RENS while there is no incumbent (``feed_submip``).
+                self.recent_points.extend(points)
+                self.lean_points += len(points)
+                self.rins_pending = True
         self.collect_cut_queue()
         queue = self.incumbent_queue
         if queue is None:
@@ -18750,6 +18943,47 @@ class _BranchAndBound:
         return worth
 
 
+    def pdhg_repair(self, fixed_lower, fixed_upper, warm):
+        """A point of the LP left when the integers are fixed, by PDHG."""
+        lp = self.mip.lp.with_values(
+            self.values._replace(
+                lower_bounds=jnp.asarray(fixed_lower, self.dtype),
+                upper_bounds=jnp.asarray(fixed_upper, self.dtype),
+            )
+        )
+        tight = 0.1 * self.feas_tol
+        result = self.solve_lp(
+            lp,
+            warm,
+            self.repair_max_epochs,
+            primal_feasibility_tolerance=tight,
+            termination_norm="inf",
+        )
+        return np.asarray(result["solution"].primal, np.float64)
+
+    def exact_repair(self, fixed_lower, fixed_upper):
+        """``pdhg_repair`` by HiGHS, for the lean tree: its workers repair
+        under the tree's lock, so every thread waits, and on CMS750_4 one
+        PDHG repair held them for two minutes, better incumbents unread.
+        ``None`` if there is no such point (or none in 5 s)."""
+        import highspy
+
+        if self.repair_highs is None:
+            highs = _highs_rows(self.original)
+            highs.setOptionValue("presolve", "on")  # most columns are fixed
+            highs.setOptionValue(
+                "primal_feasibility_tolerance", max(1e-10, 0.1 * self.feas_tol)
+            )
+            self.repair_highs = highs
+        highs, n = self.repair_highs, fixed_lower.size
+        highs.clearSolver()
+        highs.changeColsBounds(n, np.arange(n, dtype=np.int32), fixed_lower, fixed_upper)
+        highs.setOptionValue("time_limit", highs.getRunTime() + 5.0)
+        _run_highs(highs)
+        if highs.getModelStatus() != highspy.HighsModelStatus.kOptimal:
+            return None
+        return np.array(highs.getSolution().col_value, np.float64)
+
     def try_incumbent(self, x, source, warm):
         """Round ``x``'s integers and make it the incumbent if it is feasible
         and better. With continuous variables, a rounded point that is not
@@ -18769,21 +19003,13 @@ class _BranchAndBound:
                 self.lp_repairs_skipped += 1
                 return False
             self.lp_repairs += 1
-            lp = self.mip.lp.with_values(
-                self.values._replace(
-                    lower_bounds=jnp.asarray(fixed_lower, self.dtype),
-                    upper_bounds=jnp.asarray(fixed_upper, self.dtype),
-                )
-            )
-            tight = 0.1 * self.feas_tol
-            result = self.solve_lp(
-                lp,
-                warm,
-                self.repair_max_epochs,
-                primal_feasibility_tolerance=tight,
-                termination_norm="inf",
-            )
-            repaired = np.asarray(result["solution"].primal, np.float64)
+            if self.tree == "lean":
+                repaired = self.exact_repair(fixed_lower, fixed_upper)
+            else:
+                repaired = self.pdhg_repair(fixed_lower, fixed_upper, warm)
+            if repaired is None:
+                self.failed_roundings.add(candidate[self.is_int].tobytes())
+                return False
             candidate = np.clip(repaired, fixed_lower, fixed_upper)
             candidate[self.is_int] = fixed_lower[self.is_int]
             if not self.original.is_feasible(candidate, self.feas_tol):
@@ -22294,7 +22520,7 @@ class _BranchAndBound:
         kinds = [_HighsCutLP]
         if feed and _native_simplex() is not None:
             kinds.insert(0, _NativeCutLP)
-        seconds = {"lp": 0.0, "gomory": 0.0, "separation": 0.0}
+        seconds = {"lp": 0.0, "gomory": 0.0, "separation": 0.0, "moves": 0.0}
 
         def solve():
             """The LP's vertex, duals (Jaddle's convention) and value, or
@@ -22355,6 +22581,18 @@ class _BranchAndBound:
         self.root_bound_before_cuts = bound
         history = [solved[3]]
         times = [time.time()]
+        # A flat, very fractional root (``_FLAT_FRACTIONAL``): while the bound
+        # stands still, the rounds' vertices are moved inside the optimal face
+        # towards an integer point (``_NativeCutLP.face_moves``), and the
+        # fractional integers left are the rounds' progress. On CMS750_4 every
+        # round's bound is 250 and the vertex has some 1,400 of them.
+        def fractional(x):
+            v = np.asarray(x)[self.is_int]
+            return int(np.count_nonzero(np.abs(v - np.round(v)) > self.int_tol))
+
+        counts = [fractional(solved[0])]
+        free = np.count_nonzero(self.is_int & (lower < upper))
+        flat = lp.name == "native" and counts[0] >= _FLAT_FRACTIONAL * max(free, 1)
         last = ([], lp.basis()) if feed else None  # the last solved LP's
         rounds = 0
         # Exact duals show a cut idle for good sooner than PDHG's.
@@ -22448,6 +22686,16 @@ class _BranchAndBound:
                 # Infeasible with the cuts, or out of time: the PDHG re-solve
                 # below bounds it (an infeasible LP's bound passes the cutoff).
                 break
+            if flat and solved[3] - history[0] > 1e-9 * max(1.0, abs(solved[3])):
+                flat = False  # the bound moves: the usual rounds
+            if flat:
+                moves_started = time.time()
+                # Limited by pivots; the clock only guards the rounds' share: cut
+                # short on a slow CPU, the moves would be undone.
+                ends = moves_started + 60.0 if stop_at is None else stop_at
+                solved = lp.face_moves(solved, fractional, ends - moves_started)
+                seconds["moves"] += time.time() - moves_started
+                counts.append(fractional(solved[0]))
             if feed:
                 last = (list(self.cut_list), lp.basis())
             self.age_cuts_at(solved[0], solved[2][base_m:])
@@ -22458,9 +22706,14 @@ class _BranchAndBound:
                 break
             history.append(max(history[-1], solved[3]))
             times.append(time.time())
+            if flat and min(counts[-3:]) < 0.95 * min(counts[:-3], default=np.inf):
+                continue  # fewer fractional integers: progress the bound hides
             if self.cut_rounds_stalled(history, times):
                 break
+        if flat and solved is not None and 2 * counts[-1] <= counts[0]:
+            self.flat_vertex = np.array(solved[0], np.float64)
         self.exact_cut_stats = {
+            "fractional": (counts[0], counts[-1]),
             "rounds": rounds,
             "cuts": len(self.cut_list),
             "lp_bound": None if solved is None else self.model_value(solved[3]),
@@ -24778,6 +25031,8 @@ class _BranchAndBound:
             # its seconds, and the jump's first point lands within them.
             if getattr(self, "root_lower", None) is not None and self.tree_started:
                 self.feed_first_solution()
+            elif self.lean_points and getattr(self, "root_lower", None) is not None:
+                self.tree_rens()  # no tree here, but the lean feed's points
             return
         # Product LNS's queue for the incumbent comes first: it is built
         # for each new incumbent, so a point from outside is polished at
@@ -30093,13 +30348,15 @@ class _BranchAndBound:
                 self.lean_node_cuts
                 and self.use_tree_cuts
                 and self.tree_cuts_live
-                and self.incumbent is not None
+                # A cutoff will do: under presolve a ``mip_start`` is only that.
+                and (self.incumbent is not None or np.isfinite(self.initial_cutoff))
             )
             cut_pool = incumbent_x = None
             if node_cuts:
                 with self._shared_lock:
                     cut_pool = self.cut_pool.native_rows(n)
-                incumbent_x = np.ascontiguousarray(self.incumbent[1], np.float64)
+                if self.incumbent is not None:
+                    incumbent_x = np.ascontiguousarray(self.incumbent[1], np.float64)
             strong_used, node_pivots = stats["strong_pivots"], stats["pivots"]
             # The conflict pool pays its way or rests (``lean_conflict_budget``).
             conflict_budget, conflict_rows, conflict_ids = 0.0, None, []
@@ -30289,12 +30546,12 @@ class _BranchAndBound:
                 stats["conflict_seconds"] += time.perf_counter() - learn_started
 
             if node_cuts and res["gmi_cuts"]:
-                best = self.incumbent[1]
+                best = None if self.incumbent is None else self.incumbent[1]
                 self.pool_cuts([
                     ("gomory", gi, gc, float(gr))
                     for _, gcuts in res["gmi_cuts"]
                     for gi, gc, gr, _ in gcuts
-                    if float(gc @ best[gi] - gr) <= 1e-6 * (1.0 + abs(gr))
+                    if best is None or float(gc @ best[gi] - gr) <= 1e-6 * (1.0 + abs(gr))
                 ])
             if self.lean_cut_points is not None:
                 pts = self.lean_cut_points
@@ -31330,6 +31587,7 @@ def solve(
     feed_lean_cuts=True,
     feed_lean_options=None,
     shared_root=False,
+    share_lean_tree=False,
     highs_feed_log=None,
     scip_feed_log=None,
     lean_feed_log=None,
@@ -31836,7 +32094,7 @@ def solve(
       many as the root's, at least ``max(32, 2 *
       max_tree_cuts_per_round)``); idle ones are taken out to make room,
       so more may be added in all. ``lean_cuts="node"`` gives cuts to
-      single nodes instead, once there is an incumbent: up to 3 rounds of
+      single nodes instead, once there is an incumbent or a cutoff: up to 3 rounds of
       50 violated ones, from the pool and the node's own tableau, at the
       nodes of depth 6 or less and at every k-th deeper one (k goes by how
       often they close a twentieth of the node's gap). Its children keep
@@ -32764,6 +33022,19 @@ def solve(
     ``feed_lean_options={"root_cuts": False}`` turns them off, and
     ``feed_lean_cuts=False`` them and its tree cuts. ``feed_lean_cuts="node"``
     keeps them and gives its tree cuts to single nodes (``lean_cuts="node"``).
+    When its root bound stands still and the vertex is very fractional, the
+    rounds also pivot inside the optimal face towards an integer point. If
+    that halves the fractional integers, a HiGHS thread searches boxes around
+    the last vertex, with a random share of its whole integers fixed (``"E"``);
+    ``result["lean_feed"]["root_rens"]`` counts them, and
+    ``feed_lean_options={"root_rens": False}`` turns them off.
+    The feed leaves proximity search, local branching and crossover to the
+    search; ``feed_lean_options={"proximity_seconds": 20}`` (and the like)
+    turns one on in the feed.
+    ``share_lean_tree=True`` gives the search the LP points of the feed's root
+    and nodes, as if they were its own: RINS centres on them, and RENS while
+    there is no incumbent. With ``disable_jaddle_lb`` the search solves no LP,
+    so without them neither runs. ``result["lean_feed"]["points_sent"]``.
     With ``objective_levels`` the feed searches levels too, on a HiGHS thread
     of its own: never the one the search is on, and either drops those the
     other shows empty. ``feed_lean_options={"objective_levels": False}`` (or
@@ -33246,6 +33517,7 @@ def solve(
         feed_lean_cuts=feed_lean_cuts,
         feed_lean_options=feed_lean_options,
         shared_root=shared_root,
+        share_lean_tree=share_lean_tree,
         highs_feed_log=highs_feed_log,
         scip_feed_log=scip_feed_log,
         lean_feed_log=lean_feed_log,

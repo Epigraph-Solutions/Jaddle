@@ -835,6 +835,7 @@ reports `bound_rigorous=False`.
 | `tree_race_seconds` | `30.0` | With `tree="auto"`, how long both trees run before one is kept (`inf`: both to the end). |
 | `lean_threads`, `lean_cuts` | `"auto"`, `False` | The lean tree's threads (`"auto"`: up to 8, by the share of time its LPs take), and whether it adds cuts in the tree: `True` for every node, `"node"` for single nodes and their children. |
 | `shared_root` | `False` | With `feed_lean=True`: the Jaddle-Simplex feed waits for the first root LP, crosses it over to a vertex and starts its tree from that basis, instead of solving its own root from cold. |
+| `share_lean_tree` | `False` | With `feed_lean=True`: the feed's root and node LP points go to the main search, whose RINS (and RENS, before there is an incumbent) centre on them. With `disable_jaddle_lb` it has none of its own. |
 | `root_crossover` | `False` | Cross the root LP over to an exact vertex for rigorous reduced-cost tightening duals (`"auto"`: only when that tightening runs; `True`: always). |
 | `separation_backend` | `"auto"` | `"native"` (the default when the native kernels are built) runs each cut round's cover, c-MIR and flow cover searches in one compiled call; `"jax"` (the default without them) runs the c-MIR and flow cover searches batched in JAX (float64); `"numpy"` runs the per-row reference searches. |
 | `flow_covers` | `True` | Flow cover cuts from rows with continuous variables, over their variable bounds (`y <= u·z`). |

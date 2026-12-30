@@ -9,6 +9,7 @@ pub mod plunge;
 pub mod tree;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use numpy::PyArray1;
 use pyo3::exceptions::PyValueError;
@@ -488,6 +489,30 @@ impl PySimplexSession {
             res.pivots,
             res.obj,
         ))
+    }
+
+    /// After an optimal solve: pivots inside the optimal face towards the
+    /// rounding of the vertex (`SimplexSolver::face_moves`). Returns the
+    /// pivots and the basis, or `None` if they failed (solve again from the
+    /// last basis then).
+    fn face_moves(
+        &mut self,
+        py: Python<'_>,
+        is_int: &Bound<'_, PyAny>,
+        max_pivots: usize,
+        seconds: f64,
+    ) -> PyResult<Option<(usize, Py<PyBasis>)>> {
+        let ii = bools(is_int)?;
+        let ii_s = slice(&ii);
+        let moved = py.detach(|| {
+            let deadline = Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, 1e6));
+            let k = self.solver.face_moves(ii_s, max_pivots, Some(deadline)).ok()?;
+            Some((k, self.solver.get_basis()))
+        });
+        Ok(match moved {
+            Some((k, inner)) => Some((k, Py::new(py, PyBasis { inner })?)),
+            None => None,
+        })
     }
 
     /// Solve a root/node LP cold (without an initial basis) using triangular

@@ -2566,3 +2566,220 @@ def test_log_shows_the_best_bound_of_every_solver(capsys, own_bound):
     assert float(value) == pytest.approx(result["bound"], rel=1e-3)
     with pytest.raises(ValueError, match="log_bound"):
         solve(mip, verbose=False, log_bound="all")
+
+
+def test_node_cuts_need_only_a_cutoff():
+    """``lean_cuts="node"`` cuts with a cutoff and no point: what a
+    ``mip_start`` is to the search of HiGHS's presolved MIP."""
+    mip = _knapsack_mip(1, n=30)
+    best = jm.solve(mip, device="cpu", tree="lean", verbose=False, lean_threads=1, max_seconds=60)
+    feed = _lean_feed(
+        mip, time_limit=60, lean_cuts="node", root_cuts=False, initial_cutoff=best["objective"] - 0.01
+    )
+    feed.start()
+    feed.offer_root(None)
+    feed.thread.join(120)
+    out = feed.stats()
+    assert out["status"] == "Infeasible" and feed.search.incumbent is None
+    assert out["lean_tree"]["node_cuts"] > 0
+
+
+def _flat_root(seed, n_x=30, m=40):
+    """An LP whose value no constraint touches: the costed binaries all sit
+    at 1, and the ``x`` left in the rows cost nothing."""
+    rng = np.random.default_rng(seed)
+    A = sp.random(m, n_x, 0.2, random_state=rng, data_rvs=lambda k: rng.integers(1, 9, k)).toarray()
+    A = np.hstack([-A, np.zeros((m, 5))])
+    c = np.concatenate([np.zeros(n_x), -np.ones(5)])
+    n = n_x + 5
+    lp = LP(c, sp.csc_matrix((0, n)), np.zeros(0), sp.csr_matrix(A), 0.37 * A.sum(axis=1), np.zeros(n), np.ones(n))
+    return jm.MIP(lp, np.ones(n, dtype=bool))
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_face_moves_stay_on_the_optimal_face(seed):
+    """The pivots keep the LP's value and feasibility, and the basis they
+    end at is optimal: solving from it takes no pivot."""
+    mip = _flat_root(seed)
+    lp = jm._NativeCutLP(mip, mip.integrality, mip.lower, mip.upper)
+    x, _, _, value = lp.solve(10.0)
+    frac = lambda v: int(np.count_nonzero(np.abs(v - np.round(v)) > 1e-6))
+    pivots, basis = lp.session.face_moves(mip.integrality, 10_000, 10.0)
+    status, y, _, _, _, after, moved = lp.session.solve_node(
+        mip.lower, mip.upper, mip.integrality, basis, 1000, 10.0
+    )
+    assert status == "optimal" and after == 0 and moved == pytest.approx(value, abs=1e-7)
+    assert np.all(mip.A @ y <= mip.b + 1e-6)
+    assert np.all((y >= mip.lower - 1e-9) & (y <= mip.upper + 1e-9))
+    distance = lambda v: np.abs(v - np.round(x)).sum()
+    assert distance(y) <= distance(x) + 1e-7
+    if frac(x):
+        assert pivots > 0
+
+
+def test_face_moves_need_a_solved_lp():
+    mip = _flat_root(0)
+    session = spx.SimplexSession(jm._tree_lp(mip))
+    assert session.face_moves(mip.integrality, 100, 1.0) is None
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_flat_root_rounds_keep_the_optimum(seed):
+    """The lean feed's flat root rounds: the vertex kept has no more
+    fractional integers than the first, and the optimum is HiGHS's."""
+    mip = _flat_root(seed)
+    feed = _lean_feed(mip, time_limit=60)
+    feed.start()
+    feed.offer_root(None)
+    feed.thread.join(120)
+    out = feed.stats()
+    assert out["status"] == "Optimal"
+    assert feed.search.incumbent[0] == pytest.approx(reference(mip), abs=1e-6)
+    first, final = out["root_cuts"]["fractional"]
+    assert final <= first
+
+
+def _vertex_search(mip, incumbent=None, cutoff=np.inf):
+    """What a ``_VertexLane`` reads of a search."""
+    return types.SimpleNamespace(
+        base=mip, is_int=mip.integrality, int_tol=1e-6, objective_step=1.0, incumbent=incumbent,
+        root_lower=mip.lower.copy(), root_upper=mip.upper.copy(), cutoff=lambda: cutoff,
+    )
+
+
+def test_vertex_lane_boxes():
+    """A job fixes whole integers of the vertex at their value there, a share
+    of them; with an incumbent, only where it agrees, so it stays inside."""
+    mip = _knapsack_mip(3)
+    rng = np.random.default_rng(0)
+    x = rng.integers(0, 2, 24).astype(float)
+    x[:4] = 0.5
+    point = rng.integers(0, 2, 24).astype(float)
+    lane = jm._VertexLane(_vertex_search(mip), x)
+    for rate in (0.0, 0.5, 1.0):
+        lane.rates = {"rens": rate, "rins": rate}
+        lower, upper = lane.box("rens", None)
+        fixed = lower == upper
+        assert not fixed[:4].any() and np.all(lower[fixed] == x[fixed])
+        assert fixed.sum() == {0.0: 0, 1.0: 20}.get(rate, fixed.sum())
+        lower, upper = lane.box("rins", point)
+        assert np.all((lower <= point) & (point <= upper))
+
+
+def test_vertex_lane_finds_only_better_points():
+    mip = _knapsack_mip(3)
+    best = reference(mip)
+    x = np.full(24, 0.5)  # nothing whole: each job is the whole MIP
+    for cutoff, found in ((np.inf, 1), (best + 0.5, 1), (best - 1e-6, 0)):
+        lane = jm._VertexLane(_vertex_search(mip, cutoff=cutoff), x, deadline=time.time() + 60)
+        lane.thread.start()
+        lane.thread.join(60)
+        assert not lane.thread.is_alive() and "error" not in lane.stats
+        assert lane.stats["found"] >= found and (found or not lane.found)
+        for point in lane.found:
+            assert mip.is_feasible(point, 1e-6) and mip.c @ point < cutoff
+        if found:
+            assert lane.best == pytest.approx(best)
+
+
+def test_lean_feed_searches_around_a_flat_roots_vertex(monkeypatch):
+    """The lane runs only from a flat root's vertex and ends with the feed;
+    ``root_rens=False`` turns it off. The optimum is the same."""
+    mip = _flat_root(1)
+    rounds = jm._BranchAndBound.exact_cut_loop
+
+    def flat(self, *args, **kwargs):
+        out = rounds(self, *args, **kwargs)
+        self.flat_vertex = np.full(mip.num_variables, 0.5)
+        return out
+
+    for patched, options in ((False, {}), (True, {}), (True, {"root_rens": False})):
+        if patched:
+            monkeypatch.setattr(jm._BranchAndBound, "exact_cut_loop", flat)
+        feed = _lean_feed(mip, time_limit=60, **options)
+        feed.start()
+        feed.offer_root(None)
+        feed.thread.join(120)
+        out = feed.stats()
+        assert out["status"] == "Optimal"
+        assert feed.search.incumbent[0] == pytest.approx(reference(mip), abs=1e-6)
+        if patched:
+            assert (out["root_rens"] is None) == bool(options)
+        if feed.vertex_lane is not None:
+            assert not feed.vertex_lane.thread.is_alive()
+
+
+@pytest.mark.parametrize("share", [False, True])
+def test_share_lean_tree_gives_rins_its_points(share):
+    """With ``disable_jaddle_lb`` the search has no LP point of its own; with
+    ``share_lean_tree`` it takes the feed's, once each, and RINS is due."""
+    from test_mip import jm_settings
+
+    mip = _knapsack_mip(3)
+    search = jm._BranchAndBound(
+        mip, **{**jm_settings(), "feed_lean": True, "disable_jaddle_lb": True, "share_lean_tree": share}
+    )
+    feed = jm._LeanFeed(mip, 1e-6, 1e-6, False, options=search.lean_feed_settings())
+    search.lean_feed, search.rins_pending = feed, False
+    x = np.linspace(0.0, 1.0, 24)
+    for _ in range(2):
+        feed._share_point(x)
+        search.collect_highs_feed()
+    assert len(search.recent_points) == search.lean_points == feed.stats()["points_sent"] == share
+    assert search.rins_pending == share
+    if share:
+        np.testing.assert_array_equal(search.recent_points[-1], x)
+
+
+@pytest.mark.parametrize("disable", [False, True])
+def test_share_lean_tree_keeps_the_optimum(disable):
+    mip = generalised_assignment()
+    result = solve(
+        mip, feed_lean=True, feed_lean_threads=1, share_lean_tree=True, disable_jaddle_lb=disable,
+        rins_seconds=2, rens_seconds=2, max_seconds=60.0,
+    )
+    assert_solved(result, mip, reference(mip))
+
+
+def test_lean_feed_leaves_lns_to_the_main_search():
+    """Proximity search, local branching and crossover are off in the feed
+    unless ``feed_lean_options`` asks for them; dual-guided fixing stays."""
+    mip = _knapsack_mip(3)
+    names = ("proximity_seconds", "local_branching_seconds", "crossover_seconds")
+    for options, want in (({}, (0.0, 0.0, 0.0)), ({"proximity_seconds": 2}, (2.0, 0.0, 0.0))):
+        from test_mip import jm_settings
+
+        base = dict(jm_settings(), dual_fix_seconds=1, **dict.fromkeys(names, 5))
+        feed = _lean_feed(mip, time_limit=60, _base_settings=base, **options)
+        feed.start()
+        feed.offer_root(None)
+        feed.thread.join(120)
+        assert feed.stats()["status"] == "Optimal"
+        assert tuple(getattr(feed.search, name) for name in names) == want
+        assert feed.search.dual_fix_seconds == 1.0
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_lean_tree_repairs_points_without_pdhg(monkeypatch, seed):
+    """The lean tree's repair of a rounded point is HiGHS's LP: feasible and
+    as good as PDHG's, or refused when the integers leave nothing."""
+    from test_mip import jm_settings
+
+    mip = facility_location()
+    search = jm._BranchAndBound(mip, **{**jm_settings(), "tree": "lean"})
+    point = scipy.optimize.milp(
+        mip.c, integrality=mip.integrality.astype(int),
+        bounds=scipy.optimize.Bounds(mip.lower, mip.upper),
+        constraints=scipy.optimize.LinearConstraint(
+            mip.A, np.concatenate([mip.b[: mip.n_eq], np.full(mip.b.size - mip.n_eq, -np.inf)]), mip.b
+        ),
+    ).x
+    monkeypatch.setattr(jm._BranchAndBound, "solve_lp", lambda *a, **k: pytest.fail("PDHG"))
+    rng = np.random.default_rng(seed)
+    broken = np.where(mip.integrality, point, rng.uniform(0, 1, point.size) * point)
+    assert not mip.is_feasible(broken, search.feas_tol)
+    assert search.try_incumbent(broken, "T", None)
+    assert search.incumbent[0] == pytest.approx(mip.c @ point, rel=1e-6)
+    assert mip.is_feasible(search.incumbent[1], search.feas_tol)
+    fixed = np.where(mip.integrality, 0.0, mip.lower)  # nothing open: no point
+    assert search.exact_repair(fixed, np.where(mip.integrality, 0.0, mip.upper)) is None

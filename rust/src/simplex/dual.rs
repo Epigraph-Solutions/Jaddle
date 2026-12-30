@@ -384,6 +384,7 @@ pub struct SimplexSolver {
     changed_cols: Vec<usize>, // changed columns in update_bounds_in_place
     dense_tmp: Vec<f64>,      // size m
     devex: Vec<f64>,          // size n + m: primal cleanup's pricing weights
+    held: Vec<bool>,          // nonbasics `face_moves` may not enter (empty: none)
     y_buf: Vec<f64>,          // size m: unscaled Jaddle duals
     x_buf: Vec<f64>,          // size n: unscaled primal for zero-alloc verification
 }
@@ -441,6 +442,7 @@ impl SimplexSolver {
             changed_cols: Vec::with_capacity(64),
             dense_tmp: vec![0.0; m],
             devex: Vec::new(),
+            held: Vec::new(),
             y_buf: vec![0.0; m],
             x_buf: vec![0.0; n],
         }
@@ -2803,6 +2805,9 @@ impl SimplexSolver {
     /// How far nonbasic `j`'s reduced cost is on the wrong side of zero.
     #[inline]
     fn dual_infeasibility(&self, j: usize) -> f64 {
+        if self.held.get(j).is_some_and(|&held| held) {
+            return 0.0;
+        }
         match self.status[j] {
             VarStatus::AtLower => -self.rc[j],
             VarStatus::AtUpper => self.rc[j],
@@ -2957,6 +2962,53 @@ impl SimplexSolver {
             }
         }
         unreachable!()
+    }
+
+    /// From an optimal basis, primal pivots inside the optimal face that move
+    /// the integer columns of range 1 towards their rounding: only nonbasics
+    /// with a zero reduced cost enter, so the LP's value stays and the basis
+    /// stays optimal. At a very degenerate root the solve ends at a vertex
+    /// that says little about the integers; this one is far less fractional.
+    /// Returns the pivots made.
+    pub fn face_moves(
+        &mut self,
+        is_int: &[bool],
+        max_pivots: usize,
+        deadline: Option<Instant>,
+    ) -> Result<usize, &'static str> {
+        if !self.has_basis {
+            return Err("no basis");
+        }
+        let n = self.lp.n;
+        self.unperturb_costs();
+        self.refactorize_and_recompute()?;
+        if !self.infeas_rows.is_empty() || self.count_dual_infeasible() > 0 {
+            return Err("not optimal");
+        }
+        let x = self.get_primal();
+        let held = (0..self.rc.len())
+            .map(|j| self.status[j] != VarStatus::Basic && self.rc[j].abs() > DUAL_TOL)
+            .collect();
+        self.held = held;
+        self.work_cost.fill(0.0);
+        for j in 0..n {
+            if is_int[j] && self.orig_up[j] - self.orig_lo[j] == 1.0 {
+                let down = x[j] - self.orig_lo[j] < 0.5;
+                self.work_cost[j] = if down { self.lp.col_scale[j] } else { -self.lp.col_scale[j] };
+            }
+        }
+        self.perturbed = true; // the costs are not the LP's
+        self.perturb_done = true;
+        self.recompute_duals_and_rc();
+        self.recompute_primal_and_obj();
+        let moved = self.primal_cleanup(max_pivots, deadline, true);
+        self.held.clear();
+        self.unperturb_costs();
+        self.refactorize_and_recompute()?;
+        match moved {
+            Ok(k) | Err((k, SolveStatus::IterationLimit | SolveStatus::TimeLimit)) => Ok(k),
+            Err(_) => Err("moves failed"),
+        }
     }
 
     /// `x_B -= t * alpha_q` for every row but `skip`.
