@@ -12641,3 +12641,91 @@ def test_cut_pool_incremental_rows_match_a_rebuilt_block():
             [e for _, e, _ in found], [e for _, e in expected], rtol=1e-12, atol=1e-12
         )
         assert len(pool) <= 60
+
+
+def _level_feed(mip, **options):
+    base = dict(jm_settings(), objective_levels=True)
+    return jm._LeanFeed(
+        mip, 1e-6, 1e-6, False, time_limit=60,
+        options={"threads": 1, "root_cuts": False, "_base_settings": base, **options},
+    )
+
+
+def test_level_lanes_share_their_levels():
+    mip = resource_levels()
+    table = jm.objective_level_table(mip.c, mip.integrality, mip.lower, mip.upper)
+    one = jm._LevelLane(*table, 5.0)
+    two = jm._LevelLane(*table, 5.0, share=one.share)
+    # Never the same one at once, and a level given back can be taken again.
+    assert one.share.claim(one.keys) == 0 and two.share.claim(two.keys) == 1
+    one.share.release(one.keys[0], False)
+    assert two.share.claim(two.keys) == 0
+    # One shown empty is dropped by the other, once.
+    two.share.release(two.keys[0], True)
+    two.share.release(two.keys[1], False)
+    for _ in range(2):
+        one.adopt()
+    assert one.empty[0] and one.proved == 1 and not one.empty[1:].any()
+    try:
+        for lane in (one, two):
+            lane.update(mip, mip.integrality, mip.lower, mip.upper, np.inf, None)
+        assert wait_for(lambda: one.found or two.found)
+        assert wait_for(
+            lambda: all(np.all(lane.empty[lane.levels < 7.0]) for lane in (one, two))
+        )
+        # Both together show each level empty once (one was given above).
+        assert not one.empty[one.levels == 7.0].any()
+        assert one.floor(np.inf, mip.lower, mip.upper) == 7.0
+        assert two.floor(np.inf, mip.lower, mip.upper) == 7.0
+    finally:
+        one.shutdown()
+        two.shutdown()
+    assert not one.share.busy
+
+
+def test_lean_feed_searches_the_levels(monkeypatch):
+    mip = resource_levels()
+    feed = _level_feed(mip)
+    feed.start()
+    feed.join(60)
+    out = feed.stats()
+    assert out["status"] == "Optimal" and out["objective_levels"]["levels"] == 16
+    assert feed.search.incumbent[0] == pytest.approx(7.0)
+    assert not feed.search.level_lane.thread.is_alive()
+    # Settled by the levels alone, before the tree has closed its nodes.
+    feed = _level_feed(mip)
+
+    def levels_only(self):
+        assert wait_for(lambda: self.service_levels() or self.levels_settled())
+        self.lean_stats = {"seconds": 1.0}
+        return "optimal"
+
+    monkeypatch.setattr(jm._BranchAndBound, "_lean_tree", levels_only)
+    feed.start()
+    feed.join(60)
+    assert feed.search.open and feed.status == "Optimal"
+    assert feed.search.history[-1]["source"] == "L"
+
+
+@pytest.mark.parametrize("search_levels, feed_levels", [(True, True), (True, False), (False, True)])
+def test_levels_in_the_search_and_its_lean_feed(monkeypatch, search_levels, feed_levels):
+    mip = resource_levels()
+    feeds, start = [], jm._LeanFeed.start
+
+    def started(self):  # its search is there before the main one can end
+        start(self)
+        feeds.append(self)
+        assert wait_for(lambda: self.search is not None)
+
+    monkeypatch.setattr(jm._LeanFeed, "start", started)
+    result = solve(
+        mip, objective_levels=search_levels, feed_lean=True, disable_jaddle_lb=True,
+        feed_lean_options={"threads": 1, "objective_levels": feed_levels}, max_seconds=60,
+    )
+    assert result["status"] == "optimal" and result["objective"] == pytest.approx(7.0)
+    assert (result["objective_levels"] is not None) == search_levels
+    assert (result["lean_feed"]["objective_levels"] is not None) == feed_levels
+    assert result["lean_feed"]["contradiction"] is None
+    assert (feeds[0].level_share is not None) == search_levels
+    lane = feeds[0].search.level_lane
+    assert lane is None or lane.thread is None or not lane.thread.is_alive()

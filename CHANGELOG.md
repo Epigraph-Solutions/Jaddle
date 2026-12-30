@@ -20,6 +20,9 @@
 
 ### Changed
 
+- `objective_levels` runs in the lean feed too, on a HiGHS thread of its own. The
+  search and the feed take different levels and share those shown empty.
+  `feed_lean_options={"objective_levels": ...}` sets the feed's alone.
 - With `feed_highs`, `feed_scip` or `feed_lean`, the log's BestBound and gap are
   the best over all the solvers, marked with the one that holds it. They were
   Jaddle's own, so `-inf` with `disable_jaddle_lb`. `log_bound="jaddle"` keeps

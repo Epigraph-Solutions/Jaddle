@@ -9812,6 +9812,7 @@ class _LeanFeed:
             self.lean_cuts if root_cuts is None else root_cuts
         )
         self.root_cut_stats = None
+        self.level_share = opts.pop("_level_share", None)
         self.base_settings = dict(opts.pop("_base_settings", {}) or {})
         self.shared_root = bool(opts.pop("_shared_root", False))
         self.root_ready = threading.Event()
@@ -10075,7 +10076,9 @@ class _LeanFeed:
                         objective_propagation=False,
                         exact_root_candidates=0,
                         exact_nodes=0,
-                        objective_levels=False,
+                        # In a race the main search's lane serves both.
+                        objective_levels=self.start_from is None
+                        and bool(self.base_settings.get("objective_levels", False)),
                         feed_highs=False,
                         feed_scip=False,
                         feed_lean=False,
@@ -10133,6 +10136,15 @@ class _LeanFeed:
                                 log_fh.write("Root propagation proved infeasible.\n")
                             return
                     search.root_lower, search.root_upper = lower, upper
+                    if search.level_lane is not None:
+                        if self.level_share is not None:
+                            search.level_lane.share = self.level_share
+                        search.service_levels()  # beside the root, as in the search
+                        if log_fh is not None:
+                            log_fh.write(
+                                f"Objective levels: {search.level_lane.levels.size}, "
+                                "searched by HiGHS on a thread\n"
+                            )
                     root = _Node(-np.inf, 0, None, None, None, proven=-np.inf)
                     if self.shared_root:
                         if log_fh is not None:
@@ -10189,7 +10201,10 @@ class _LeanFeed:
                         self.lean_stats = dict(search.lean_stats)
                         self.nodes = int(search.nodes)
                         self.leaves = int(search.lean_stats.get("leaves", 0))
-                    tree_empty = not search.open and not search.lean_active
+                    # No objective level left below the cutoff ends it too.
+                    tree_empty = search.levels_settled() or (
+                        not search.open and not search.lean_active
+                    )
                     if st == "optimal" and search.unresolved_nodes == 0:
                         if search.incumbent is not None:
                             gap_closed = np.isfinite(pb) and (
@@ -10227,6 +10242,8 @@ class _LeanFeed:
                     except Exception:
                         pass
             finally:
+                if self.search is not None and self.search.level_lane is not None:
+                    self.search.level_lane.shutdown(5.0)
                 if log_fh is not None:
                     try:
                         log_fh.flush()
@@ -10259,6 +10276,8 @@ class _LeanFeed:
         s = self.search
         if s is not None:
             s.request_interrupt()
+            if s.level_lane is not None:
+                s.level_lane.stop.set()
 
     def join(self, timeout=10.0):
         if self.thread is not None:
@@ -10278,6 +10297,7 @@ class _LeanFeed:
             "cuts_fed": self.cuts_fed,
             "cuts_received": self.cuts_received,
             "contradiction": self.contradiction,
+            "objective_levels": None if self.search is None else self.search.level_stats(),
             "lean_tree": dict(self.lean_stats) if self.lean_stats else None,
         }
 
@@ -12591,6 +12611,40 @@ def objective_level_table(
     return columns, values[order], levels[order]
 
 
+class _LevelShare:
+    """What the level lanes of a search and its lean feed tell each other
+    (``_LevelLane``): the levels being searched, so that they take different
+    ones, and those shown empty. A level is its columns' values: the two
+    searches' tables may differ. Every solution of a level has its objective
+    value, so one shown empty below the cutoff of the search that did it
+    holds no solution at all, whatever the other's cutoff and box."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.busy = set()
+        self.empty = set()
+
+    def claim(self, keys):
+        """Mark the first of ``keys`` nobody is searching as busy and return
+        its position, or ``None``."""
+        with self.lock:
+            for i, key in enumerate(keys):
+                if key not in self.busy and key not in self.empty:
+                    self.busy.add(key)
+                    return i
+        return None
+
+    def release(self, key, empty):
+        with self.lock:
+            self.busy.discard(key)
+            if empty:
+                self.empty.add(key)
+
+    def shown_empty(self):
+        with self.lock:
+            return set(self.empty)
+
+
 class _LevelLane:
     """
     The objective's levels (``objective_levels``, ``objective_level_table``)
@@ -12606,11 +12660,15 @@ class _LevelLane:
     The thread keeps one HiGHS instance for the rows it last searched (the
     search's base MIP changes at restarts). HiGHS releases the GIL while it
     solves. The search reads ``empty`` and ``found``; the thread writes
-    them.
+    them. With a ``share`` (``_LevelShare``) another search's lane works on
+    the same objective.
     """
 
-    def __init__(self, columns, values, levels, seconds):
+    def __init__(self, columns, values, levels, seconds, share=None):
         self.columns, self.values, self.levels = columns, values, levels
+        self.share = _LevelShare() if share is None else share
+        self.keys = [tuple(row) for row in values.tolist()]
+        self.adopted = 0  # of the shared ones, those seen here
         self.seconds = float(seconds)
         self.empty = np.zeros(levels.size, bool)  # shown infeasible
         self.settled = np.zeros(levels.size, bool)  # empty, or a point found
@@ -12620,8 +12678,9 @@ class _LevelLane:
         self.busy_seconds = 0.0
         self.best_found = np.inf  # the lowest level with a point found
         self.found = collections.deque()  # (level, x) for the search to check
-        self.box = None  # (mip, is_int, lower, upper), set by the search
-        self.cutoff = np.inf
+        # (mip, is_int, lower, upper, cutoff), set by the search, in one: the
+        # box may rest on the cutoff.
+        self.box = None
         self.known = -np.inf  # the search's own bound: lower levels are empty
         self.deadline = None
         self.stop = threading.Event()
@@ -12632,9 +12691,8 @@ class _LevelLane:
         """The search's base MIP, root box, cutoff, deadline and bound
         (``known``: the levels below it hold no solution, so the thread
         skips them); starts the thread on the first call."""
-        self.box = (mip, is_int, lower, upper)
-        self.cutoff, self.deadline = float(cutoff), deadline
-        self.known = float(known)
+        self.deadline, self.known = deadline, float(known)
+        self.box = (mip, is_int, lower, upper, float(cutoff))
         if self.thread is None:
             self.thread = threading.Thread(
                 target=self._run, name="jaddle-levels", daemon=True
@@ -12658,37 +12716,57 @@ class _LevelLane:
         i = int(np.argmax(open_))
         return float(self.levels[i]) if open_[i] else np.inf
 
+    def adopt(self):
+        """Take over the levels the other lane showed empty."""
+        shown = self.share.shown_empty()
+        if len(shown) == self.adopted:
+            return
+        self.adopted = len(shown)
+        for i, key in enumerate(self.keys):
+            if key in shown and not self.empty[i]:
+                self.empty[i] = self.settled[i] = True
+                self.proved += 1
+
     def _run(self):
         import highspy
 
         infeasible = highspy.HighsModelStatus.kInfeasible
         held = None
         while not self.stop.is_set():
-            mip, is_int, lower, upper = self.box
-            cutoff = min(self.cutoff, self.best_found)
+            self.adopt()
+            mip, is_int, lower, upper, cutoff = self.box
+            cutoff = min(cutoff, self.best_found)
             pick = self.open_levels(cutoff, lower, upper) & ~self.settled
             pick &= self.levels >= self.known
             seconds = 0.0
-            if pick.any():
-                i = int(np.argmax(pick))
+            open_ = np.flatnonzero(pick)
+            taken = self.share.claim(self.keys[i] for i in open_)
+            if taken is not None:
+                i = int(open_[taken])
                 seconds = self.seconds * 2.0 ** int(self.tries[i])
                 if self.deadline is not None:
                     seconds = min(seconds, self.deadline - time.time())
             if seconds <= 0.0:
+                if taken is not None:
+                    self.share.release(self.keys[i], False)
                 self.stop.wait(0.1)  # nothing to search until the search moves
                 continue
-            if held is None or held[0] is not mip:
-                held = (mip, _stop_on(_highs_submip(mip, is_int), self.stop))
-                self.highs = held[1]
-            lo = np.array(lower, np.float64)
-            up = np.array(upper, np.float64)
-            lo[self.columns] = up[self.columns] = self.values[i]
+            x, status = None, None
             started = time.time()
             try:
+                if held is None or held[0] is not mip:
+                    held = (mip, _stop_on(_highs_submip(mip, is_int), self.stop))
+                    self.highs = held[1]
+                lo = np.array(lower, np.float64)
+                up = np.array(upper, np.float64)
+                lo[self.columns] = up[self.columns] = self.values[i]
                 x = _submip_job(held[1], mip, lo, up, np.inf, seconds)
                 status = held[1].getModelStatus()
             except Exception:
                 x, status = None, None
+            finally:
+                empty = x is None and status == infeasible and not self.stop.is_set()
+                self.share.release(self.keys[i], empty)
             self.busy_seconds += time.time() - started
             self.jobs += 1
             if self.stop.is_set():
@@ -12697,11 +12775,8 @@ class _LevelLane:
                 self.settled[i] = True
                 self.best_found = min(self.best_found, float(self.levels[i]))
                 self.found.append((i, x))
-            elif status == infeasible:
-                self.empty[i] = self.settled[i] = True
-                self.proved += 1
-            else:
-                self.tries[i] += 1
+            elif not empty:
+                self.tries[i] += 1  # (an empty one: ``adopt``)
 
     def shutdown(self, timeout=_SHUTDOWN_WAIT):
         """Stop the thread: a running HiGHS search is interrupted
@@ -16188,6 +16263,7 @@ class _BranchAndBound:
             **self.feed_lean_options,
             "_base_settings": self.settings,
             "_shared_root": self.shared_root,
+            "_level_share": None if self.level_lane is None else self.level_lane.share,
         }
 
     def publish_root(self, solution=None):
@@ -32688,6 +32764,11 @@ def solve(
     ``feed_lean_options={"root_cuts": False}`` turns them off, and
     ``feed_lean_cuts=False`` them and its tree cuts. ``feed_lean_cuts="node"``
     keeps them and gives its tree cuts to single nodes (``lean_cuts="node"``).
+    With ``objective_levels`` the feed searches levels too, on a HiGHS thread
+    of its own: never the one the search is on, and either drops those the
+    other shows empty. ``feed_lean_options={"objective_levels": False}`` (or
+    ``True``) sets the feed's alone, and ``result["lean_feed"]`` has its
+    ``objective_levels``.
 
     ``highs_feed_log`` and ``scip_feed_log``: file paths for the feeds' own
     logs (they run silent otherwise). COGNITO sets them to
