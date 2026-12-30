@@ -39,6 +39,9 @@
   - Queued nodes keep their steepest-edge weights with their bases, as 32-bit
     floats. On rococoC10-001000, 57.6 pivots an LP are now 45.7. Under memory
     pressure the weights go before the bases.
+  - The objective is propagated too, as a row `c·x <= cutoff` beside the
+    conflicts. Knapsacks take about a fifth fewer nodes; assignment problems
+    are unchanged.
   - `result["lean_tree"]` has `strong_pivots`, `strong_skipped`,
     `conflict_seconds`, `conflict_off` and `native_seconds`.
 

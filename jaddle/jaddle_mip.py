@@ -1668,6 +1668,7 @@ class ConflictPool:
         # apart from the learned rows and replaced as a whole
         # (``set_global``): the root's reduced-cost row.
         self.global_row = None
+        self.objective_row = None  # (``set_objective_row``)
 
     def __len__(self):
         return len(self.rows) + (self.global_row is not None)
@@ -1864,7 +1865,8 @@ class ConflictPool:
     def native_rows(self):
         """The pool for the lean tree's plunges: ``(rows, ids)``, a
         ``ConflictRows`` of the native simplex and each row's id for
-        ``mark_used`` (``-1``: the global row), or ``None`` when empty.
+        ``mark_used`` (``-1``: the global and the objective row), or ``None``
+        when empty.
         Rebuilt when a tenth of the rows (at least 16) are new or it is a
         second old, not for every row: an older snapshot misses the newest
         rows and may hold evicted ones, and all of them stay valid. The
@@ -1876,11 +1878,12 @@ class ConflictPool:
             or (new < max(16, len(self.rows) // 10) and now - self._native_at < 1.0)
         ):
             return self._native
-        rows = self.rows + ([self.global_row] if self.global_row is not None else [])
+        extra = [row for row in (self.global_row, self.objective_row) if row is not None]
+        rows = self.rows + extra
         if not rows:
             return None
         idx, coef, offsets, objective = zip(*rows)
-        ids = self._ids + ([-1] if self.global_row is not None else [])
+        ids = self._ids + [-1] * len(extra)
         native = _native_simplex().ConflictRows(
             self.n,
             np.cumsum([0] + [i.size for i in idx]).astype(np.int64),
@@ -1892,6 +1895,12 @@ class ConflictPool:
         self._native, self._native_at = (native, ids), now
         self._native_next = self._next_id
         return self._native
+
+    def set_objective_row(self, c):
+        """``c·x <= cutoff`` among ``native_rows`` from now on."""
+        idx = np.flatnonzero(c)
+        self.objective_row = (idx, np.asarray(c, np.float64)[idx], 0.0, True) if idx.size else None
+        self._native = None
 
     def mark_used(self, ids):
         """Stamp the rows with these ``ids`` as used (``_credit``, for rows
@@ -13713,6 +13722,8 @@ _LEAN_STRONG_FREE_PIVOTS = 100_000
 # LP time it may take whatever it finds, and the seconds it starts with.
 _LEAN_CONFLICT_SHARE = 0.1
 _LEAN_CONFLICT_FREE_SECONDS = 0.1
+# Whether the objective row is propagated with that pool.
+_LEAN_OBJECTIVE_ROW = True
 # The adaptive band (``exact_band="auto"``): its limits, and the scale it
 # grows by as the relative gap closes (``band_scale / gap``; at the starting
 # scale, half the gap at a 50% gap, all of it from 25% down).
@@ -29252,6 +29263,8 @@ class _BranchAndBound:
         # incremental Rust ``propagate_changed`` concurrently without locking.
         if self.propagator is not None:
             self.propagator.row_major()
+        if self.conflicts is not None and _LEAN_OBJECTIVE_ROW:
+            self.conflicts.set_objective_row(mip.c)
         # Tree cuts (``lean_cuts``): max active cut rows over the root's.
         # Idle cuts age out and compact so cuts keep recycling instead of
         # hitting a permanent ceiling.

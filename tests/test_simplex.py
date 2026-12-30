@@ -8,6 +8,7 @@ import types
 
 import numpy as np
 import pytest
+import scipy.optimize
 import scipy.sparse as sp
 
 import jaddle.jaddle_mip as jm
@@ -2383,3 +2384,37 @@ def test_native_cut_lp_matches_highs():
         native.change(keep, new, cuts)
         highs.change(keep, new, cuts)
     assert rounds >= 4
+
+
+def _knapsack_mip(seed, n=24, m=3):
+    """A multi-dimensional knapsack, as a minimisation."""
+    rng = np.random.default_rng(seed)
+    weights = rng.integers(5, 100, (m, n)).astype(float)
+    c = -(weights.mean(axis=0) + rng.integers(0, 30, n))
+    empty = sp.csc_matrix((0, n))
+    lp = LP(c, empty, np.zeros(0), sp.csc_matrix(weights), weights.sum(axis=1) // 2, np.zeros(n), np.ones(n))
+    return jm.MIP(lp, np.ones(n, dtype=bool))
+
+
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("objective_row", [False, True])
+def test_lean_tree_with_and_without_the_objective_row(seed, objective_row, monkeypatch):
+    """Propagating ``c·x <= cutoff`` changes the nodes, never the optimum."""
+    monkeypatch.setattr(jm, "_LEAN_OBJECTIVE_ROW", objective_row)
+    mip = _knapsack_mip(seed)
+    A_ub, b_ub = np.asarray(mip.lp.A_ineq.todense()), np.asarray(mip.lp.b_ineq)
+    best = scipy.optimize.milp(
+        mip.c,
+        constraints=scipy.optimize.LinearConstraint(A_ub, -np.inf, b_ub),
+        bounds=scipy.optimize.Bounds(0, 1),
+        integrality=np.ones(mip.num_variables),
+        options={"mip_rel_gap": 0.0},
+    )
+    result = jm.solve(
+        mip, device="cpu", tree="lean", verbose=False, feed_highs=False, lean_threads=2, mip_rel_gap=0.0,
+        parallel_heuristics=False, feasibility_jump=False, cuts=False, tree_cuts=False,
+        lns_library=False, cut_library=False, max_seconds=120,
+    )
+    assert result["status"] == "optimal"
+    assert result["objective"] == pytest.approx(best.fun, abs=1e-6)
+    assert mip.is_feasible(result["x"])
