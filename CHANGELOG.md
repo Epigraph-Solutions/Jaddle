@@ -42,6 +42,10 @@
   - The objective is propagated too, as a row `c·x <= cutoff` beside the
     conflicts. Knapsacks take about a fifth fewer nodes; assignment problems
     are unchanged.
+  - Every second node taken off the queue is the one of best estimate, not of
+    best bound, once there is an incumbent (never with
+    `node_selection="best_first"`). On timtab1, 45 s end at 764,772, 776,687
+    and 791,516, where they ended at 788,784, 793,813 and 825,770.
   - `result["lean_tree"]` has `strong_pivots`, `strong_skipped`,
     `conflict_seconds`, `conflict_off` and `native_seconds`.
 

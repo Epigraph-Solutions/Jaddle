@@ -11275,6 +11275,7 @@ class _Node:
         "lean_timeouts",
         "uid",
         "pushes",
+        "open_order",
     )
 
     def __init__(
@@ -11354,6 +11355,9 @@ class _Node:
         # means it went back unsplit (tree cuts, an interrupt, a lane).
         self.uid = next(_NODE_IDS)
         self.pushes = 0
+        # Its order in the open heap while it is on the estimate heap too
+        # (``take_open``), else ``None``.
+        self.open_order = None
 
     @property
     def warm(self):
@@ -13724,6 +13728,9 @@ _LEAN_CONFLICT_SHARE = 0.1
 _LEAN_CONFLICT_FREE_SECONDS = 0.1
 # Whether the objective row is propagated with that pool.
 _LEAN_OBJECTIVE_ROW = True
+# Every how many-th node the lean tree takes off its queue is the one of best
+# estimate, not of best bound (0: none).
+_LEAN_ESTIMATE_EVERY = 2
 # The adaptive band (``exact_band="auto"``): its limits, and the scale it
 # grows by as the relative gap closes (``band_scale / gap``; at the starting
 # scale, half the gap at a 50% gap, all of it from 25% down).
@@ -16929,6 +16936,61 @@ class _BranchAndBound:
         excess = self.mip.sign * (self.model_value(value) - target)
         return excess <= 1e-9 * (1.0 + abs(target))
 
+    # -- open nodes ----------------------------------------------------------
+    # ``open`` is the heap of ``(key, order, node)``. The lean tree also takes
+    # nodes by estimate (``take_open``), off a second heap: the taken node's
+    # entry stays in the first one, its order in ``_open_stale``, until it
+    # comes to the top or ``open`` is read, which drops all such entries.
+    @property
+    def open(self):
+        if self._open_stale:
+            stale = self._open_stale
+            self._open = [entry for entry in self._open if entry[1] not in stale]
+            heapq.heapify(self._open)
+            self._open_stale = set()
+        return self._open
+
+    @open.setter
+    def open(self, entries):
+        self._open, self._open_stale, self._estimates = entries, set(), None
+
+    def open_count(self):
+        """``len(self.open)``, without dropping the stale entries."""
+        return len(self._open) - len(self._open_stale)
+
+    def take_open(self, by_estimate=False):
+        """Pop the open node of best key, or of best estimate
+        (``_Node.estimate``), or ``None``. For the lean tree, which holds its
+        lock over this and ``push``."""
+        count = self.open_count()
+        if not count:
+            return None
+        if by_estimate:
+            if self._estimates is None or len(self._estimates) > 2 * count + 1000:
+                self._estimates = []
+                for _, order, node in self.open:
+                    node.open_order = order
+                    self._estimates.append(self._estimate_entry(node, order))
+                heapq.heapify(self._estimates)
+            while self._estimates:
+                _, order, node = heapq.heappop(self._estimates)
+                if node.open_order == order:
+                    node.open_order = None
+                    self._open_stale.add(order)
+                    return node
+        while True:
+            _, order, node = heapq.heappop(self._open)
+            if order in self._open_stale:
+                self._open_stale.discard(order)
+                continue
+            node.open_order = None
+            return node
+
+    @staticmethod
+    def _estimate_entry(node, order):
+        estimate = node.bound if node.estimate is None else node.estimate
+        return (max(estimate, node.bound), order, node)
+
     # -- node keys -----------------------------------------------------------
     def diving(self):
         return self.node_selection == "depth_first" or (
@@ -16953,7 +17015,10 @@ class _BranchAndBound:
             node.cut_version = self.cut_version
         node.pushes += 1
         order = next(self.counter)
-        heapq.heappush(self.open, (self.key(node, order), order, node))
+        heapq.heappush(self._open, (self.key(node, order), order, node))
+        if self._estimates is not None:
+            node.open_order = order
+            heapq.heappush(self._estimates, self._estimate_entry(node, order))
         if self.warm_start_memory is not None:
             packed = node._warm
             if isinstance(packed, _PackedWarm):
@@ -16981,7 +17046,7 @@ class _BranchAndBound:
         (``pressure_switches`` 1, ``warm_trims`` 0). Pressure from warm
         starts thus means trimming could not meet the budget; it eases at
         the three quarters trimming aims at."""
-        count, limit = len(self.open), self.max_open_nodes
+        count, limit = self.open_count(), self.max_open_nodes
         budget = self.warm_start_memory
         if self.memory_pressure and budget is not None:
             # Measure again now and then, so pressure from warm starts can
@@ -29283,7 +29348,7 @@ class _BranchAndBound:
         self.lean_base_ineq = self.lean_base_m - self.base.n_eq
         self.lean_cut_due = threading.Event()
         self.last_refresh_nodes = self.nodes
-        state = {"busy": 0, "error": None, "node_limit": False}
+        state = {"busy": 0, "error": None, "node_limit": False, "takes": 0}
 
         def take():
             """The next node (in ``lean_active``), or ``None`` when the
@@ -29303,8 +29368,15 @@ class _BranchAndBound:
                     node = None
                     # Parked (``park_tree``, HiGHS holds the bound): no new
                     # nodes; the main loop unparks or stops the search.
-                    if self.open and not self.parked:
-                        node = heapq.heappop(self.open)[2]
+                    if self.open_count() and not self.parked:
+                        every = _LEAN_ESTIMATE_EVERY
+                        state["takes"] += 1
+                        node = self.take_open(
+                            every > 0
+                            and state["takes"] % every == 0
+                            and not (self.diving() or self.memory_pressure)
+                            and self.node_selection != "best_first"
+                        )
                     if node is not None:
                         self.lean_active[id(node)] = node
                         state["busy"] += 1
@@ -29907,7 +29979,7 @@ class _BranchAndBound:
             learning = conflict_budget > 0.0
             # Its siblings only reach the queue when the call returns: a
             # short one while other workers wait for nodes.
-            if stats["threads"] > 1 and len(self.open) < stats["threads"]:
+            if stats["threads"] > 1 and self.open_count() < stats["threads"]:
                 batch_steps = min(batch_steps, 2)
 
         left = self.seconds_left()

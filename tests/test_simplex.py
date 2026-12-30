@@ -2397,10 +2397,20 @@ def _knapsack_mip(seed, n=24, m=3):
 
 
 @pytest.mark.parametrize("seed", range(4))
-@pytest.mark.parametrize("objective_row", [False, True])
-def test_lean_tree_with_and_without_the_objective_row(seed, objective_row, monkeypatch):
-    """Propagating ``c·x <= cutoff`` changes the nodes, never the optimum."""
-    monkeypatch.setattr(jm, "_LEAN_OBJECTIVE_ROW", objective_row)
+@pytest.mark.parametrize(
+    "option, value",
+    [
+        ("_LEAN_OBJECTIVE_ROW", False),
+        ("_LEAN_OBJECTIVE_ROW", True),
+        ("_LEAN_ESTIMATE_EVERY", 0),
+        ("_LEAN_ESTIMATE_EVERY", 1),
+        ("_LEAN_ESTIMATE_EVERY", 2),
+    ],
+)
+def test_lean_tree_options_keep_the_optimum(seed, option, value, monkeypatch):
+    """Propagating ``c·x <= cutoff`` and picking nodes by estimate change the
+    nodes, never the optimum."""
+    monkeypatch.setattr(jm, option, value)
     mip = _knapsack_mip(seed)
     A_ub, b_ub = np.asarray(mip.lp.A_ineq.todense()), np.asarray(mip.lp.b_ineq)
     best = scipy.optimize.milp(
@@ -2413,8 +2423,56 @@ def test_lean_tree_with_and_without_the_objective_row(seed, objective_row, monke
     result = jm.solve(
         mip, device="cpu", tree="lean", verbose=False, feed_highs=False, lean_threads=2, mip_rel_gap=0.0,
         parallel_heuristics=False, feasibility_jump=False, cuts=False, tree_cuts=False,
-        lns_library=False, cut_library=False, max_seconds=120,
+        lns_library=None, cut_library=None, max_seconds=120,
     )
     assert result["status"] == "optimal"
     assert result["objective"] == pytest.approx(best.fun, abs=1e-6)
     assert mip.is_feasible(result["x"])
+
+
+def test_open_nodes_taken_by_estimate_and_by_bound():
+    """``take_open`` pops the least bound or the least estimate, each node
+    once, and ``open`` never shows a taken one, whatever comes between."""
+    BB = jm._BranchAndBound
+
+    class Tree:
+        open, open_count, take_open = BB.open, BB.open_count, BB.take_open
+        push, key, rekey = BB.push, BB.key, BB.rekey
+        _estimate_entry = staticmethod(BB._estimate_entry)
+        node_tie, memory_pressure, warm_start_memory = "estimate", False, None
+        exact_basis_memory, cut_version = 0, 0
+
+        def diving(self):
+            return False
+
+        def update_memory_pressure(self):
+            pass
+
+    rng = np.random.default_rng(3)
+    tree = Tree()
+    tree.open, tree.counter = [], itertools.count()
+    alive = {}
+    for _ in range(3000):
+        action = rng.random()
+        if action < 0.5 or not alive:
+            node = jm._Node(float(rng.integers(0, 30)), 1, None, None, None)
+            node.estimate = node.bound + float(rng.integers(0, 30))
+            tree.push(node)
+            alive[node.uid] = node
+        elif action < 0.96:
+            by_estimate = bool(rng.random() < 0.5)
+            node = tree.take_open(by_estimate)
+            field = "estimate" if by_estimate else "bound"
+            assert getattr(node, field) == min(getattr(n, field) for n in alive.values())
+            del alive[node.uid]
+            if rng.random() < 0.1:  # back, as an interrupted plunge's node is
+                tree.push(node)
+                alive[node.uid] = node
+        elif action < 0.98:
+            tree.rekey()
+        else:
+            assert {entry[2].uid for entry in tree.open} == set(alive)
+        assert tree.open_count() == len(alive)
+    while alive:
+        del alive[tree.take_open(len(alive) % 2 == 0).uid]
+    assert tree.take_open() is None and tree.take_open(True) is None and tree.open == []
