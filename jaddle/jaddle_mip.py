@@ -17869,6 +17869,8 @@ class _BranchAndBound:
         rigorous when it is within the tolerance and dropped), which the
         polish moves off it. ``thorough``: with the root's time for that
         (``_SIGN_FIX_ROOT_SECONDS``) instead of a node's."""
+        if result is not None and result.get("stop_reason") == "exact":
+            return self.exact_bound(solution, lower, upper)
         terms = self.dual_terms(solution)
         raw, rigorous = self.bound_over(terms, lower, upper)
         if result is not None:
@@ -22256,6 +22258,8 @@ class _BranchAndBound:
             mip, SaddleState(primal=x, dual_ineq=y_ineq, dual_eq=y_eq)
         )
         self.root_vertex_basis = basis if basis is not None and basis.valid else None
+        if self.tree == "lean":
+            return self.vertex_result(lp, x, y_eq, y_ineq)
         # The LP's dual blocks (``jl.solve`` pads an empty one to a row).
         dual_eq = np.zeros(lp.A_eq.shape[0])
         dual_ineq = np.zeros(lp.A_ineq.shape[0])
@@ -22270,6 +22274,29 @@ class _BranchAndBound:
             None,
         )
         return self.solve_lp(lp, warm, self.root_max_epochs)
+
+    def vertex_result(self, lp, x, y_eq, y_ineq):
+        """A simplex vertex of the searched rows' LP and its duals as a
+        ``jl.solve`` result, for ``tree="lean"``: no node there is solved by
+        PDHG, and re-solving the root from its own optimum only cost time
+        (1 to 6 s of compiling and epochs on models whose LP takes 0.1 s).
+        A heuristic that wants PDHG starts it from this point."""
+        # The LP's dual blocks (``jl.solve`` pads an empty one to a row).
+        dual_eq = np.zeros(lp.A_eq.shape[0])
+        dual_ineq = np.zeros(lp.A_ineq.shape[0])
+        dual_eq[: len(y_eq)] = y_eq
+        dual_ineq[: len(y_ineq)] = y_ineq
+        return {
+            "solution": SaddleState(
+                primal=jnp.asarray(x),
+                dual_ineq=jnp.asarray(dual_ineq),
+                dual_eq=jnp.asarray(dual_eq),
+            ),
+            "opt_state": None,
+            "converged": True,
+            "stop_reason": "exact",
+            "epochs": 0,
+        }
 
     def root_vertex(self, lower, upper, solution):
         """Cross the root LP's point over to an optimal vertex with HiGHS
@@ -22712,6 +22739,7 @@ class _BranchAndBound:
         free = np.count_nonzero(self.is_int & (lower < upper))
         flat = lp.name == "native" and counts[0] >= _FLAT_FRACTIONAL * max(free, 1)
         last = ([], lp.basis()) if feed else None  # the last solved LP's
+        lean_last = ([], solved)  # and, for ``lean_cut_root``, its cuts and point
         rounds = 0
         # Exact duals show a cut idle for good sooner than PDHG's.
         age_limit = min(self.cut_age, _EXACT_CUT_AGE)
@@ -22816,6 +22844,7 @@ class _BranchAndBound:
                 counts.append(fractional(solved[0]))
             if feed:
                 last = (list(self.cut_list), lp.basis())
+            lean_last = (list(self.cut_list), solved)
             self.age_cuts_at(solved[0], solved[2][base_m:])
             self.credit_cut_library(history[-1], solved[3], np.asarray(solved[2])[base_m:])
             A_rows, b_rows, value = rows_and_bound(solved)
@@ -22854,6 +22883,15 @@ class _BranchAndBound:
             return final
         if not self.cut_list or self.root_closed():
             return result  # with the root closed, the caller closes it
+        if self.tree == "lean":
+            if solved is None:
+                # Out of time, or infeasible with the last cuts: the round
+                # before, whose cuts the tree searches with (it finds the box
+                # empty itself).
+                self.cut_list, solved = lean_last
+                if not self.cut_list:
+                    return result
+            return self.lean_cut_root(lower, upper, solved)
         # Into the PDHG root LP, warm from HiGHS's vertex and duals (the
         # last solve's; cuts added after a failed one start at zero).
         A_cuts, b_cuts = _cut_block(self.cut_list, n)
@@ -22900,6 +22938,35 @@ class _BranchAndBound:
                 resolve_epochs,
             )
         return result
+
+    def lean_cut_root(self, lower, upper, solved):
+        """The root of ``tree="lean"`` after ``exact_cut_loop``: the cuts as
+        rows, and the last vertex and duals ``solved`` as the root's result
+        (``vertex_result``). Cuts with a zero dual go when that shrinks the
+        rows by a quarter, as in ``compact_cuts``: the vertex and duals stay
+        optimal without them."""
+        base = self.base
+        base_m = base.A.shape[0] - base.n_eq
+        x, y_eq, y_ineq, _ = solved
+        y_ineq = np.asarray(y_ineq, np.float64)
+        duals = y_ineq[base_m : base_m + len(self.cut_list)]
+        scale = 1e-9 * (1.0 + np.abs(duals).max(initial=0.0))
+        kept = np.flatnonzero(duals > scale)
+        nnz = np.array([len(cut["idx"]) for cut in self.cut_list])
+        if base.A.nnz + nnz[kept].sum() <= 0.75 * (base.A.nnz + nnz.sum()):
+            self.cut_list = [self.cut_list[k] for k in kept]
+            duals = duals[kept]
+        self.set_mip(base.with_rows(*_cut_block(self.cut_list, base.num_variables)))
+        # A cut block is padded with empty rows, whose duals are zero.
+        y = np.zeros(self.mip.A.shape[0] - base.n_eq)
+        y[:base_m] = y_ineq[:base_m]
+        y[base_m : base_m + duals.size] = duals
+        self.root_vertex_x = np.asarray(x)
+        self.root_vertex_state = (
+            self.mip, SaddleState(primal=np.asarray(x), dual_ineq=y, dual_eq=np.asarray(y_eq))
+        )
+        self.root_vertex_basis = None  # it was for the rows before
+        return self.vertex_result(self.node_lp(lower, upper), x, y_eq, y)
 
     def cut_rounds_stalled(self, history, times):
         """Whether the root's cut rounds should stop: over the last three
@@ -29105,7 +29172,7 @@ class _BranchAndBound:
         self.root_phase("setup (trivial, blocks, jumps launched)")
         lp_started = time.time()
         result = None
-        if self.root_lp == "highs":
+        if self.root_lp in ("highs", "lean"):
             result = self.highs_root_lp(lp, lower, upper)
             if isinstance(result, str):  # "infeasible"
                 return self.empty_root()

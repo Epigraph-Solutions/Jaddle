@@ -9752,10 +9752,10 @@ def test_exact_cut_rounds_solve(make, monkeypatch):
         held.append(highs)
         return highs
 
-    def exact_cut_loop(self, lower, upper, result):
+    def exact_cut_loop(self, lower, upper, result, basis=None):
         held.clear()
         self.exact_cut_stats = None
-        out = real_loop(self, lower, upper, result)
+        out = real_loop(self, lower, upper, result, basis=basis)
         if self.exact_cut_stats is None:
             return out  # HiGHS could not solve the root LP
         # Rows in step with the cut list as the rounds left it: the searched
@@ -9902,7 +9902,7 @@ def test_exact_cut_rounds_strengthen_the_root():
 
 def test_exact_cut_rounds_fall_back_to_pdhg(monkeypatch):
     # When HiGHS cannot solve the root LP, the PDHG rounds run instead.
-    monkeypatch.setattr(jm._BranchAndBound, "exact_cut_loop", lambda self, *a: None)
+    monkeypatch.setattr(jm._BranchAndBound, "exact_cut_loop", lambda self, *a, **k: None)
     mip = facility_location()
     result = solve(mip, cut_round_lp="highs")
     assert_solved(result, mip, reference(mip))

@@ -23,6 +23,14 @@
   `settings_queue` can start and stop it too.
 - `root_lp="lean"` and `cut_round_lp="lean"` in `jm.solve`: the root LP and
   the root cut rounds on the native dual simplex.
+- With `tree="lean"` and the root LP on HiGHS or the native simplex, the root
+  runs no PDHG: the simplex's vertex and duals are the root's result, before
+  and after the cut rounds. `root_lp="lean"` had solved the root with PDHG.
+- The native dual simplex starts a cold solve from exact steepest-edge weights
+  when its first basis holds columns: mzzv11's root LP takes 10,739 pivots,
+  where it was not solved after 24,000.
+- `gpu_jump` caches its compiled kernels on disk, so only the first solve
+  compiles them.
 - Symmetry breaking from a stabilizer chain (Schreier-Sims table cuts), used
   where it fixes a tenth of the columns more than the orbitopes. cod105 now
   solves at the root, in seconds, where the bound stayed at -18.

@@ -244,7 +244,9 @@ def _set_cut(p, old, cut, X, ACT, W, SCORE, TARGET, GOOD, INLIST, NGOOD, VIOL, V
 
 
 # ------------------------------------------------------------------ kernel
-@cuda.jit
+# Cached on disk: compiling takes several seconds, mostly holding the GIL, so
+# without the cache every solve's root waited for it.
+@cuda.jit(cache=True)
 def fj_kernel(X, ACT, W, SCORE, TARGET, GOOD, GOOD2, INLIST, NGOOD, VIOL, VPOS, NVIOL,
               STAMP, EPOCH, DIRTY, CUT, LASTCUT, STATUS, MOVES, BEST, BESTOBJ,
               row_ptr, row_col, row_val, col_ptr, col_row, col_val,

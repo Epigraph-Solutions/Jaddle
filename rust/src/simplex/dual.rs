@@ -1574,6 +1574,10 @@ impl SimplexSolver {
         }
 
         self.dse.fill(1.0);
+        // The weights are 1 only for an all-slack basis, not the crash's.
+        if self.basic_var.iter().any(|&v| v < n) {
+            self.compute_exact_dse();
+        }
         let mut phase1_pivots = 0usize;
 
         // 4. Dual Phase I (auxiliary primal bounds in [-1, 1] with zero RHS) if needed.
