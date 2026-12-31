@@ -226,6 +226,8 @@ SOLVE_GROUP_PINS = {
     **dict.fromkeys(("gpu_jump", "gpu_jump_chains", "gpu_jump_moves", "parallel_heuristics", "jump_threads"),
                     "Primal heuristics"),
 }
+# Settings whose boolean default hides further values: shown as a list of these.
+SOLVE_CHOICES = {"lean_cuts": [False, True, "node"], "feed_lean_cuts": [False, True, "node"]}
 # Settings the seed script owns: the switchboard shows them locked.
 SEED_OWNED = {
     "model": "set from the Model field",
@@ -292,6 +294,8 @@ def solve_params():
             default = list(default)
         kind = ("bool" if isinstance(default, bool) else "int" if isinstance(default, int)
                 else "float" if isinstance(default, float) else "str" if isinstance(default, str) else "any")
+        if name in SOLVE_CHOICES:
+            kind = "choice"
         # Its section: the one whose heading names it, else the limits paragraph, else the first
         # that mentions it.
         tag = f"``{name}``"
@@ -328,6 +332,7 @@ def solve_params():
         else:
             group = "Other"
         out.append({"name": name, "default": default if ok else None, "known": ok, "type": kind,
+                    "choices": SOLVE_CHOICES.get(name),
                     "group": group, "section": section, "doc": sentence})
     return out
 
@@ -391,6 +396,9 @@ def check_solve_settings(settings):
                 raise ValueError(f"'{name}' takes an integer")
             if kind == "float" and (isinstance(value, bool) or not isinstance(value, (int, float))):
                 raise ValueError(f"'{name}' takes a number")
+        # By type too: 1 == True.
+        if kind == "choice" and not any(type(value) is type(c) and value == c for c in spec["choices"]):
+            raise ValueError(f"'{name}' takes true, false or \"node\"")
         out[name] = value
     return out
 

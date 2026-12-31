@@ -372,6 +372,7 @@ dialog pre { margin: 0; padding: 16px; font-family: var(--mono); font-size: 12px
 .sb-num.set { background: #eef4ff; border-color: #b9cff5; }
 .sb-num.locked { opacity: 0.5; background: var(--line-2); }
 .sb-num input { font-family: var(--mono); font-size: 12.5px; padding: 4px 7px; }
+.sb-num select { font-family: var(--mono); font-size: 12.5px; padding: 3px 5px; }
 .sb-num.bad input { border-color: var(--bad); outline-color: rgba(180, 35, 24, 0.25); }
 .sb-foot { display: flex; align-items: center; gap: 12px; padding: 12px 18px; border-top: 1px solid var(--line); background: #fff; }
 .sb-count { font-weight: 600; font-size: 13px; }

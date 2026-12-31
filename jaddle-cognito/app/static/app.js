@@ -1822,6 +1822,7 @@ function ssParse(raw) {
   return { v: raw };
 }
 function ssCheck(p, v) {
+  if (p.type === "choice") return p.choices.includes(v) ? null : "needs true, false or node";
   if (v === null) return p.type === "any" || p.default === null ? null : "needs a value";
   if (p.type === "int") return typeof v === "number" && Number.isInteger(v) ? null : "needs an integer";
   if (p.type === "float") return typeof v === "number" ? null : "needs a number";
@@ -1836,7 +1837,7 @@ function renderSolveSettings() {
   const groups = view.groups.map((g) => [g, view.params.filter((p) => p.group === g && keep(p))]).filter(([, ps]) => ps.length);
   $("ss-body").replaceChildren(...(groups.length ? groups.map(([g, ps]) => el("section", { class: "sb-group" },
     el("h3", {}, g, el("span", { class: "sb-group-count", text: String(ps.length) })),
-    el("div", { class: "sb-grid" }, ...ps.map((p) => p.type === "bool" ? ssSwitch(p) : ssField(p)))))
+    el("div", { class: "sb-grid" }, ...ps.map((p) => p.type === "bool" ? ssSwitch(p) : p.type === "choice" ? ssChoice(p) : ssField(p)))))
     : [el("p", { class: "hint", text: "No setting matches." })]));
   ssFooter();
 }
@@ -1862,6 +1863,25 @@ function ssSwitch(p) {
     ssBadge(); renderSolveSettings();
   });
   return b;
+}
+
+// A setting with a few named values (lean_cuts: off, on, node).
+function ssChoice(p) {
+  const base = ssBase(p), owned = SS.view.owned[p.name], changed = p.name in SS.edits;
+  const value = changed ? SS.edits[p.name] : base;
+  const select = el("select", {}, ...p.choices.map((c, i) => el("option", { value: String(i), text: ssShow(c).replaceAll('"', "") })));
+  select.value = String(p.choices.indexOf(value));
+  if (owned) select.disabled = true;
+  select.addEventListener("change", () => {
+    const next = p.choices[Number(select.value)];
+    SS.bad.delete(p.name);
+    if (ssSame(next, base)) delete SS.edits[p.name]; else SS.edits[p.name] = next;
+    ssBadge(); renderSolveSettings();
+  });
+  const seeded = p.name in SS.view.seed && !ssSame(base, p.default);
+  return el("label", { class: "sb-num" + (changed ? " changed" : seeded ? " set" : "") + (owned ? " locked" : ""),
+    title: owned ? `${p.name}: ${owned}` : ssTitle(p) },
+    el("span", { class: "sb-name", text: p.name }), select, el("span", { class: "sb-sub", text: owned || ssSub(p, base) }));
 }
 
 function ssField(p) {
