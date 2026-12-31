@@ -8,6 +8,7 @@
   at a work limit (HiGHS's takes over 10 s on 5 of 63 benchmark models), its
   time counts in `result["seconds"]`, and new incumbents are checked on the
   model as given.
+  The incumbent, cut and node queues work with it, in the model's own columns.
 - `tree="auto"` in `jm.solve`: runs the lean and the device tree together from
   the same root, sharing incumbents, and after `tree_race_seconds` (default 30)
   goes on with the one whose proven bound is better. `result["tree_choice"]`
@@ -53,6 +54,8 @@
 
 ### Changed
 
+- `restart_presolve=True` uses our own presolve, and its search starts from the
+  incumbent.
 - The lean feed's root cut rounds no longer give up on a flat, very fractional
   root (the bound stands still and at least 15% of the free integers are
   fractional). After each round the vertex is moved by primal pivots inside the
@@ -142,6 +145,8 @@
 
 ### Fixed
 
+- `solve` could wait up to 10 s for a cutoff-probing job after the search had
+  ended at the root; the job now stops when told to.
 - `jm.solve` could stop at exactly `mip_rel_gap` without converging. Nodes
   close at the cutoff the gap gives, so the last bound can equal the tolerance,
   or be a rounding error over it. Such a bound now counts as closing the gap,

@@ -7260,6 +7260,24 @@ def test_restarts_keep_the_optimum(make, monkeypatch):
     assert nodes == sorted(nodes) and result["nodes"] >= nodes[-1]  # cumulative
 
 
+@pytest.mark.parametrize("native", [True, False])
+def test_restart_presolve_keeps_the_optimum(native, monkeypatch):
+    # The restarted search goes on in the MIP either presolve reduces it to.
+    from jaddle import native_presolve
+
+    if native and not native_presolve.available():
+        pytest.skip("the native module has no presolve")
+    force_restarts(monkeypatch, root=2.0)
+    monkeypatch.setattr(jm, "_RESTART_PRESOLVE_MIN_SHARE", 0.0)
+    monkeypatch.setattr(native_presolve, "available", lambda: native)
+    mip = generalised_assignment(1)
+    result = solve(
+        mip, restarts=1, restart_presolve=True, cuts=False, root_strong_candidates=0
+    )
+    assert_solved(result, mip, reference(mip))
+    assert any(entry.get("used") for entry in result["restart_presolve"])
+
+
 def test_restart_bound_is_a_floor(monkeypatch):
     # One restart in the tree: the bound after it never falls below the
     # bound the first round reached.

@@ -13674,6 +13674,8 @@ class _ProbeLane:
         self.started = None
         # Set by ``shutdown``: a job stops before its next column.
         self.stop = threading.Event()
+        spx = _native_simplex()
+        self.native_stop = None if spx is None else spx.StopFlag()
 
     def busy(self):
         return bool(self.jobs)
@@ -13752,6 +13754,7 @@ class _ProbeLane:
                         left,
                         _PROBE_REFRESH_FIXES,
                         self.threads,
+                        self.native_stop,
                     )
                     if st != "failed":
                         return dict(
@@ -13811,6 +13814,8 @@ class _ProbeLane:
         """Stop: queued jobs are dropped, running ones stop before their
         next column and are waited for (``_wait_stopped``, up to ``timeout``)."""
         self.stop.set()
+        if self.native_stop is not None:
+            self.native_stop.set()
         jobs, self.jobs = self.jobs, []
         _wait_stopped(jobs, "cutoff probing", timeout)
         self.pool.shutdown(wait=False, cancel_futures=True)
@@ -16718,16 +16723,19 @@ class _BranchAndBound:
         queue = self.incumbent_queue
         if queue is None:
             return
+        model = self.original if self.given is None else self.given.mip
         for x in queue.poll():
             try:
-                x = check_mip_start(x, self.original)
+                x = check_mip_start(x, model)
             except ValueError as error:
                 queue.rejected += 1
                 if self.verbose:
                     print(f"incumbent_queue: {error}, ignored")
                 continue
             before = None if self.incumbent is None else self.incumbent[0]
-            x = _fill_start(x, self.original.lower, self.original.upper)
+            x = _fill_start(x, model.lower, model.upper)
+            if self.given is not None:
+                x = self.given.crush_raw(x)
             if not self.try_incumbent(x, "A", None):
                 queue.rejected += 1
                 if self.verbose:
@@ -16746,7 +16754,7 @@ class _BranchAndBound:
         rows = queue.poll()
         if not rows:
             return
-        n = self.original.num_variables
+        n = (self.original if self.given is None else self.given.mip).num_variables
         lower, upper = self.original.lower, self.original.upper
         x = None if self.incumbent is None else np.asarray(self.incumbent[1], np.float64)
         kept = []
@@ -16757,6 +16765,11 @@ class _BranchAndBound:
                 if self.verbose:
                     print("cut_queue: malformed cut, ignored")
                 continue
+            if self.given is not None:
+                # Into the presolved MIP's columns.
+                cuts = [self.given.crush_cut(*cut) for cut in cuts]
+                queue.rejected += sum(cut is None for cut in cuts)
+                cuts = [cut for cut in cuts if cut is not None and cut[0].size]
             for idx, coef, rhs in cuts:
                 if x is not None and coef @ x[idx] > rhs + 1e-6 * (1.0 + abs(rhs)):
                     queue.cut_off_incumbent += 1
@@ -18597,21 +18610,17 @@ class _BranchAndBound:
     def presolved_round(self, lower, upper):
         """
         The rest of the search on a presolved MIP (``restart_presolve``): at
-        a restart, HiGHS's presolve runs on the searched MIP
+        a restart, presolve (``presolve_box``) runs on the searched MIP
         (``self.base``: the kept cuts and symmetry rows included) over the
         restarted root box ``[lower, upper]``, whose fixed columns and the
         rows they empty a restart alone keeps. When it removes at least
         ``_RESTART_PRESOLVE_MIN_SHARE`` of the columns, a new search of the
-        reduced MIP runs to the deadline with this one's cutoff (HiGHS
-        cannot map the incumbent into the reduced columns, so the search
-        starts from the cutoff alone, as ``solve(presolve=True)`` does
-        from a ``mip_start``), and the restarts and nodes left. Its points
-        come back through HiGHS's postsolve (marked ``"Q"``), and its bound
+        reduced MIP runs to the deadline with this one's cutoff and
+        incumbent, and the restarts and nodes left. Its points come back
+        through postsolve (marked ``"Q"``), and its bound
         and status are this search's. Returns the result, or ``None`` to
         restart as usual (presolve reduced too little, or failed).
         """
-        import highspy
-
         started = time.time()
         base = self.base
         dtype = base.lp.c.dtype
@@ -18628,31 +18637,17 @@ class _BranchAndBound:
             lp, self.is_int, base.offset, False, base.implied,
             host=base, box=(self.lp_lower(lower), self.lp_upper(upper)),
         )
+        n, m = base.num_variables, base.A.shape[0]
         try:
-            model = to_highs(boxed)
-            # Named by index: the reduced MIP's names say which of these
-            # columns each of its own is (``reduced_start``).
-            model.col_names_ = [f"c{j}" for j in range(base.num_variables)]
-            highs = _highs_mip(model)
-            status = _presolve(highs)
+            status, reduced, postsolved, start = self.presolve_box(boxed)
         except Exception:
             return None
-        PS = highspy.HighsPresolveStatus
-        n, m = base.num_variables, base.A.shape[0]
         entry = dict(
-            presolve=status.name,
+            presolve=status,
             columns=(n, None),
             rows=(m, None),
             presolve_seconds=time.time() - started,
         )
-
-        def postsolved(reduced_x):
-            solution = highspy.HighsSolution()
-            solution.col_value = list(np.asarray(reduced_x, np.float64))
-            solution.value_valid = True
-            solution.dual_valid = False
-            highs.postsolve(solution)
-            return np.array(highs.getSolution().col_value, dtype=np.float64)
 
         def no_better_than(value):
             """Whether the incumbent is at least as good as ``value`` (up
@@ -18661,14 +18656,14 @@ class _BranchAndBound:
                 1.0 + abs(value)
             )
 
-        if status == PS.kInfeasible:
+        if status == "kInfeasible":
             # The restarted box holds only solutions better than the
             # incumbent (reduced-cost fixing): none is left.
             self.restart_presolve_log.append(entry)
             if self.verbose:
                 print("Restart presolve: the root box is infeasible")
             return self.empty_root()
-        if status == PS.kReducedToEmpty:
+        if status == "kReducedToEmpty":
             # Presolve solved the box: its point is the best in it.
             x = postsolved(np.zeros(0))
             self.try_incumbent(x, "Q", None)
@@ -18677,9 +18672,8 @@ class _BranchAndBound:
             if no_better_than(float(base.c @ x)):
                 return self.empty_root()
             return None
-        if status != PS.kReduced:
+        if status != "kReduced":
             return None
-        reduced = _mip_from_highs_lp(highs.getPresolvedLp(), maximise=False)
         entry["columns"] = (n, reduced.num_variables)
         entry["rows"] = (m, reduced.A.shape[0])
         if reduced.num_variables > (1.0 - _RESTART_PRESOLVE_MIN_SHARE) * n:
@@ -18701,7 +18695,6 @@ class _BranchAndBound:
         # The background lanes are this search's: the new one has its own.
         self.stop_lanes()
         shift = base.offset - reduced.offset  # this search's value -> reduced's
-        start = self.reduced_start(highs.getPresolvedLp(), reduced)
         initial_cutoff = self.cutoff(box=False) + shift
         if start is not None:
             # Room for the start itself, at the incumbent's value: once it
@@ -18770,6 +18763,46 @@ class _BranchAndBound:
             self.unresolved_floor = min(self.unresolved_floor, bound)
             status = "optimal"
         return self.result(status)
+
+    def presolve_box(self, boxed):
+        """``(status, reduced, postsolve, start)`` of ``boxed`` presolved, by
+        ``native_presolve`` where the native module has it, else by HiGHS:
+        the status by HiGHS's name, the reduced MIP (or ``None``), the map of
+        its points to ``boxed``'s columns, and the incumbent in its own."""
+        from jaddle import native_presolve
+
+        if native_presolve.available():
+            held = native_presolve.NativePresolve(boxed)
+            status = {
+                "infeasible": "kInfeasible", "empty": "kReducedToEmpty",
+                "reduced": "kReduced", "not reduced": "kNotReduced",
+            }[held.status]
+            start = None
+            if held.reduced is not None and self.incumbent is not None:
+                start = held.crush_raw(self.incumbent[1])
+            return status, held.reduced, held.postsolve, start
+        import highspy
+
+        model = to_highs(boxed)
+        # Named by index: the reduced MIP's names say which of these
+        # columns each of its own is (``reduced_start``).
+        model.col_names_ = [f"c{j}" for j in range(boxed.num_variables)]
+        highs = _highs_mip(model)
+        status = _presolve(highs)
+
+        def postsolved(reduced_x):
+            solution = highspy.HighsSolution()
+            solution.col_value = list(np.asarray(reduced_x, np.float64))
+            solution.value_valid = True
+            solution.dual_valid = False
+            highs.postsolve(solution)
+            return np.array(highs.getSolution().col_value, dtype=np.float64)
+
+        reduced = start = None
+        if status == highspy.HighsPresolveStatus.kReduced:
+            reduced = _mip_from_highs_lp(highs.getPresolvedLp(), maximise=False)
+            start = self.reduced_start(highs.getPresolvedLp(), reduced)
+        return status.name, reduced, postsolved, start
 
     def reduced_start(self, presolved_lp, reduced):
         """The incumbent as a start (``mip_start``) for the reduced MIP of
@@ -19170,7 +19203,8 @@ class _BranchAndBound:
         )
         self.log(source, None, force=True)
         if self.incumbent_callback is not None:
-            entry = dict(self.history[-1], x=candidate.copy())
+            x = candidate if self.given is None else self.lifted
+            entry = dict(self.history[-1], x=x.copy())
             try:
                 self.incumbent_callback(entry)
             except Exception as error:  # the user's code must not stop the search
@@ -21628,6 +21662,8 @@ class _BranchAndBound:
             nodes = [node for node, _ in self.delegated.values()]
         for node in sorted(nodes, key=lambda n: n.bound):
             lower, upper = self.expand(node.changes)
+            if self.given is not None:
+                lower, upper = self.given.box(lower, upper)
             self.delegated_boxes[node.uid] = node.changes
             self.delegated_boxes.move_to_end(node.uid)
             published.append(
@@ -32057,15 +32093,14 @@ def solve(
       fixed 8 to 2,908 integers (up to 14%), depending on its root bound
       and incumbent.
       With ``restart_presolve=True`` (off by default) a restart also runs
-      HiGHS's presolve on the searched MIP over the restarted root box, so
+      presolve on the searched MIP over the restarted root box (Jaddle's
+      own, ``jaddle.native_presolve``; HiGHS's without the native module), so
       the fixed columns and the rows they empty leave the LP (a restart
       alone keeps them, at ``l = u``). When it removes at least 10% of the
       columns, the rest of the search is a new search of the reduced MIP:
-      its points come back through HiGHS's postsolve (marked ``"Q"``), and
-      its bound and status are the result's. HiGHS cannot map the
-      incumbent into the reduced columns, so that search starts from the
-      cutoff alone (as ``presolve=True`` does from a ``mip_start``), with
-      the pseudocosts, conflicts and cut pool left behind; it may restart,
+      its points come back through postsolve (marked ``"Q"``), and
+      its bound and status are the result's. It starts from the incumbent
+      in the reduced columns and its cutoff, with the pseudocosts, conflicts and cut pool left behind; it may restart,
       and presolve, again. ``result["restart_presolve"]`` gives each
       presolve's status, columns and rows before and after, and, when the
       search went on in the reduced MIP, its status, nodes and seconds.
@@ -33372,6 +33407,10 @@ def solve(
     before and after, the reductions by rule and ``"points_refused"``, the
     points that failed that check; if the search ends after one did,
     ``result["presolve"]`` is ``"failed"`` and the model was solved as given.
+    ``incumbent_queue``, ``incumbent_callback``, ``cut_queue`` and
+    ``node_queue`` stay in the model's own columns: points, cuts and boxes
+    are mapped. A cut that treats columns presolve has merged differently is
+    weakened, or rejected where it has no form in the reduced ones.
 
     Stops when the gap closes, the tree is empty, or at ``max_nodes``,
     ``max_seconds`` (wall clock, from entry), Ctrl-C, or ``primal_target``:
@@ -34209,12 +34248,6 @@ def _solve_with_native_presolve(original, feasibility_tolerance, settings):
     (``_BranchAndBound.lift``). If one failed there and the search then
     ended, its end proves nothing, and the MIP is solved as given in the
     time left, from the best point found."""
-    for key, why in (
-        ("incumbent_queue", "points"), ("incumbent_callback", "points"),
-        ("cut_queue", "cuts"), ("node_queue", "boxes"),
-    ):
-        if settings.get(key) is not None:
-            raise ValueError(f"{key} needs presolve=False: its {why} are in the model's columns")
     seconds = _NATIVE_PRESOLVE_SECONDS
     if settings["deadline"] is not None:
         seconds = min(seconds, 0.1 * max(settings["deadline"] - time.time(), 0.0))

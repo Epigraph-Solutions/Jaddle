@@ -327,3 +327,96 @@ def test_interchangeable_items_become_one():
     model.row({**{t[0]: 2 for t in trucks}, **{t[1]: 1 for t in trucks}}, lower=5)
     held = check(model.mip(), rules=("merged_items",))
     assert held.reduced.num_variables == 3
+
+
+# ----------------------------------------------- rows and boxes across presolve
+def test_cuts_and_boxes_map_into_the_reduced_mip():
+    """A row that holds at every feasible point holds, mapped, at every
+    reduced point that postsolves to one; a reduced box's points postsolve
+    into the box ``box`` gives."""
+    rng = np.random.default_rng(5)
+    mapped = boxes = 0
+    for seed in range(400):
+        mip = random_mip(seed)
+        held = npre.NativePresolve(mip)
+        if held.reduced is None:
+            continue
+        status, _, y = highs(held.reduced)
+        if status != OPTIMAL:
+            continue
+        x = held.postsolve(y)
+        if not mip.is_feasible(x, 1e-6):
+            continue
+        # The model's own rows hold everywhere.
+        A, n = mip.A.tocsr(), mip.num_variables
+        for i in range(A.shape[0]):
+            row = A[i]
+            for sign, side in ((1, mip.row_upper[i]), (-1, -mip.row_lower[i])):
+                if np.isfinite(side) and row.nnz:
+                    cut = held.crush_cut(row.indices, sign * row.data, side)
+                    if cut is not None:
+                        idx, coef, rhs = cut
+                        scale = 1 + abs(rhs) + np.abs(coef * y[idx]).sum()
+                        assert coef @ y[idx] <= rhs + 1e-5 * scale, seed
+                        mapped += 1
+        # A box about the point.
+        reduced = held.reduced
+        whole = rng.random(y.size) < 0.5
+        lower, upper = held.box(
+            np.where(whole, reduced.lower, y), np.where(whole, reduced.upper, y)
+        )
+        slack = 1e-6 * (1 + np.abs(x))
+        assert (x >= lower - slack).all() and (x <= upper + slack).all(), seed
+        assert (lower >= mip.lower - slack).all() and (upper <= mip.upper + slack).all()
+        boxes += 1
+    assert mapped > 200 and boxes > 50
+
+
+def test_a_cut_on_merged_items_weakens_or_goes():
+    model = Rows()
+    trucks = [[model.col(c) for c in (3, 5, -4)] for _ in range(6)]
+    for truck in trucks:
+        model.row({j: 1 for j in truck}, 1, 1)
+    model.row({**{t[0]: 2 for t in trucks}, **{t[1]: 1 for t in trucks}}, lower=5)
+    held = npre.NativePresolve(model.mip(), rules=("merged_items",))
+    idx, coef, rhs = held.crush_cut([t[0] for t in trucks], np.ones(6), 4.0)
+    assert (idx.size, coef[0], rhs) == (1, 1.0, 4.0)
+    # Uneven: the least coefficient on the sum, the rest at the lower bound.
+    idx, coef, rhs = held.crush_cut([t[0] for t in trucks], np.arange(1.0, 7), 9.0)
+    assert (idx.size, coef[0], rhs) == (1, 1.0, 9.0)
+
+
+def wide_knapsack(n=30, seed=3):
+    """Two knapsacks, with a fixed column and a singleton row to presolve."""
+    rng = np.random.default_rng(seed)
+    model = Rows()
+    x = [model.col(-c) for c in rng.integers(20, 60, n)]
+    fixed = model.col(3, 1, 1)
+    for _ in range(2):
+        w = rng.integers(15, 55, n)
+        model.row({**dict(zip(x, w)), fixed: 1}, upper=float(w.sum() // 2))
+    model.row({x[0]: 2}, upper=1)
+    return model.mip()
+
+
+def test_the_queues_go_through_presolve():
+    mip = wide_knapsack()
+    status, best, x = highs(mip)
+    assert status == OPTIMAL
+    seen = []
+    points, cuts = jm.IncumbentQueue(), jm.CutQueue()
+    nodes = jm.NodeQueue(size=4, every=0.01)
+    points.put(np.round(x))
+    A = mip.A.tocsr()
+    cuts.put(A[0].indices, A[0].data, upper=mip.row_upper[0])
+    result = solve(
+        mip, tree="jaddle", root_lp="highs", incumbent_queue=points, cut_queue=cuts,
+        node_queue=nodes, incumbent_callback=lambda entry: seen.append(entry["x"]),
+    )
+    assert result["presolve"] == "reduced"
+    assert result["status"] == "optimal"
+    assert result["objective"] == pytest.approx(best)
+    assert result["cut_queue"]["accepted"] == 1
+    assert seen and all(mip.is_feasible(point, 1e-6) for point in seen)
+    for node in nodes.nodes():
+        assert node["lower"].shape == node["upper"].shape == (mip.num_variables,)

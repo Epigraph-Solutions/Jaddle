@@ -541,6 +541,7 @@ pub fn cutoff_probe_parallel(
     seconds: f64,
     refresh_fixes: usize,
     threads: usize,
+    stop: &AtomicBool,
 ) -> ProbeRoundResult {
     let n_threads = threads.max(1).min(cols.len().max(1));
     let deadline = Instant::now() + Duration::from_secs_f64(seconds.max(0.0));
@@ -569,6 +570,7 @@ pub fn cutoff_probe_parallel(
                     deadline,
                     refresh_fixes,
                     empty_ref,
+                    stop,
                 )
             }));
         }
@@ -630,6 +632,7 @@ fn cutoff_probe_worker(
     deadline: Instant,
     refresh_fixes: usize,
     empty_found: &AtomicBool,
+    stop: &AtomicBool,
 ) -> ProbeRoundResult {
     let mut out = ProbeRoundResult {
         status: "done",
@@ -715,7 +718,7 @@ fn cutoff_probe_worker(
         if empty_found.load(Ordering::Relaxed) {
             break;
         }
-        if Instant::now() >= deadline {
+        if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
             out.status = "time";
             break;
         }

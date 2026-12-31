@@ -65,8 +65,8 @@ enum Step {
     Parallel { j: u32, k: u32, s: f64, of_j: (f64, f64), of_k: (f64, f64) },
     /// The columns of the first of some interchangeable items (`columns[i][j]`:
     /// column `j` of item `i`) stand for the sums over them; `signs` says
-    /// which are positive in the item's row.
-    Items { columns: Vec<Vec<u32>>, signs: Vec<bool> },
+    /// which are positive in the item's row, `lower` their bound in an item.
+    Items { columns: Vec<Vec<u32>>, signs: Vec<bool>, lower: Vec<f64> },
 }
 
 /// A row's least and greatest activity: the finite part, and the number of
@@ -1518,6 +1518,7 @@ impl Model {
             let k = rows.len() as f64;
             let kept = rows[0] as usize;
             let signs = columns[0].iter().map(|&j| self.value(kept, j as usize) > 0.0).collect();
+            let lower = columns[0].iter().map(|&j| self.lb[j as usize]).collect();
             for (row, item) in rows.iter().zip(&columns).skip(1) {
                 self.remove_row(*row as usize);
                 for &j in item {
@@ -1539,7 +1540,7 @@ impl Model {
                 self.ub[j as usize] *= k;
                 self.touch_rows_of(j as usize);
             }
-            self.steps.push(Step::Items { columns, signs });
+            self.steps.push(Step::Items { columns, signs, lower });
         }
         Ok(())
     }
@@ -1751,7 +1752,7 @@ impl Presolved {
                     full[*k as usize] = other;
                     full[*j as usize] = (total - s * other).max(of_j.0).min(of_j.1);
                 }
-                Step::Items { columns, signs } => deal(&mut full, columns, signs),
+                Step::Items { columns, signs, .. } => deal(&mut full, columns, signs),
             }
         }
         Ok(out(py, full))
@@ -1792,6 +1793,111 @@ impl Presolved {
             }
         }
         Ok(out(py, self.kept.iter().map(|&j| x[j as usize]).collect()))
+    }
+
+    /// A box of the reduced columns in the given ones: every point of it
+    /// postsolves into the box returned. `lower` and `upper` are the given
+    /// model's bounds.
+    fn box_of<'py>(
+        &self,
+        py: Python<'py>,
+        low: &Bound<'py, PyAny>,
+        high: &Bound<'py, PyAny>,
+        lower: &Bound<'py, PyAny>,
+        upper: &Bound<'py, PyAny>,
+    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
+        let (low, high, lower, upper) = (f64s(low)?, f64s(high)?, f64s(lower)?, f64s(upper)?);
+        let (low, high) = (slice(&low), slice(&high));
+        let (mut l, mut u) = (slice(&lower).to_vec(), slice(&upper).to_vec());
+        if low.len() != self.kept.len() || high.len() != low.len() || l.len() != self.given || u.len() != l.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err("the box has the wrong size"));
+        }
+        for (&j, (&a, &b)) in self.kept.iter().zip(low.iter().zip(high)) {
+            (l[j as usize], u[j as usize]) = (a, b);
+        }
+        for step in self.model.steps.iter().rev() {
+            match step {
+                Step::Fix { j, v } | Step::Dominated { k: j, v, .. } => {
+                    (l[*j as usize], u[*j as usize]) = (*v, *v);
+                }
+                Step::Substitute { .. } => {}
+                Step::Parallel { j, k, of_j, of_k, .. } => {
+                    (l[*j as usize], u[*j as usize]) = *of_j;
+                    (l[*k as usize], u[*k as usize]) = *of_k;
+                }
+                Step::Items { columns, .. } => {
+                    let k = columns.len() as f64;
+                    for (t, &first) in columns[0].iter().enumerate() {
+                        let first = first as usize;
+                        let (a, b) = ((l[first] / k).floor(), (u[first] / k).ceil());
+                        for item in columns {
+                            (l[item[t] as usize], u[item[t] as usize]) = (a, b);
+                        }
+                    }
+                }
+            }
+        }
+        Ok((out(py, l), out(py, u)))
+    }
+
+    /// `coef·x[idx] <= rhs`, which holds for every feasible point of the given
+    /// model, in the reduced columns (dense), or `None` where it has no such
+    /// form. It holds at a reduced point if the given one does at what that
+    /// point postsolves to.
+    fn crush_row<'py>(
+        &self,
+        py: Python<'py>,
+        coef: &Bound<'py, PyAny>,
+        rhs: f64,
+    ) -> PyResult<Option<(Bound<'py, PyArray1<f64>>, f64)>> {
+        let coef = f64s(coef)?;
+        let mut a = slice(&coef).to_vec();
+        if a.len() != self.given {
+            return Err(pyo3::exceptions::PyValueError::new_err("the row has the wrong size"));
+        }
+        let mut rhs = rhs;
+        for step in &self.model.steps {
+            match step {
+                Step::Fix { j, v } | Step::Dominated { k: j, v, .. } => {
+                    rhs -= std::mem::take(&mut a[*j as usize]) * v;
+                }
+                Step::Substitute { j, a: own, b, rest, .. } => {
+                    let f = std::mem::take(&mut a[*j as usize]) / own;
+                    if f != 0.0 {
+                        rhs -= f * b;
+                        for &(k, v) in rest {
+                            a[k as usize] -= f * v;
+                        }
+                    }
+                }
+                Step::Parallel { j, k, s, .. } => {
+                    let other = std::mem::take(&mut a[*k as usize]);
+                    if (other - s * a[*j as usize]).abs() > 1e-12 * other.abs() {
+                        return Ok(None);
+                    }
+                }
+                Step::Items { columns, lower, .. } => {
+                    for (t, &first) in columns[0].iter().enumerate() {
+                        // `sum a_i x_i >= least · sum x_i + sum (a_i - least) l`.
+                        let all = columns.iter().map(|c| a[c[t] as usize]);
+                        let least = all.clone().fold(INF, f64::min);
+                        let over: f64 = all.map(|v| v - least).sum();
+                        if over > 0.0 {
+                            if !lower[t].is_finite() {
+                                return Ok(None);
+                            }
+                            rhs -= over * lower[t];
+                        }
+                        columns.iter().for_each(|c| a[c[t] as usize] = 0.0);
+                        a[first as usize] = least;
+                    }
+                }
+            }
+        }
+        if !rhs.is_finite() || a.iter().any(|v| !v.is_finite()) {
+            return Ok(None);
+        }
+        Ok(Some((out(py, self.kept.iter().map(|&j| a[j as usize]).collect()), rhs)))
     }
 }
 

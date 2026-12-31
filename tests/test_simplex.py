@@ -222,6 +222,14 @@ def test_native_cutoff_probe_preserves_optimal_solutions():
     assert st == "done"
     assert probed == cols.size
     assert lps > 0
+    # Told to stop, it probes no column.
+    stop = spx.StopFlag()
+    stop.set()
+    stopped = spx.cutoff_probe(
+        tlp, rb, lower, upper, cols, cutoff, mip.integrality,
+        1e-9, 1e-9, 200, 10.0, 32, 2, stop,
+    )
+    assert stopped[0] == "time" and stopped[5] == 0
     lo2, up2 = lower.copy(), upper.copy()
     if u_cols.size:
         up2[u_cols] = np.minimum(up2[u_cols], u_vals)

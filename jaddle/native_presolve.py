@@ -128,14 +128,49 @@ class NativePresolve:
         full[integer] = np.round(full[integer])
         return np.clip(full, self.mip.lower, self.mip.upper)
 
+    def crush_raw(self, x):
+        """``x`` in ``reduced``'s columns, feasible or not."""
+        point = self._held.crush(np.asarray(x, np.float64).reshape(-1))
+        reduced = self.reduced
+        integer = reduced.integrality
+        point[integer] = np.round(point[integer])
+        return np.clip(point, reduced.lower, reduced.upper)
+
+    def crush_cut(self, idx, coef, rhs):
+        """A cut ``coef · x[idx] <= rhs`` of the given MIP as ``(idx, coef,
+        rhs)`` in ``reduced``'s columns, or ``None``: a cut that treats merged
+        columns differently can have no such form."""
+        row = np.zeros(self.mip.num_variables)
+        np.add.at(row, idx, coef)
+        found = self._held.crush_row(row, float(rhs))
+        if found is None:
+            return None
+        row, rhs = found
+        # What cancelled but for rounding goes, at the bound that keeps the
+        # cut valid.
+        tiny = (row != 0) & (np.abs(row) <= 1e-12 * max(np.abs(coef).max(initial=0.0), 1.0))
+        if tiny.any():
+            reduced = self.reduced
+            least = np.where(row > 0, reduced.lower, reduced.upper)[tiny]
+            if not np.isfinite(least).all():
+                return None
+            rhs -= float(row[tiny] @ least)
+            row[tiny] = 0.0
+        idx = np.flatnonzero(row)
+        return idx, row[idx], float(rhs)
+
+    def box(self, lower, upper):
+        """A box in the given MIP's columns that holds what every point of
+        the box ``[lower, upper]`` of ``reduced`` postsolves to."""
+        return self._held.box_of(
+            np.asarray(lower, np.float64), np.asarray(upper, np.float64),
+            self.mip.lower, self.mip.upper,
+        )
+
     def crush(self, x, tol=1e-6):
         """A feasible point of the given MIP in ``reduced``'s columns, no
         worse, or ``None``: a reduction can have left the point out."""
-        point = self._held.crush(np.asarray(x, np.float64).reshape(-1))
-        reduced = self.reduced
-        if reduced is None:
+        if self.reduced is None:
             return None
-        integer = reduced.integrality
-        point[integer] = np.round(point[integer])
-        point = np.clip(point, reduced.lower, reduced.upper)
-        return point if reduced.is_feasible(point, tol) else None
+        point = self.crush_raw(x)
+        return point if self.reduced.is_feasible(point, tol) else None

@@ -1106,7 +1106,27 @@ impl PySimplexSession {
     }
 }
 
-/// Multi-threaded cutoff probing (Milestone 1: `_ProbeLane`).
+/// A flag that another thread sets to stop a call that runs without the GIL.
+#[pyclass(name = "StopFlag", module = "jaddle._native.simplex", frozen)]
+#[derive(Default)]
+struct PyStopFlag {
+    set: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[pymethods]
+impl PyStopFlag {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn set(&self) {
+        self.set.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Multi-threaded cutoff probing (Milestone 1: `_ProbeLane`). `stop`, once set,
+/// ends it before the next column, as its time limit does.
 ///
 /// Returns `(status, upper_cols, upper_vals, lower_cols, lower_vals, probed, lps, pivots)`.
 #[pyfunction]
@@ -1123,7 +1143,8 @@ impl PySimplexSession {
     max_iters,
     seconds,
     refresh_fixes=32,
-    threads=1
+    threads=1,
+    stop=None
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn cutoff_probe<'py>(
@@ -1141,6 +1162,7 @@ fn cutoff_probe<'py>(
     seconds: f64,
     refresh_fixes: usize,
     threads: usize,
+    stop: Option<&PyStopFlag>,
 ) -> PyResult<(
     &'static str,
     Bound<'py, PyArray1<i64>>,
@@ -1156,6 +1178,7 @@ fn cutoff_probe<'py>(
     let cols_vec: Vec<usize> = (0..c_v.len()).map(|k| c_v.at(k)).collect();
     let lp_arc = Arc::clone(&lp.inner);
     let basis_ref = &basis.inner;
+    let stop = stop.map_or_else(Default::default, |s| Arc::clone(&s.set));
 
     let res = py.detach(|| {
         tree::cutoff_probe_parallel(
@@ -1172,6 +1195,7 @@ fn cutoff_probe<'py>(
             seconds,
             refresh_fixes,
             threads,
+            &stop,
         )
     });
 
@@ -1190,6 +1214,7 @@ fn cutoff_probe<'py>(
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreeLp>()?;
     m.add_class::<PyBasis>()?;
+    m.add_class::<PyStopFlag>()?;
     m.add_class::<PyConflictRows>()?;
     m.add_class::<PyCutRows>()?;
     m.add_class::<PySimplexSession>()?;
