@@ -8,6 +8,7 @@
   at a work limit (HiGHS's takes over 10 s on 5 of 63 benchmark models), its
   time counts in `result["seconds"]`, and new incumbents are checked on the
   model as given.
+  It probes the binaries, and takes out columns that one of them sets.
   The incumbent, cut and node queues work with it, in the model's own columns.
 - `tree="auto"` in `jm.solve`: runs the lean and the device tree together from
   the same root, sharing incumbents, and after `tree_race_seconds` (default 30)
@@ -54,6 +55,8 @@
 
 ### Changed
 
+- `presolve="auto"`, the default, is now `"native"`, also with the incumbent, cut
+  and node queues. `presolve=True` is still HiGHS's.
 - `restart_presolve=True` uses our own presolve, and its search starts from the
   incumbent.
 - The lean feed's root cut rounds no longer give up on a flat, very fractional

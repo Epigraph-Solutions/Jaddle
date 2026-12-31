@@ -57,6 +57,13 @@ struct Work {
     log_lo: Vec<f64>,
     log_up: Vec<f64>,
     n_log: usize,
+    /// Row entries read.
+    work: u64,
+    /// `after[2 j + v]`: the literals that hold once binary `x_j = v`, each
+    /// `2 k + w` for `x_k = w`. Empty: none are kept.
+    after: Vec<Vec<u32>>,
+    /// Columns just fixed, whose literals are still to follow.
+    fixed: Vec<usize>,
 }
 
 impl Work {
@@ -70,7 +77,52 @@ impl Work {
             log_lo: vec![0.0; n],
             log_up: vec![0.0; n],
             n_log: 0,
+            work: 0,
+            after: Vec::new(),
+            fixed: Vec::new(),
         }
+    }
+
+    /// Follows the literals of the columns in `fixed`: queues the rows of
+    /// those they fix in `nxt`, or `false` at a contradiction.
+    fn follow(
+        &mut self,
+        p: Rows,
+        lower: &mut [f64],
+        upper: &mut [f64],
+        stamp: i64,
+        n_next: &mut usize,
+    ) -> bool {
+        while let Some(j) = self.fixed.pop() {
+            if lower[j] != upper[j] || (lower[j] != 0.0 && lower[j] != 1.0) {
+                continue;
+            }
+            let of = 2 * j + (lower[j] == 1.0) as usize;
+            self.work += self.after[of].len() as u64;
+            for t in 0..self.after[of].len() {
+                let literal = self.after[of][t] as usize;
+                let (k, w) = (literal / 2, (literal % 2) as f64);
+                if lower[k] > w || upper[k] < w {
+                    self.fixed.clear();
+                    return false;
+                }
+                if lower[k] == upper[k] {
+                    continue;
+                }
+                self.log(k, lower, upper, stamp);
+                (lower[k], upper[k]) = (w, w);
+                self.fixed.push(k);
+                for kk in p.col_ptr.at(k)..p.col_ptr.at(k + 1) {
+                    let r = p.col_row.at(kk);
+                    if !self.queued[r] {
+                        self.queued[r] = true;
+                        self.nxt[*n_next] = r;
+                        *n_next += 1;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Log `j`'s bounds the first time it changes under `stamp`.
@@ -142,6 +194,16 @@ fn propagate_from(
             }
         }
     }
+    let graph = !w.after.is_empty();
+    if graph {
+        w.fixed.extend_from_slice(seeds);
+        if !w.follow(p, lower, upper, stamp, &mut n_next) {
+            for r in 0..n_next {
+                w.queued[w.nxt[r]] = false;
+            }
+            return true;
+        }
+    }
     let mut passes = 0i64;
     while n_next > 0 {
         if passes >= p.max_passes {
@@ -168,6 +230,7 @@ fn propagate_from(
         for q in 0..n_cur {
             let i = w.cur[q];
             let (rl, ru) = (p.row_lower[i], p.row_upper[i]);
+            w.work += (p.row_ptr.at(i + 1) - p.row_ptr.at(i)) as u64;
             let (min_act, max_act, n_min, n_max) = row_activity(p, i, lower, upper);
             if missed(min_act, max_act, n_min, n_max, rl, ru, p.tol) {
                 for r in 0..n_next {
@@ -175,11 +238,26 @@ fn propagate_from(
                 }
                 return true;
             }
+            // No bound can come of a side the whole box meets.
+            if (ru == INF || (n_max == 0 && max_act <= ru))
+                && (rl == -INF || (n_min == 0 && min_act >= rl))
+            {
+                continue;
+            }
+            let finite = n_min == 0 && n_max == 0;
+            let room = pymin(ru - min_act, max_act - rl);
             for k in p.row_ptr.at(i)..p.row_ptr.at(i + 1) {
                 let a = p.row_val[k];
                 let j = p.row_col.at(k);
                 let (lo, up) = (lower[j], upper[j]);
+                if lo == up {
+                    continue;
+                }
                 let (min_c, max_c) = if a > 0.0 { (a * lo, a * up) } else { (a * up, a * lo) };
+                // Too little of the row for either side to bound it.
+                if finite && max_c - min_c <= room {
+                    continue;
+                }
                 // The rest of the row's activity, this entry left out.
                 let rest_min = if !min_c.is_finite() {
                     if n_min == 1 { min_act } else { -INF }
@@ -255,6 +333,16 @@ fn propagate_from(
                         n_next += 1;
                     }
                 }
+                if graph && lower[j] == upper[j] {
+                    w.fixed.push(j);
+                }
+            }
+            // After the row: its activity was of the box before.
+            if graph && !w.follow(p, lower, upper, stamp, &mut n_next) {
+                for r in 0..n_next {
+                    w.queued[w.nxt[r]] = false;
+                }
+                return true;
             }
         }
     }
@@ -272,6 +360,9 @@ struct ChunkOut {
     idx: Vec<i64>,
     lo: Vec<f64>,
     up: Vec<f64>,
+    work: u64,
+    /// Whether a bound tightened for good.
+    tightened: bool,
 }
 
 fn probe_chunk_k(
@@ -281,9 +372,13 @@ fn probe_chunk_k(
     upper: &mut [f64],
     useless: i64,
     max_useless: i64,
+    max_work: u64,
+    after: &mut Vec<Vec<u32>>,
 ) -> ChunkOut {
     let (n, m) = (lower.len(), p.row_lower.len());
     let mut w = Work::new(n, m);
+    w.after = std::mem::take(after);
+    let mut kept = w.after.iter().map(Vec::len).sum::<usize>();
     let mut down_mark = vec![-1i64; n];
     let mut down_lo = vec![0.0; n];
     let mut down_up = vec![0.0; n];
@@ -299,10 +394,12 @@ fn probe_chunk_k(
         idx: Vec::new(),
         lo: Vec::new(),
         up: Vec::new(),
+        work: 0,
+        tightened: false,
     };
     let mut stamp = 0i64;
     for t in 0..order.len() {
-        if max_useless >= 0 && o.useless >= max_useless {
+        if (max_useless >= 0 && o.useless >= max_useless) || w.work > max_work {
             break;
         }
         o.consumed = t as i64 + 1;
@@ -334,6 +431,19 @@ fn probe_chunk_k(
                         down_mark[j] = p_id as i64;
                         down_lo[j] = lower[j];
                         down_up[j] = upper[j];
+                    }
+                }
+            }
+            // `x_v = side` fixed `x_j = y`, so `x_j = 1 - y` gives `x_v = 1 - side`.
+            if !w.after.is_empty() && !empty && w.log_lo[0] == 0.0 && w.log_up[0] == 1.0 {
+                for q in 1..w.n_log {
+                    let j = w.log_var[q];
+                    let binary = p.is_int[j] && w.log_lo[q] == 0.0 && w.log_up[q] == 1.0;
+                    if binary && lower[j] == upper[j] && kept < MAX_LITERALS {
+                        let other = 2 * j + (lower[j] == 0.0) as usize;
+                        let literal = (2 * v + (1 - side)) as u32;
+                        w.after[other].push(literal);
+                        kept += 1;
                     }
                 }
             }
@@ -397,6 +507,7 @@ fn probe_chunk_k(
             }
         }
         if !seeds.is_empty() {
+            o.tightened = true;
             stamp += 1;
             w.n_log = 0;
             if propagate_from(p, lower, upper, &seeds, &mut w, stamp) {
@@ -407,6 +518,8 @@ fn probe_chunk_k(
         let learned = o.ptr[base + 1] - o.ptr[base] > 1 || o.ptr[base + 2] - o.ptr[base + 1] > 1;
         o.useless = if !seeds.is_empty() || learned { 0 } else { o.useless + 1 };
     }
+    o.work = w.work;
+    *after = w.after;
     o
 }
 
@@ -505,7 +618,7 @@ fn probe_chunk<'py>(
     let (mut lower, mut upper) = (rw::<f64>(lower, "lower")?, rw::<f64>(upper, "upper")?);
     let p = rows_of(&rp, &rc, &rv, &cp, &cr, &rl, &ru, &ii, max_passes, tol, round_slack);
     let (order, lower, upper) = (order.view(), slice_mut(&mut lower), slice_mut(&mut upper));
-    let o = py.detach(|| probe_chunk_k(p, order, lower, upper, useless, max_useless));
+    let o = py.detach(|| probe_chunk_k(p, order, lower, upper, useless, max_useless, u64::MAX, &mut Vec::new()));
     let probed = o.var.len();
     let empty = out(py, o.empty).reshape([probed, 2])?;
     (
@@ -523,6 +636,113 @@ fn probe_chunk<'py>(
     )
         .into_pyobject(py)
 }
+
+/// Two-sided rows by row and by column, for `probe_binaries`.
+pub struct Lists<'a> {
+    pub row_ptr: &'a [i64],
+    pub row_col: &'a [i64],
+    pub row_val: &'a [f64],
+    pub col_ptr: &'a [i64],
+    pub col_row: &'a [i64],
+    pub row_lower: &'a [f64],
+    pub row_upper: &'a [f64],
+    pub is_int: &'a [bool],
+}
+
+/// What `probe_binaries` found: `(j, v, a, b)` for `x_j = a + (b - a) x_v`,
+/// and the entries read.
+pub struct Found {
+    pub infeasible: bool,
+    pub equal: Vec<(usize, usize, f64, f64)>,
+    pub work: u64,
+}
+
+/// Probes the binaries `order` until `max_work` entries are read or `late`
+/// says so. `lower` and `upper` tighten to what holds on both sides of each.
+pub fn probe_binaries(
+    rows: Lists,
+    order: &[i64],
+    lower: &mut [f64],
+    upper: &mut [f64],
+    max_passes: i64,
+    max_work: u64,
+    late: impl Fn() -> bool,
+) -> Found {
+    let p = Rows {
+        row_ptr: Ix::I64(rows.row_ptr),
+        row_col: Ix::I64(rows.row_col),
+        row_val: rows.row_val,
+        col_ptr: Ix::I64(rows.col_ptr),
+        col_row: Ix::I64(rows.col_row),
+        row_lower: rows.row_lower,
+        row_upper: rows.row_upper,
+        is_int: rows.is_int,
+        max_passes,
+        tol: 1e-6,
+        round_slack: 1e-6,
+    };
+    let mut found = Found { infeasible: false, equal: Vec::new(), work: 0 };
+    let mut useless = 0;
+    let mut useful = 0; // the work at the last find
+    let mut after = vec![Vec::new(); 2 * lower.len()];
+    let mut value = vec![(usize::MAX, 0.0); lower.len()];
+    for (part, chunk) in order.chunks(PROBE_CHUNK).enumerate() {
+        if found.work >= max_work || found.work - useful > PROBE_IDLE || late() {
+            break;
+        }
+        let left = max_work - found.work;
+        let o = probe_chunk_k(p, Ix::I64(chunk), lower, upper, useless, PROBE_USELESS, left, &mut after);
+        found.work += o.work + lower.len() as u64;
+        if o.infeasible {
+            found.infeasible = true;
+            break;
+        }
+        useless = o.useless;
+        let before = found.equal.len();
+        for (t, &v) in o.var.iter().enumerate() {
+            if o.empty[2 * t] || o.empty[2 * t + 1] {
+                continue;
+            }
+            let stamp = part * PROBE_CHUNK + t;
+            let side = |s: usize| o.ptr[2 * t + s] as usize..o.ptr[2 * t + s + 1] as usize;
+            for q in side(0) {
+                if o.lo[q] == o.up[q] {
+                    value[o.idx[q] as usize] = (stamp, o.lo[q]);
+                }
+            }
+            for q in side(1) {
+                let j = o.idx[q] as usize;
+                let (seen, at) = value[j];
+                let b = o.up[q];
+                if j as i64 != v && seen == stamp && o.lo[q] == b && at != b && exact(at) && exact(b) {
+                    found.equal.push((j, v as usize, at, b));
+                }
+            }
+        }
+        if o.tightened || found.equal.len() > before {
+            useful = found.work;
+        }
+        if useless >= PROBE_USELESS {
+            break;
+        }
+    }
+    found
+}
+
+/// Whether `v` is a value that sums and products of short data give without
+/// rounding: the equations probing finds are taken as exact.
+fn exact(v: f64) -> bool {
+    v.abs() <= 1e6 && (v * 1024.0).fract() == 0.0
+}
+
+/// Entries read without a find, after which it stops.
+const PROBE_IDLE: u64 = 20_000_000;
+/// Literals `probe_binaries` keeps.
+const MAX_LITERALS: usize = 4_000_000;
+/// Probes between two looks at the limits.
+const PROBE_CHUNK: usize = 256;
+/// Probes in a row that teach nothing, after which `probe_binaries` stops.
+const PROBE_USELESS: i64 = 2000;
 
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(propagate, m)?)?;

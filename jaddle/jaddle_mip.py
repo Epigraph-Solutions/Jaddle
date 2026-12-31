@@ -33389,11 +33389,11 @@ def solve(
 
     ``presolve=True`` presolves with HiGHS, runs the branch and bound on the
     reduced MIP, and maps the incumbent back with HiGHS's postsolve. The
-    default, ``presolve="auto"``, presolves unless the search must stay in
-    the model's own columns: with ``incumbent_queue``, ``incumbent_callback``,
-    ``cut_queue`` or ``node_queue``, when ``resume_from`` names a checkpoint
-    written without presolve, and for CVXPY problems. On ns1830653 presolve
-    took the bound at 180 s from 8510 to 11872. The
+    default, ``presolve="auto"``, is ``"native"`` (below), but no presolve
+    for CVXPY problems, and what the checkpoint had with ``resume_from``.
+    Without the native module it is HiGHS's, or none with
+    ``incumbent_queue``, ``incumbent_callback``, ``cut_queue`` or
+    ``node_queue``, which HiGHS's cannot serve. The
     result then also has ``"postsolve_feasible"``: whether the postsolved
     point passes the feasibility check on the model as given.
     ``highs_options`` (a dict) is applied to the HiGHS instance that reads
@@ -33402,7 +33402,9 @@ def solve(
     ``presolve="native"`` presolves with Jaddle's own presolve, in Rust
     (``jaddle.native_presolve``). It stops at a work limit, where HiGHS's
     can run for minutes (mzzv11), and its time counts towards
-    ``max_seconds`` and ``"seconds"``. Each new incumbent is checked on the
+    ``max_seconds`` and ``"seconds"``. It probes the binaries for up to
+    about 2 s, on top of ``probing``, which runs on the reduced MIP: a column
+    that each value of a binary sets goes. Each new incumbent is checked on the
     model as given at once. ``result["native_presolve"]`` has the sizes
     before and after, the reductions by rule and ``"points_refused"``, the
     points that failed that check; if the search ends after one did,
@@ -33992,9 +33994,10 @@ def solve(
 
 def _resolve_presolve(presolve, model, settings):
     """``solve``'s ``presolve``: True, False or ``"native"`` as given;
-    ``"auto"`` presolves unless the search must work in the model's own columns (an incumbent,
-    cut or node queue, an incumbent callback, or a checkpoint written
-    without presolve to resume from) or the model is a CVXPY problem."""
+    ``"auto"`` is ``"native"``, except for a CVXPY problem and where a
+    checkpoint to resume from was written otherwise. Without the native
+    module it is HiGHS's, which cannot map points, cuts and boxes: not with an
+    incumbent, cut or node queue or an incumbent callback."""
     if presolve != "auto":
         if presolve == "native":
             if not native_presolve.available():
@@ -34007,14 +34010,17 @@ def _resolve_presolve(presolve, model, settings):
         return bool(presolve)
     if _is_cvxpy_problem(model):
         return False
-    for key in ("incumbent_queue", "incumbent_callback", "cut_queue", "node_queue"):
-        if settings.get(key) is not None:
-            return False
     if settings.get("resume_from") is not None:
         state = load_checkpoint(settings["resume_from"])
         if str(state.get("presolver", "")) == "native":
             return "native"
-        return bool(state.get("presolved", False))
+        if not state.get("presolved", False):
+            return False
+    elif native_presolve.available():
+        return "native"
+    for key in ("incumbent_queue", "incumbent_callback", "cut_queue", "node_queue"):
+        if settings.get(key) is not None:
+            return False
     return True
 
 

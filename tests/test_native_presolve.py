@@ -178,8 +178,12 @@ def check(mip, **options):
     point proves: the given MIP's optimum must have an equal in the reduced
     one, and the reduced one's must be feasible in the given one."""
     status, value, x = highs(mip)
-    if status == OPTIMAL and not mip.is_feasible(x, 1e-6):
-        return None
+    if status == OPTIMAL:
+        # Nor does a point count that only a tolerance lets through: presolve
+        # may round a bound the other way.
+        whole = np.where(mip.integrality, np.round(x), x)
+        if not mip.is_feasible(x, 1e-6) or not mip.is_feasible(whole, 1e-7):
+            return None
     if status not in (OPTIMAL, highspy.HighsModelStatus.kInfeasible):
         return None
     held = npre.NativePresolve(mip, **options)
@@ -329,6 +333,34 @@ def test_interchangeable_items_become_one():
     assert held.reduced.num_variables == 3
 
 
+# ---------------------------------------------------------------- probing
+def test_probing_takes_out_a_column_that_a_binary_sets():
+    """``y = 2 + 3 x``, by two rows for each value, none an equation."""
+    model = Rows()
+    x, z = model.col(-4), model.col(-3)
+    y = model.col(1, 0, 10, False)
+    model.row({y: 1, x: -8}, upper=2)  # x = 0: y <= 2
+    model.row({y: 1, x: 8}, upper=13)  # x = 1: y <= 5
+    model.row({y: 1}, lower=2)
+    model.row({y: 1, x: -3}, lower=2)  # x = 1: y >= 5
+    model.row({y: 1, z: 2}, upper=6)
+    held = check(model.mip(), rules=("probing", "doubleton_equations"))
+    assert held.stats["reductions"]["probing_equal_columns"] == 1
+    assert y not in held.columns
+
+
+def test_probing_follows_implications_backwards():
+    """``x = 1`` gives ``y = 0`` only by way of a sum of others, so no row
+    gives ``y = 1`` that ``x = 0``: probing keeps what ``x`` showed it."""
+    model = Rows()
+    x, y, a, b = (model.col(c) for c in (-3, -2, 1, 1))
+    model.row({x: 2, a: -1, b: -1}, upper=0)  # x: a and b
+    model.row({a: 1, b: 1, y: 1}, upper=2)  # not all three
+    model.row({x: 1, y: 1}, lower=1)
+    held = check(model.mip(), rules=("probing", "doubleton_equations"))
+    assert held.stats["reductions"]["probing_equal_columns"] >= 1
+
+
 # ----------------------------------------------- rows and boxes across presolve
 def test_cuts_and_boxes_map_into_the_reduced_mip():
     """A row that holds at every feasible point holds, mapped, at every
@@ -362,6 +394,7 @@ def test_cuts_and_boxes_map_into_the_reduced_mip():
         # A box about the point.
         reduced = held.reduced
         whole = rng.random(y.size) < 0.5
+        y = np.clip(y, reduced.lower, reduced.upper)  # HiGHS may be just outside
         lower, upper = held.box(
             np.where(whole, reduced.lower, y), np.where(whole, reduced.upper, y)
         )

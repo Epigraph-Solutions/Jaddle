@@ -7365,22 +7365,29 @@ def test_tree_restart_share_grows_with_the_open_tree(monkeypatch):
     assert search.restart_refused["tree_share"] == 1
 
 
-def test_presolve_auto_resolution(tmp_path):
+def test_presolve_auto_resolution(monkeypatch):
     import queue
 
+    from jaddle import native_presolve
+
     mip = knapsack()
+    if native_presolve.available():
+        assert jm._resolve_presolve("auto", mip, {}) == "native"
+        assert jm._resolve_presolve("auto", mip, {"node_queue": queue.Queue()}) == "native"
+        # The default presolves, with a queue too.
+        options = {k: v for k, v in PINNED.items() if k != "presolve"}
+        result = jm.solve(reducible_highs(knapsack()), **options)
+        assert result["presolve"] in ("reduced", "empty")
+        result = jm.solve(knapsack(), incumbent_queue=jm.IncumbentQueue(), **options)
+        assert "native_presolve" in result
+    # HiGHS's without the native module, which serves no queue.
+    monkeypatch.setattr(native_presolve, "available", lambda: False)
     assert jm._resolve_presolve("auto", mip, {}) is True
     assert jm._resolve_presolve("auto", mip, {"incumbent_queue": queue.Queue()}) is False
     assert jm._resolve_presolve("auto", mip, {"node_queue": queue.Queue()}) is False
     assert jm._resolve_presolve(False, mip, {}) is False
     with pytest.raises(ValueError, match="presolve"):
         jm._resolve_presolve("yes", mip, {})
-    # The default presolves; with a queue it searches the model as given.
-    options = {k: v for k, v in PINNED.items() if k != "presolve"}
-    result = jm.solve(reducible_highs(knapsack()), **options)
-    assert result["presolve"] == "kReduced"
-    result = jm.solve(knapsack(), incumbent_queue=jm.IncumbentQueue(), **options)
-    assert "presolve" not in result
 
 
 def test_restarts_off(monkeypatch):
@@ -7850,9 +7857,10 @@ def test_default_settings_solve_to_the_optimum(make):
     # The exact lane runs in batched search only, and with the default cuts
     # these models close at the root, leaving it no node. It is off by
     # default (``exact_nodes=0``, the COGNITO seed's): asked for here.
-    # HiGHS's feed (on by default) would close these first.
+    # HiGHS's feed (on by default) would close these first, and presolve
+    # leaves the knapsack too little for a tree.
     batched = jm.solve(mip, max_seconds=120, batch_size=4, cuts=False, exact_nodes=16,
-                       feed_highs=False)
+                       feed_highs=False, presolve=False)
     assert_solved(batched, mip, ref)
     assert batched["exact_nodes"]["solved"] > 0
 

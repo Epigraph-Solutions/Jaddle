@@ -16,6 +16,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::common::*;
+use crate::probe::{Lists, probe_binaries};
 
 const INF: f64 = f64::INFINITY;
 /// How far a row may be passed when a side or a row is dropped, relative.
@@ -36,6 +37,15 @@ const DOUBLETONS: u32 = 64;
 const FREE: u32 = 128;
 const CONTAINED: u32 = 256;
 const GROUPS: u32 = 512;
+const PROBE: u32 = 1024;
+
+/// Entries probing may read in all, over its rounds: one to two seconds.
+const PROBE_WORK: u64 = 200_000_000;
+const PROBE_PASSES: i64 = 10;
+/// Rounds of probing, the later ones only where the one before took out this
+/// share of the model.
+const PROBE_ROUNDS: usize = 3;
+const PROBE_MIN_SHARE: f64 = 0.05;
 
 /// No row takes more than this multiple of an equation: a point that misses
 /// the equation by 1e-9 then misses that row by at most 1e-6.
@@ -134,6 +144,8 @@ struct Model {
     rules: u32,
     work: u64,
     work_limit: u64,
+    /// Entries probing has read.
+    probe_work: u64,
     deadline: Instant,
     /// Reductions made, by rule.
     counts: HashMap<&'static str, u64>,
@@ -1574,6 +1586,141 @@ impl Model {
         Ok(())
     }
 
+    /// Fixes each free binary at 0 and at 1 and propagates. A side with
+    /// nothing in it fixes the binary; what holds on both sides holds; and a
+    /// column at one value on each, `a` and `b`, is `a + (b - a)` times the
+    /// binary, and goes by that equation. (Continuous bounds stay as they
+    /// are: implied ones only make vertices degenerate.) Whether anything
+    /// changed.
+    fn probe(&mut self) -> Go<bool> {
+        let n = self.lb.len();
+        let free = |m: &Self, j: usize| {
+            m.col_live[j] && m.int[j] && m.lb[j] == 0.0 && m.ub[j] == 1.0
+        };
+        let mut order: Vec<i64> = (0..n as i64)
+            .filter(|&j| free(self, j as usize) && self.col_len[j as usize] > 0)
+            .collect();
+        if order.is_empty() {
+            return Ok(false);
+        }
+        // Those in the fewest rows first: their probes are the cheapest.
+        order.sort_by_key(|&j| self.col_len[j as usize]);
+        let (mut row_ptr, mut row_col, mut row_val) = (vec![0i64], Vec::new(), Vec::new());
+        let (mut row_lower, mut row_upper) = (Vec::new(), Vec::new());
+        let mut col_ptr = vec![0i64; n + 1];
+        for i in 0..self.rows.len() {
+            if !self.row_live[i] {
+                continue;
+            }
+            self.compact(i);
+            for &(j, a) in &self.rows[i] {
+                row_col.push(j as i64);
+                row_val.push(a);
+                col_ptr[j as usize + 1] += 1;
+            }
+            row_ptr.push(row_col.len() as i64);
+            row_lower.push(self.rl[i]);
+            row_upper.push(self.ru[i]);
+        }
+        self.spend(row_col.len())?;
+        for j in 0..n {
+            col_ptr[j + 1] += col_ptr[j];
+        }
+        let mut next = col_ptr.clone();
+        let mut col_row = vec![0i64; row_col.len()];
+        for i in 0..row_lower.len() {
+            for &j in &row_col[row_ptr[i] as usize..row_ptr[i + 1] as usize] {
+                col_row[next[j as usize] as usize] = i as i64;
+                next[j as usize] += 1;
+            }
+        }
+        let (mut lower, mut upper) = (self.lb.clone(), self.ub.clone());
+        let deadline = self.deadline;
+        let found = probe_binaries(
+            Lists {
+                row_ptr: &row_ptr,
+                row_col: &row_col,
+                row_val: &row_val,
+                col_ptr: &col_ptr,
+                col_row: &col_row,
+                row_lower: &row_lower,
+                row_upper: &row_upper,
+                is_int: &self.int,
+            },
+            &order,
+            &mut lower,
+            &mut upper,
+            PROBE_PASSES,
+            PROBE_WORK - self.probe_work,
+            || Instant::now() >= deadline,
+        );
+        // Its work has a limit of its own, not to take the other rules'.
+        self.probe_work = (self.probe_work + found.work).min(PROBE_WORK);
+        self.work_limit = self.work_limit.saturating_add(found.work);
+        self.spend(found.work as usize)?;
+        if found.infeasible {
+            return Err(Stop::Infeasible);
+        }
+        let mut any = false;
+        for j in 0..n {
+            if self.col_live[j] && self.int[j] && (lower[j] > self.lb[j] || upper[j] < self.ub[j]) {
+                if self.tighten(j, lower[j], upper[j])? {
+                    self.count("probing_bounds", 1);
+                    any = true;
+                }
+            }
+        }
+        // A binary that has gone is `(k, false)`, `x_k`, or `(k, true)`, `1 - x_k`.
+        let mut stands: HashMap<usize, (usize, bool)> = HashMap::new();
+        let resolve = |stands: &HashMap<usize, (usize, bool)>, mut j: usize| {
+            let mut flip = false;
+            while let Some(&(k, f)) = stands.get(&j) {
+                (j, flip) = (k, flip != f);
+            }
+            (j, flip)
+        };
+        for (j, v, mut a, mut b) in found.equal {
+            let ((j, fj), (v, fv)) = (resolve(&stands, j), resolve(&stands, v));
+            if fj {
+                (a, b) = (1.0 - a, 1.0 - b);
+            }
+            if fv {
+                (a, b) = (b, a);
+            }
+            if j == v || !self.col_live[j] || self.lb[j] == self.ub[j] || !free(self, v) {
+                continue;
+            }
+            // `x_j - (b - a) x_v = a`, as a row that leaves with one of the two.
+            let both = free(self, j);
+            let i = self.rows.len();
+            let mut row = vec![(j as u32, 1.0), (v as u32, a - b)];
+            row.sort_by_key(|e| e.0);
+            let side = a;
+            for k in [j, v] {
+                self.cols[k].push(i as u32);
+                self.col_len[k] += 1;
+            }
+            self.rows.push(row);
+            self.rl.push(side);
+            self.ru.push(side);
+            self.row_live.push(true);
+            self.row_len.push(2);
+            self.row_dirty.push(false);
+            self.doubleton(i)?;
+            if self.row_live[i] {
+                self.remove_row(i); // declined: the other rows imply it
+                continue;
+            }
+            let (gone, kept) = if self.col_live[j] { (v, j) } else { (j, v) };
+            if both {
+                stands.insert(gone, (kept, a == 1.0));
+            }
+            self.count("probing_equal_columns", 1);
+            any = true;
+        }
+        Ok(any)
+    }
+
     fn run(&mut self) -> Go<usize> {
         for j in 0..self.lb.len() {
             let (l, u) = (self.lb[j], self.ub[j]);
@@ -1584,6 +1731,8 @@ impl Model {
             self.merge_items()?;
         }
         let mut before = self.size();
+        let mut probes = if self.has(PROBE) { PROBE_ROUNDS } else { 0 };
+        let mut probed = usize::MAX; // the size at the last probing
         for round in 0..MAX_ROUNDS {
             self.row_sweeps_if_on()?;
             if self.has(PARALLEL_ROWS) {
@@ -1613,6 +1762,16 @@ impl Model {
             }
             let size = self.size();
             if before - size.min(before) <= before / 1000 {
+                // The other rules are done: probe, and go on with what it finds.
+                let most = (probed as f64 * (1.0 - PROBE_MIN_SHARE)) as usize;
+                if probes > 0 && size <= most {
+                    probes -= 1;
+                    probed = size;
+                    if self.probe()? {
+                        before = usize::MAX;
+                        continue;
+                    }
+                }
                 self.plain_columns()?;
                 return Ok(round + 1);
             }
@@ -1973,6 +2132,7 @@ fn presolve<'py>(
             rules,
             work: 0,
             work_limit: work,
+            probe_work: 0,
             deadline: started + Duration::from_secs_f64(seconds.clamp(0.0, 1e6)),
             counts: HashMap::new(),
         };
