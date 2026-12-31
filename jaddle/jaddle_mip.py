@@ -14758,6 +14758,7 @@ class _BranchAndBound:
         # Published boxes by node uid, for claims on nodes split since
         # (the last ``_NODE_QUEUE_BOXES``).
         self.delegated_boxes = collections.OrderedDict()
+        self.lean_stop = threading.Event()  # the lean tree's, while it runs
         # Where the tree loop's time goes (``time_accounting``): seconds by
         # step, measured around each step of ``_tree``'s loop.
         self.loop_seconds = collections.defaultdict(float)
@@ -30265,6 +30266,7 @@ class _BranchAndBound:
 
         grow(threads)
         cut_thread = None
+        self.lean_stop = stop
         if cutting and self.tree_cut_async:
 
             def cut_worker():
@@ -30563,7 +30565,7 @@ class _BranchAndBound:
                         best[key] = (efficacy, cut)
         separated = []  # every violated candidate, for the pool
         for x in points:
-            if self.out_of_time():
+            if self.out_of_time() or self.lean_stop.is_set():
                 break
             selected, violated = self.separate_at(x, mip, lower, upper)
             separated += violated
@@ -30617,6 +30619,11 @@ class _BranchAndBound:
             stats = self.lean_stats
             stats["cut_rounds"] += 1
             self.tree_cut_refreshes += 1
+            if self.out_of_time() or self.lean_stop.is_set():
+                # The search is ending, and ``solve`` waits for this thread:
+                # no node will use a new LP (``set_mip`` compiles for its
+                # shape, over 10 s on a hot laptop).
+                found = []
             if found and base is self.base:
                 room_now = max_rows - len(self.cut_list)
                 if room_now < len(found):

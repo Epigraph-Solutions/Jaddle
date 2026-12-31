@@ -317,3 +317,51 @@ def test_solve_with_dicut_rows_finds_the_optimum():
         assert result["bound"] <= optimum + 1e-5 * (1 + abs(optimum))
         used += result["dicut_rows"] is not None
     assert used
+
+
+class RowList:
+    """The rows ``_orient`` reads, as ``(columns, ±1)``."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def row(self, r):
+        return self.rows[r]
+
+
+def orient_by_full_passes(rows, flow):
+    """The rows ``_orient`` keeps, by the plain rule: while a column is in more
+    than two rows, each such column drops the longest of its rows."""
+    flow = dict(flow)
+    while True:
+        at = {}
+        for r in flow:
+            for j in rows.row(r)[0].tolist():
+                at.setdefault(j, []).append(r)
+        drop = {
+            max(rs, key=lambda r: rows.row(r)[0].size) for rs in at.values() if len(rs) > 2
+        }
+        if not drop:
+            return flow
+        for r in drop:
+            del flow[r]
+
+
+def test_flow_rows_are_dropped_as_by_full_passes():
+    rng = np.random.default_rng(2)
+    for _ in range(100):
+        m, n = rng.integers(3, 40, 2)
+        rows = []
+        for _ in range(m):
+            idx = np.sort(rng.choice(n, rng.integers(1, min(n, 6) + 1), replace=False))
+            rows.append((idx, rng.choice([-1.0, 1.0], idx.size)))
+        rows = RowList(rows)
+        kept = orient_by_full_passes(rows, dict.fromkeys(range(m), 1.0))
+        components, ends = sc._orient(rows, dict.fromkeys(range(m), 1.0))
+        assert {r for at in ends.values() for r, _ in at} == set(kept)
+        assert all(len(at) <= 2 for at in ends.values())
+        for sign in components:
+            for at in ends.values():
+                if len(at) == 2 and at[0][0] in sign:
+                    (r, s), (q, t) = at
+                    assert sign[r] * s == -sign[q] * t

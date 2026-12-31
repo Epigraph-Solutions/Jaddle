@@ -234,21 +234,27 @@ def _orient(rows, flow):
     the longest of them. Returns ``(components, ends)``: each component a
     ``{row: sign}``, and ``ends[j] = [(row, ±1.0 before orientation)]``."""
     flow = dict(flow)
-    while True:
+
+    def ends_of():
         ends = collections.defaultdict(list)
         for r in flow:
             idx, a = rows.row(r)
             for j, value in zip(idx.tolist(), a.tolist()):
                 ends[j].append((r, 1.0 if value > 0 else -1.0))
-        drop = set()
-        for occurrences in ends.values():
-            if len(occurrences) > 2:
-                longest = max(occurrences, key=lambda e: rows.row(e[0])[0].size)
-                drop.add(longest[0])
-        if not drop:
-            break
-        for r in drop:
-            del flow[r]
+        return ends
+
+    ends = ends_of()
+    crowded = {j: [r for r, _ in at] for j, at in ends.items() if len(at) > 2}
+    if crowded:
+        # In passes, each over the columns still in more than two rows.
+        size = {r: rows.row(r)[0].size for r in flow}
+        while crowded:
+            drop = {max(at, key=size.__getitem__) for at in crowded.values()}
+            for r in drop:
+                del flow[r]
+            left = ((j, [r for r in at if r not in drop]) for j, at in crowded.items())
+            crowded = {j: at for j, at in left if len(at) > 2}
+        ends = ends_of()
     links = collections.defaultdict(list)
     for occurrences in ends.values():
         if len(occurrences) == 2:

@@ -148,6 +148,11 @@
 
 ### Fixed
 
+- `network_cuts` and `dicut_cuts` look for flow rows in passes over the columns
+  still in too many of them, not over all: 0.1 s for 5.2 s on CMS750_4 after
+  presolve.
+- `tree="lean"` no longer rebuilds the LP for new cuts once the search is
+  ending, which kept `solve` going past `max_seconds`.
 - `solve` could wait up to 10 s for a cutoff-probing job after the search had
   ended at the root; the job now stops when told to.
 - `jm.solve` could stop at exactly `mip_rel_gap` without converging. Nodes
