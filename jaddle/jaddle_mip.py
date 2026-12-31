@@ -48,6 +48,7 @@ import scipy.sparse as sp
 from jaddle import highs_helpers as hh
 from jaddle import jaddle_linear as jl
 from jaddle import jaddle_optimisers as jo
+from jaddle import jaddle_sst
 from jaddle import jaddle_structure_cuts
 from jaddle import presolve as jaddle_presolve
 from jaddle.jaddle_basic_types import LP, JaddleLP, SaddleState, _wide
@@ -6320,6 +6321,11 @@ def _cut_block(cuts, n, min_rows=0, min_nnz=0):
 # distinct (row, coefficient), and bliss cannot be stopped. bab5 (about 150k nonzeros) took 0.02 s; on
 # zuck_small (6.7M nonzeros, about 6M vertices) it ran for minutes.
 _SYMMETRY_MAX_NNZ = 1_000_000
+# The stabilizer chain (``jaddle_sst``) replaces the orbitopes when it fixes
+# this share of the columns more than they do, and this many: on small models
+# (bin packing) the orbitopes stay.
+_SST_MIN_FIXED = 0.1
+_SST_MIN_COLUMNS = 50
 
 
 # Which automorphism search symmetry detection uses (``_bliss``): "dejavu"
@@ -7569,11 +7575,14 @@ def _csr_transpose(A_T, c, m):
 
 
 def _lp_solver(name, option):
-    """The LP solver an option names: ``"jaddle"`` (PDHG) or ``"highs"``;
-    ``"pdhg"`` and ``"exact"`` are the earlier names of the two."""
+    """The LP solver an option names: ``"jaddle"`` (PDHG), ``"highs"`` or
+    ``"lean"`` (the native dual simplex, Jaddle-Simplex); ``"pdhg"`` and
+    ``"exact"`` are the earlier names of the first two."""
     name = {"pdhg": "jaddle", "exact": "highs"}.get(name, name)
-    if name not in ("jaddle", "highs"):
-        raise ValueError(f"{option} must be 'jaddle' or 'highs', not {name!r}")
+    if name not in ("jaddle", "highs", "lean"):
+        raise ValueError(f"{option} must be 'jaddle', 'highs' or 'lean', not {name!r}")
+    if name == "lean" and _native_simplex() is None:
+        raise ValueError(f"{option}='lean' needs the native simplex (jaddle._native)")
     return name
 
 
@@ -22182,29 +22191,15 @@ class _BranchAndBound:
         self.node_crossover_integral += int(integral(vertex) and not integral(x))
         return crossed["solution"]
 
-    def highs_root_lp(self, lp, lower, upper):
-        """
-        The first root LP solved by HiGHS (``root_lp="highs"``), for timing
-        against PDHG: HiGHS's LP solver with its presolve, over the searched
-        rows and the box, then PDHG on ``lp`` warm from HiGHS's vertex and
-        duals, so the search goes on from a PDHG result as usual (from an
-        optimal point it stops at its first convergence check). The vertex
-        is kept as the root's crossover (``root_vertex_state``), so the
-        root's exact duals need no crossover. Returns the PDHG result,
-        ``"infeasible"`` when HiGHS proves the LP infeasible, or ``None``
-        when HiGHS does not solve it (PDHG then solves it cold).
-        """
+    def highs_root_vertex(self, lower, upper):
+        """``(x, y_eq, y_ineq, basis)`` of the searched rows' LP over the box
+        by HiGHS (its presolve on), ``"infeasible"`` or ``None``."""
         import highspy
 
         mip = self.mip
         n = mip.num_variables
         highs = _highs_rows(mip)
-        highs.changeColsBounds(
-            n,
-            np.arange(n, dtype=np.int32),
-            np.asarray(lower, np.float64),
-            np.asarray(upper, np.float64),
-        )
+        highs.changeColsBounds(n, np.arange(n, dtype=np.int32), lower, upper)
         for option, value in (
             ("presolve", "on"),
             ("solver", "choose"),
@@ -22212,9 +22207,7 @@ class _BranchAndBound:
             ("time_limit", float(self.seconds_left() or np.inf)),
         ):
             highs.setOptionValue(option, value)
-        started = time.time()
         _run_highs(highs)
-        self.root_lp_stats["highs_seconds"] += time.time() - started
         status = highs.getModelStatus()
         if status == highspy.HighsModelStatus.kInfeasible:
             return "infeasible"
@@ -22222,11 +22215,47 @@ class _BranchAndBound:
             return None
         x = np.asarray(highs.getSolution().col_value, np.float64)
         y_eq, y_ineq = _jaddle_duals(highs, mip)
+        return x, y_eq, y_ineq, highs.getBasis()
+
+    def lean_root_vertex(self, lower, upper):
+        """``highs_root_vertex`` by the native dual simplex, from cold."""
+        session = _native_simplex().SimplexSession(_tree_lp(self.mip))
+        status, x, y_eq, y_ineq, basis, _, _ = session.solve_cold(
+            lower, upper, self.is_int, 10_000_000, float(self.seconds_left() or 1e30)
+        )
+        if status == "infeasible":
+            return "infeasible"
+        if status != "optimal":
+            return None
+        return (
+            np.asarray(x), np.asarray(y_eq), np.asarray(y_ineq), _to_highs_basis(basis)
+        )
+
+    def highs_root_lp(self, lp, lower, upper):
+        """
+        The first root LP solved by HiGHS (``root_lp="highs"``) or the native
+        dual simplex (``root_lp="lean"``), then PDHG on ``lp`` warm from the
+        vertex and duals, so the search goes on from a PDHG result as usual
+        (from an optimal point it stops at its first convergence check). The
+        vertex is kept as the root's crossover (``root_vertex_state``), so
+        the root's exact duals need no crossover. Returns the PDHG result,
+        ``"infeasible"`` when the solver proves the LP infeasible, or ``None``
+        when it does not solve it (PDHG then solves it cold).
+        """
+        mip = self.mip
+        solve = self.lean_root_vertex if self.root_lp == "lean" else self.highs_root_vertex
+        started = time.time()
+        solved = solve(
+            np.asarray(lower, np.float64), np.asarray(upper, np.float64)
+        )
+        self.root_lp_stats["highs_seconds"] += time.time() - started
+        if solved is None or isinstance(solved, str):
+            return solved
+        x, y_eq, y_ineq, basis = solved
         self.root_vertex_state = (
             mip, SaddleState(primal=x, dual_ineq=y_ineq, dual_eq=y_eq)
         )
-        basis = highs.getBasis()
-        self.root_vertex_basis = basis if basis.valid else None
+        self.root_vertex_basis = basis if basis is not None and basis.valid else None
         # The LP's dual blocks (``jl.solve`` pads an empty one to a row).
         dual_eq = np.zeros(lp.A_eq.shape[0])
         dual_ineq = np.zeros(lp.A_ineq.shape[0])
@@ -22389,8 +22418,17 @@ class _BranchAndBound:
 
         With ``cut_round_lp="highs"`` the rounds run on HiGHS's dual simplex
         instead (``exact_cut_loop``), unless it cannot solve the root LP."""
-        if self.cut_round_lp == "highs":
-            out = self.exact_cut_loop(lower, upper, result)
+        if self.cut_round_lp in ("highs", "lean"):
+            # The native rounds start from the root's vertex when there is one.
+            vertex = self.root_vertex_state
+            basis = (
+                self.root_vertex_basis
+                if self.cut_round_lp == "lean"
+                and vertex is not None
+                and vertex[0] is self.base
+                else None
+            )
+            out = self.exact_cut_loop(lower, upper, result, basis=basis)
             if out is not None:
                 return out
         base = self.base
@@ -22597,7 +22635,7 @@ class _BranchAndBound:
         lower = np.asarray(lower, np.float64)
         upper = np.asarray(upper, np.float64)
         kinds = [_HighsCutLP]
-        if feed and _native_simplex() is not None:
+        if (feed or self.cut_round_lp == "lean") and _native_simplex() is not None:
             kinds.insert(0, _NativeCutLP)
         seconds = {"lp": 0.0, "gomory": 0.0, "separation": 0.0, "moves": 0.0}
 
@@ -28615,6 +28653,28 @@ class _BranchAndBound:
             return lower, upper
         matrices = orbitopes(generators, mip.num_variables)
         A_rows, b_rows, fixed_upper, dropped = symmetry_rows(mip, matrices, lower, upper)
+        # A stabilizer chain's reductions (``jaddle_sst``) instead, where they
+        # fix a good share of the columns more than the orbitopes do.
+        pairs, sst_upper, leaders = (
+            jaddle_sst.sst_reductions(mip, generators, lower, upper)
+            if generators
+            else ([], upper, 0)
+        )
+        sst = np.count_nonzero(sst_upper < upper) - np.count_nonzero(
+            fixed_upper < upper
+        ) >= max(_SST_MIN_COLUMNS, _SST_MIN_FIXED * mip.num_variables)
+        if sst:
+            matrices, fixed_upper, dropped = [], sst_upper, 0
+            k = len(pairs)
+            A_rows = sp.csr_matrix(
+                (
+                    np.tile([-1.0, 1.0], k),
+                    np.asarray(pairs, np.int64).reshape(-1),
+                    2 * np.arange(k + 1),
+                ),
+                shape=(k, mip.num_variables),
+            )
+            b_rows = np.zeros(k)
         fixed = int(np.count_nonzero(fixed_upper < upper))
         if A_rows.shape[0]:
             self.base = mip.with_rows(A_rows, b_rows)
@@ -28622,6 +28682,7 @@ class _BranchAndBound:
         upper = fixed_upper
         self.symmetry_stats = {
             "generators": len(generators),
+            "sst_leaders": leaders if sst else 0,
             "orbitopes": [tuple(int(v) for v in m.shape) for m in matrices],
             "rows": int(A_rows.shape[0]),
             "rows_nnz": int(A_rows.nnz),
@@ -28637,6 +28698,7 @@ class _BranchAndBound:
             print(
                 f"Symmetry: {len(generators)} generators, {len(matrices)} orbitopes"
                 + (f" ({shapes})" if shapes else "")
+                + (f", stabilizer chain of {leaders}" if sst else "")
                 + f", {A_rows.shape[0]} rows"
                 + (f" ({dropped} over the nonzero budget left out)" if dropped else "")
                 + f", {fixed} fixed, "
@@ -31812,6 +31874,11 @@ def solve(
       search used. A packing
       orbitope's rows (about ``p·r²/2`` nonzeros) stop at the larger of
       100,000 nonzeros and the MIP's own (``result["symmetry"]["rows_dropped"]``).
+      Where a stabilizer chain (Schreier-Sims table cuts,
+      ``jaddle_sst``) fixes at least a tenth of the columns (and 50) more than
+      the orbitopes, its rows and fixings are used instead: on cod105 it fixes
+      677 of 1,024 and the root closes the gap
+      (``result["symmetry"]["sst_leaders"]``).
       ``result["symmetry"]`` gives the generators, the orbitopes' shapes,
       the rows, the fixings and the time. On bab5 bliss takes 0.02 s and
       finds 5 two-column orbitopes (440 or 446 binaries a column, 4,412
@@ -32025,6 +32092,9 @@ def solve(
       vertex serves as the root's crossover. ``result["root_lp"]`` gives
       the ``solver``, the root LP's ``seconds`` and, of them,
       ``highs_seconds``.
+      ``root_lp="lean"`` and ``cut_round_lp="lean"`` do the same as
+      ``"highs"`` on the native dual simplex (no LP presolve), the rounds
+      with its Gomory cuts and, on a flat root, its optimal-face moves.
       With ``cut_round_lp="highs"`` (the default; ``"jaddle"`` for PDHG) the rounds re-solve
       with HiGHS's dual simplex instead, warm from the last basis, with the
       cuts added and dropped as rows (``exact_cut_loop``): each round

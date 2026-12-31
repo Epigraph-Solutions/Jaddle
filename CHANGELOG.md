@@ -21,6 +21,11 @@
   first (it was ignored), such as one with cuts and one without:
   `cuts=False, lean_cuts=False, feed_lean=True, feed_lean_cuts=True`.
   `settings_queue` can start and stop it too.
+- `root_lp="lean"` and `cut_round_lp="lean"` in `jm.solve`: the root LP and
+  the root cut rounds on the native dual simplex.
+- Symmetry breaking from a stabilizer chain (Schreier-Sims table cuts), used
+  where it fixes a tenth of the columns more than the orbitopes. cod105 now
+  solves at the root, in seconds, where the bound stayed at -18.
 - Three cut families that work from structure spanning many rows, after ideas
   in popso, all off by default: `cancel_aggregation` (rows summed so that their
   continuous columns cancel), `dicut_cuts` (fixed-charge networks) and
