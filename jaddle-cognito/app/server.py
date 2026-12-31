@@ -227,11 +227,12 @@ SOLVE_GROUP_PINS = {
                     "Primal heuristics"),
 }
 # Settings whose boolean default hides further values: shown as a list of these.
-SOLVE_CHOICES = {"lean_cuts": [False, True, "node"], "feed_lean_cuts": [False, True, "node"]}
+# presolve has no True: HiGHS's cannot serve the seed's queues.
+SOLVE_CHOICES = {"lean_cuts": [False, True, "node"], "feed_lean_cuts": [False, True, "node"],
+                 "presolve": [False, "native"]}
 # Settings the seed script owns: the switchboard shows them locked.
 SEED_OWNED = {
     "model": "set from the Model field",
-    "presolve": "stays False: the queues and the incumbent callback need the model's own columns",
     "checkpoint": "the seed writes checkpoint.npz",
     "resume_from": "the seed's first argument (Steer › Jaddle: resume from checkpoint.npz)",
     "mip_start": "an array: send a starting point through inbox/inc instead",
@@ -398,7 +399,7 @@ def check_solve_settings(settings):
                 raise ValueError(f"'{name}' takes a number")
         # By type too: 1 == True.
         if kind == "choice" and not any(type(value) is type(c) and value == c for c in spec["choices"]):
-            raise ValueError(f"'{name}' takes true, false or \"node\"")
+            raise ValueError(f"'{name}' takes {' or '.join(json.dumps(c) for c in spec['choices'])}")
         out[name] = value
     return out
 

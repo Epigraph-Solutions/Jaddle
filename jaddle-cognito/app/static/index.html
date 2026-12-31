@@ -31,7 +31,7 @@
              title="The MIP to solve: a file HiGHS reads (MPS, LP), or a CVXPY model script (.py defining `problem`), which is written to the run folder's model.mps. Jaddle-GPU uses it to write run_jaddle.py if the run folder has none; the agent gets it in the prompt. Tab completes folders and model files.">
       <div id="model-ac" class="ac" role="listbox" hidden></div>
     </span>
-    <label class="check" title="Presolve the model with HiGHS first: Jaddle-GPU (and the agent's workers) solve the run folder's presolved.mps, and the answer is postsolved to the model's columns at the end (final_x_original.npy). Only for a new run folder."><input type="checkbox" id="m-presolve"> Presolve</label>
+    <label class="check" title="Presolve the model with HiGHS first: Jaddle-GPU (and the agent's workers) solve the run folder's presolved.mps, and the answer is postsolved to the model's columns at the end (final_x_original.npy). Only for a new run folder. Jaddle's own presolve, which keeps the model's columns, is the presolve setting under Settings."><input type="checkbox" id="m-presolve"> Presolve</label>
   </div>
   <div class="run-btns">
     <button type="button" class="btn btn-solid btn-run" id="run-jaddle" title="Start Jaddle-GPU in this run folder (resume and extra settings: Steer › Jaddle-GPU)">Run</button>

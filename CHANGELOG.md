@@ -10,6 +10,9 @@
   model as given.
   It probes the binaries, and takes out columns that one of them sets.
   The incumbent, cut and node queues work with it, in the model's own columns.
+- COGNITO: `presolve` can be set to `native` (it was locked at off). The queues
+  and the pool stay in the model's own columns, and a resumed run keeps its
+  checkpoint's presolve.
 - `tree="auto"` in `jm.solve`: runs the lean and the device tree together from
   the same root, sharing incumbents, and after `tree_race_seconds` (default 30)
   goes on with the one whose proven bound is better. `result["tree_choice"]`

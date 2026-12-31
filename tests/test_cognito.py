@@ -1,6 +1,11 @@
 import ast
+import json
+import os
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "jaddle-cognito" / "app"))
 import server  # noqa: E402
@@ -259,3 +264,78 @@ def test_problem_stats_reads_model_and_ranges(tmp_path):
     missing = server.problem_stats(empty_dir)
     assert missing["available"] is False
 
+
+
+def test_presolve_is_off_or_native():
+    assert server.check_solve_settings({"presolve": "native"}) == {"presolve": "native"}
+    assert server.check_solve_settings({"presolve": False}) == {"presolve": False}
+    for value in (True, "auto"):  # HiGHS's presolve cannot serve the queues
+        with pytest.raises(ValueError, match='takes false or "native"'):
+            server.check_solve_settings({"presolve": value})
+    view = server.solve_settings_view(None)
+    assert view["seed"]["presolve"] is False and "presolve" not in view["owned"]
+
+
+def test_seed_runs_with_native_presolve_and_resumes(tmp_path):
+    """The seed itself, all its queues on: its points are in the model's
+    columns, and a resumed run presolves as its checkpoint did."""
+    import highspy
+    import numpy as np
+
+    from jaddle import native_presolve
+
+    if not native_presolve.available():
+        pytest.skip("the native module has no presolve")
+    rng = np.random.default_rng(3)
+    n = 30
+    highs = highspy.Highs()
+    highs.setOptionValue("output_flag", False)
+    for c in rng.integers(20, 60, n):
+        highs.addVar(0, 1)
+        highs.changeColCost(highs.getNumCol() - 1, -float(c))
+        highs.changeColIntegrality(highs.getNumCol() - 1, highspy.HighsVarType.kInteger)
+    highs.addVar(1, 1)  # presolve takes this one out
+    highs.changeColCost(n, 5.0)
+    idx = np.arange(n + 1, dtype=np.int32)
+    weights = [np.append(rng.integers(15, 55, n), 1).astype(float) for _ in range(2)]
+    for w in weights:
+        highs.addRow(-highspy.kHighsInf, float(w.sum() // 2), n + 1, idx, w)
+    model = tmp_path / "m.mps"
+    highs.writeModel(str(model))
+    highs.run()
+    best = highs.getInfo().objective_function_value
+
+    settings = server.check_solve_settings(
+        {"presolve": "native", "device": "cpu", "feed_highs": False, "max_seconds": 60.0}
+    )
+    seed = server.bake_seed(server.seed_script(str(model), tmp_path), settings)
+    (tmp_path / "run_jaddle.py").write_text(seed)
+    (tmp_path / "inbox" / "inc").mkdir(parents=True)
+    (tmp_path / "inbox" / "cuts").mkdir()
+    np.save(tmp_path / "inbox" / "inc" / "a.npy", np.append(np.zeros(n), 1.0))
+    (tmp_path / "inbox" / "cuts" / "a.json").write_text(json.dumps(
+        {"idx": idx.tolist(), "coef": weights[0].tolist(), "upper": float(weights[0].sum() // 2)}
+    ))
+    env = dict(os.environ, JAX_PLATFORMS="cpu",
+               PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+
+    def run(*args):
+        done = subprocess.run([sys.executable, "run_jaddle.py", *args], cwd=tmp_path, env=env,
+                              capture_output=True, text=True, timeout=300)
+        assert done.returncode == 0, done.stderr[-2000:]
+        assert "[bridge]" not in done.stdout, done.stdout
+        return json.loads((tmp_path / "final_result.json").read_text())
+
+    result = run()
+    assert result["presolve"] == "reduced"
+    assert result["status"] == "optimal"
+    assert result["objective"] == pytest.approx(best, rel=1e-4)
+    points = [np.load(p) for p in (tmp_path / "pool").glob("*.npy")]
+    assert points and all(p.shape == (n + 1,) and p[n] == 1 for p in points)
+    assert np.load(tmp_path / "final_x.npy").shape == (n + 1,)
+
+    # Stopped early with a checkpoint, then resumed with presolve off in the seed.
+    run("-", '{"max_nodes": 0, "cuts": false, "checkpoint": "stop.npz"}')
+    resumed = run("stop.npz", '{"presolve": false}')
+    assert "native_presolve" in resumed
+    assert resumed["objective"] == pytest.approx(best, rel=1e-4)

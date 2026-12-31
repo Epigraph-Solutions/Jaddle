@@ -1822,7 +1822,7 @@ function ssParse(raw) {
   return { v: raw };
 }
 function ssCheck(p, v) {
-  if (p.type === "choice") return p.choices.includes(v) ? null : "needs true, false or node";
+  if (p.type === "choice") return p.choices.includes(v) ? null : `needs ${p.choices.map(ssShow).join(" or ").replaceAll('"', "")}`;
   if (v === null) return p.type === "any" || p.default === null ? null : "needs a value";
   if (p.type === "int") return typeof v === "number" && Number.isInteger(v) ? null : "needs an integer";
   if (p.type === "float") return typeof v === "number" ? null : "needs a number";

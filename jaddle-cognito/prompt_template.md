@@ -42,6 +42,7 @@ Stop the solve cleanly: SIGINT to the **python** process (not its shell wrapper)
 ## Operational notes
 - Never `pkill -f` or `pgrep -f` a pattern: it matches your own shell's command line and kills it. Select processes with `ps -eo pid,cmd | awk '$2=="python" && $3=="script.py" {print $1}'`.
 - `exact_nodes` only takes effect with `batch_size > 1`. On models with around 100k rows the exact lane can slow the tree to a crawl, so measure before keeping it.
+- `presolve="native"` in the seed runs Jaddle's own presolve. Points, cuts, node boxes and `pool/` stay in the model's columns: Jaddle maps them. A cut that treats columns presolve merged differently is weakened, or counted in `cut_queue` → `rejected`. A run resumed from a checkpoint keeps the presolve the checkpoint was written with, whatever the setting.
 - Checkpoint writes slow down as open nodes grow: keep `checkpoint_every` ≥ 300.
 - `Highs.cancelSolve()` alone does not stop a HiGHS MIP. Interrupt your own sub-MIPs with an interrupt callback (see `jm._stop_on`) or time limits.
 - Keep the total load below the core count. Jaddle's own threads need room, and starving them costs bound progress.
@@ -127,7 +128,7 @@ def bridge():
 
 threading.Thread(target=bridge, daemon=True).start()
 settings = dict(
-    presolve=False,  # the queues and the callback need the model's own columns
+    presolve=False,  # or "native": the bridge still speaks the model's own columns. Not True (HiGHS's)
     device="gpu",
     precision="float64",  # the model's exact numbers: float32 rounding can make HiGHS's lanes solve another MIP
     node_precision="float64",
@@ -158,6 +159,8 @@ settings = dict(
     log_bound="jaddle",  # the log has Jaddle's own bound; status.json has every solver's
 )
 settings.update(extra)
+if resume:
+    settings["presolve"] = "auto"  # as the checkpoint was written
 res = jm.solve(MODEL, **settings)
 stop.set()
 print("DONE", res["status"], res["objective"], res["bound"], flush=True)
