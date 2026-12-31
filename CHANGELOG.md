@@ -17,6 +17,14 @@
   was 6.2% and 6.4%; pk1, timtab1 and rococoC10-001000 also end closer.
   Models with very small LPs can lose: neos5 does. `feed_lean_cuts="node"`
   does the same for the lean feed.
+- `feed_lean=True` with `tree="lean"` runs a second lean tree beside the
+  first (it was ignored), such as one with cuts and one without:
+  `cuts=False, lean_cuts=False, feed_lean=True, feed_lean_cuts=True`.
+  `settings_queue` can start and stop it too.
+- Three cut families that work from structure spanning many rows, after ideas
+  in popso, all off by default: `cancel_aggregation` (rows summed so that their
+  continuous columns cancel), `dicut_cuts` (fixed-charge networks) and
+  `network_cuts` (flow networks with integer capacities).
 - `benchmark_mip.py --lean-cuts {off,on,node}`.
 - `benchmark_mip.py --tree {auto,jaddle,lean}`. Its lean runs no longer force
   one thread.

@@ -48,6 +48,7 @@ import scipy.sparse as sp
 from jaddle import highs_helpers as hh
 from jaddle import jaddle_linear as jl
 from jaddle import jaddle_optimisers as jo
+from jaddle import jaddle_structure_cuts
 from jaddle import presolve as jaddle_presolve
 from jaddle.jaddle_basic_types import LP, JaddleLP, SaddleState, _wide
 
@@ -9904,8 +9905,8 @@ class _VertexLane:
 
 class _LeanFeed:
     """Rust dual-simplex lean tree (``_lean_tree``) running on CPU cores as a
-    cooperative portfolio companion alongside ``tree="jaddle"`` on GPU
-    (``solve(feed_lean=True)``).
+    cooperative portfolio companion alongside ``tree="jaddle"`` on GPU, or a
+    second lean tree beside ``tree="lean"`` (``solve(feed_lean=True)``).
 
     Follows the same contract as ``_HighsFeed`` / ``_ScipFeed``
     (``offer`` / ``poll`` / ``bound`` in min form without offset), plus
@@ -14396,6 +14397,9 @@ class _BranchAndBound:
         gub_cover_cuts=True,
         zero_half_cuts=True,
         mod_k_cuts=False,
+        cancel_aggregation=False,
+        dicut_cuts=False,
+        network_cuts=False,
         approx_gomory_cuts=False,
         obbt=False,
         obbt_max_vars=128,
@@ -14635,7 +14639,7 @@ class _BranchAndBound:
         # (``park_tree``, ``disable_jaddle_lb``).
         self.feed_highs = bool(feed_highs) and interrupt is None
         self.feed_scip = bool(feed_scip) and interrupt is None
-        self.feed_lean = bool(feed_lean) and interrupt is None and tree != "lean"
+        self.feed_lean = bool(feed_lean) and interrupt is None
         self.outside_feed = self.feed_highs or self.feed_scip or self.feed_lean
         self.highs_feed_options = highs_feed_options
         self.scip_feed_options = scip_feed_options
@@ -14647,7 +14651,7 @@ class _BranchAndBound:
         # The lean feed waits for the first root LP and starts from its
         # crossover (``shared_root``, ``publish_root``). ``settled``: the
         # point is in, or none will come. The lock covers handing it over.
-        self.shared_root = bool(shared_root) and interrupt is None and tree != "lean"
+        self.shared_root = bool(shared_root) and interrupt is None
         # The lean feed's LP points for this search's heuristics.
         self.share_lean_tree = bool(share_lean_tree) and interrupt is None
         self.lean_points = 0  # taken so far
@@ -15029,6 +15033,12 @@ class _BranchAndBound:
         self.use_zero_half = bool(zero_half_cuts)
         # Mod-k Chvátal–Gomory cuts (``mod_k_cuts``, k = 3, 5) in Rust.
         self.use_mod_k = bool(mod_k_cuts)
+        # ``jaddle_structure_cuts``' separators (cuts spanning many rows).
+        self.structure_cut_options = dict(
+            cancel_aggregation=bool(cancel_aggregation),
+            dicut=bool(dicut_cuts),
+            network_cuts=bool(network_cuts),
+        )
         # GPU-batched root OBBT (``obbt``) with rigorous Lagrangian bounds.
         self.use_obbt = bool(obbt)
         self.obbt_max_vars = max(0, int(obbt_max_vars))
@@ -16557,8 +16567,6 @@ class _BranchAndBound:
                 self.scip_feed_log,
             )
         elif name == "feed_lean":
-            if on and self.tree == "lean":
-                return False, "already running tree='lean'"
             attr, kind, opts, log_file = (
                 "lean_feed",
                 _LeanFeed,
@@ -16767,8 +16775,6 @@ class _BranchAndBound:
                 reason = "dual polish was off at the start"
             elif name == "jaddle_lb" and value and self.disable_jaddle_lb:
                 reason = "disable_jaddle_lb was set at the start"
-            elif name == "feed_lean" and value and self.tree == "lean":
-                reason = "already running tree='lean'"
             elif name == "park_tree" and value and not any(
                 not f.done() and not f.cancelled for f in self.feeds
             ):
@@ -16858,8 +16864,6 @@ class _BranchAndBound:
             locked["dual_polish"] = "dual polish was off at the start"
         if self.disable_jaddle_lb:
             locked["jaddle_lb"] = "disable_jaddle_lb was set at the start"
-        if self.tree == "lean":
-            locked["feed_lean"] = "already running tree='lean'"
         if not any(not f.done() and not f.cancelled for f in self.feeds):
             locked["park_tree"] = "no lower-bound feed is running"
         if self.gpu_jump_lane is None and (self.gpu_jump_chains < 1 or self.gpu_jump_moves < 1):
@@ -21651,6 +21655,9 @@ class _BranchAndBound:
                 ("approxgomory", "approximate Gomory"),
                 ("objective", "objective bound"),
                 ("impliedbound", "implied bound"),
+                ("cancelagg", "cancelling aggregation"),
+                ("dicut", "dicut"),
+                ("netcut", "network cut-set"),
             )
             counts = ", ".join(
                 f"{families.count(key)} {name}"
@@ -21882,6 +21889,9 @@ class _BranchAndBound:
                     "approxgomory",
                     "objective",
                     "impliedbound",
+                    "cancelagg",
+                    "dicut",
+                    "netcut",
                 )
             }
             | {
@@ -22390,6 +22400,7 @@ class _BranchAndBound:
         # changed them, from the rows as given too: tightening lifts the LP
         # bound, but the original knapsack rows can give stronger covers.
         separators = [self.separator(base, lower, upper)]
+        separators += self.structure_separators(base, lower, upper)
         if self.original is not base:
             separators.append(self.separator(self.original, lower, upper))
         bound, _ = self.lp_bound(result["solution"], lower, upper, result)
@@ -22640,6 +22651,7 @@ class _BranchAndBound:
         A_rows, b_rows, value = rows_and_bound(solved)
         raise_root_bound(value)
         separators = [self.separator(base, lower, upper)]
+        separators += self.structure_separators(base, lower, upper)
         if self.original is not base:
             separators.append(self.separator(self.original, lower, upper))
         bound, warm = value, None
@@ -23426,6 +23438,17 @@ class _BranchAndBound:
             lower, upper, (warm, result["opt_state"]), self.root_max_epochs
         )
 
+    def structure_separators(self, mip, lower, upper):
+        """``jaddle_structure_cuts``' separators for ``mip`` over the box."""
+        return jaddle_structure_cuts.separators(
+            mip,
+            lower,
+            upper,
+            self.cut_int,
+            variable_bounds(mip) or None,
+            **self.structure_cut_options,
+        )
+
     def node_separators(self):
         """The root's separators (``separator``) over the root box, for node
         cut rounds: for the searched rows and, when coefficient tightening
@@ -23437,6 +23460,9 @@ class _BranchAndBound:
         held = self._node_separators
         if held is None or any(a is not b for a, b in zip(held[0], key)):
             separators = [self.separator(self.base, self.root_lower, self.root_upper)]
+            separators += self.structure_separators(
+                self.base, self.root_lower, self.root_upper
+            )
             if self.original is not self.base:
                 separators.append(
                     self.separator(self.original, self.root_lower, self.root_upper)
@@ -29651,7 +29677,7 @@ class _BranchAndBound:
         run after ``seconds`` of worker time (summed over its threads): one
         more for each second of Python per second outside the GIL (native
         plunges, those still running included, and HiGHS's solves), within
-        ``_LEAN_MAX_THREADS`` and half the CPUs. The Python between those
+        ``_LEAN_MAX_THREADS``, half the CPUs and those a lean feed leaves. The Python between those
         calls holds the GIL and the search lock, so threads only help while
         the LPs dominate: on pk1 (0.2 ms LPs, as much Python) four threads
         ran fewer nodes than one, and node-like LPs alone scaled to 5.4
@@ -29660,7 +29686,9 @@ class _BranchAndBound:
         parallel = self.lean_stats["native_seconds"] + self.lean_node_lp_seconds
         parallel += sum(now - since for since in list(self.lean_in_native.values()))
         python = max(seconds - parallel, 1e-9)
-        cap = max(1, min(_LEAN_MAX_THREADS, (os.cpu_count() or 2) // 2))
+        cpus, feed = os.cpu_count() or 2, self.lean_feed
+        taken = 0 if feed is None or feed.done() else feed.threads
+        cap = max(1, min(_LEAN_MAX_THREADS, cpus // 2, cpus - taken))
         return int(min(cap, max(1, round(0.5 + parallel / python))))
 
     def lean_conflict_budget(self):
@@ -31486,6 +31514,9 @@ def solve(
     gub_cover_cuts=True,
     zero_half_cuts=True,
     mod_k_cuts=False,
+    cancel_aggregation=False,
+    dicut_cuts=False,
+    network_cuts=False,
     approx_gomory_cuts=False,
     obbt=False,
     obbt_max_vars=128,
@@ -32087,6 +32118,15 @@ def solve(
       bab5, with exact LPs and 20 rounds, they take the root bound with
       the other families from −111,209 to −107,410, past HiGHS's root
       bound (−107,454); their separation takes about 4 s of it.
+      Three separators work from structure spanning many rows
+      (``jaddle_structure_cuts``, off by default: on CMS750_4 the cancelling
+      aggregation's cuts made the root cut rounds 3 to 9 times longer; each is
+      built only where the model has the structure): ``cancel_aggregation`` sums rows so their
+      continuous columns cancel and cuts the knapsack left (family
+      ``"cancelagg"``); ``dicut_cuts`` finds, by maximum flows, node sets of
+      a fixed-charge network whose demand needs more arcs open
+      (``"dicut"``); ``network_cuts`` rounds the capacity into node sets of
+      a flow network with integer capacities (``"netcut"``).
       Approximate Gomory cuts (``approx_gomory_cuts``, off by default;
       family ``"approxgomory"``) are c-MIR cuts of approximate tableau
       rows at the PDHG point (``approx_gomory_cuts``): Gomory-like cuts
@@ -33135,8 +33175,13 @@ def solve(
     search's own instead (``-inf`` with ``disable_jaddle_lb``).
 
     ``feed_lean=True`` runs the lean tree (``tree="lean"``, Jaddle-Simplex)
-    on the CPU in the same way. By default it solves its own root LP from
-    cold at once. With ``shared_root=True`` it waits for the search's first
+    on the CPU in the same way. Beside ``tree="lean"`` it is a second lean
+    tree with cut settings of its own, such as one with cuts and one without:
+    ``tree="lean", cuts=False, lean_cuts=False, feed_lean=True,
+    feed_lean_cuts=True``. They share incumbents and the better bound, not
+    nodes; a tree without tree cuts ignores the other's. The search's threads
+    are ``lean_threads``, the feed's ``feed_lean_threads``. By default the
+    feed solves its own root LP from cold at once. With ``shared_root=True`` it waits for the search's first
     root LP (before the cut rounds), crosses that point over to an optimal
     vertex of the MIP's own rows (``jl.crossover``, on the feed's thread)
     and starts its tree from that basis. Without a usable point or vertex it
@@ -33497,6 +33542,9 @@ def solve(
         clique_cuts=clique_cuts,
         zero_half_cuts=zero_half_cuts,
         mod_k_cuts=mod_k_cuts,
+        cancel_aggregation=cancel_aggregation,
+        dicut_cuts=dicut_cuts,
+        network_cuts=network_cuts,
         approx_gomory_cuts=approx_gomory_cuts,
         obbt=obbt,
         obbt_max_vars=obbt_max_vars,

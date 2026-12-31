@@ -3,6 +3,7 @@ and its integration into Jaddle's MIP tree (`_ProbeLane`, `_exact_strong`,
 `_ExactLane`, and `_lean_tree`)."""
 
 import itertools
+import os
 import time
 import types
 
@@ -447,6 +448,36 @@ def test_feed_lean_cooperative_portfolio_solves():
         assert lf["status"] in ("Optimal", "Interrupted", "TimeLimit")
     alive = [t.name for t in threading.enumerate() if t.name == "jaddle-lean-feed"]
     assert not alive
+
+
+@pytest.mark.parametrize("shared_root", [False, True])
+@pytest.mark.parametrize("feed_cuts", [True, "node", False])
+def test_two_lean_trees_with_and_without_cuts(feed_cuts, shared_root):
+    for make in (generalised_assignment, facility_location):
+        mip = make()
+        # One of the two trees has cuts, the other none.
+        own = feed_cuts is False
+        res = solve(
+            mip, tree="lean", lean_threads=1, cuts=own, lean_cuts=own,
+            feed_lean=True, feed_lean_threads=1, feed_lean_cuts=feed_cuts,
+            shared_root=shared_root, max_seconds=30.0,
+        )
+        assert_solved(res, mip, reference(mip))
+        assert res["lean_feed"] is not None
+        assert res["lean_feed"]["contradiction"] is None
+        assert not str(res["lean_feed"]["status"]).startswith("error")
+        if not own:
+            assert res["lean_tree"] is None or res["lean_tree"]["cuts"] == 0
+
+
+def test_a_lean_feed_can_be_started_beside_the_lean_tree():
+    queue = jm.SettingsQueue()
+    queue.put(feed_lean=True)
+    mip = generalised_assignment()
+    res = solve(mip, tree="lean", lean_threads=1, settings_queue=queue)
+    assert_solved(res, mip, reference(mip))
+    assert [entry[1:] for entry in queue.applied] == [("feed_lean", False, True)]
+    assert res["lean_feed"] is not None
 
 
 def _lean_feed(mip, time_limit=None, **options):
@@ -2136,12 +2167,16 @@ def test_lean_thread_target_counts_running_plunges():
     """A pool whose first plunge is still running can grow: its time is
     outside the GIL, though no node has been counted yet."""
     search = types.SimpleNamespace(
-        lean_stats={"native_seconds": 0.0}, lean_node_lp_seconds=0.0, lean_in_native={}
+        lean_stats={"native_seconds": 0.0}, lean_node_lp_seconds=0.0, lean_in_native={},
+        lean_feed=None,
     )
     target = jm._BranchAndBound.lean_thread_target
     assert target(search, 2.0) == 1
     search.lean_in_native = {1: time.perf_counter() - 1.95}
     assert target(search, 2.0) > 1
+    # A lean feed's threads are not there to grow into.
+    search.lean_feed = types.SimpleNamespace(threads=os.cpu_count(), done=lambda: False)
+    assert target(search, 2.0) == 1
 
 
 # %% ``tree="auto"``: the lean and device trees race from the same root
