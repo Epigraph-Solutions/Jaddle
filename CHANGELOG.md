@@ -4,6 +4,10 @@
 
 ### Added
 
+- `presolve="native"` in `jm.solve`: a presolve of our own, in Rust. It stops
+  at a work limit (HiGHS's takes over 10 s on 5 of 63 benchmark models), its
+  time counts in `result["seconds"]`, and new incumbents are checked on the
+  model as given.
 - `tree="auto"` in `jm.solve`: runs the lean and the device tree together from
   the same root, sharing incumbents, and after `tree_race_seconds` (default 30)
   goes on with the one whose proven bound is better. `result["tree_choice"]`

@@ -50,6 +50,7 @@ from jaddle import jaddle_linear as jl
 from jaddle import jaddle_optimisers as jo
 from jaddle import jaddle_sst
 from jaddle import jaddle_structure_cuts
+from jaddle import native_presolve
 from jaddle import presolve as jaddle_presolve
 from jaddle.jaddle_basic_types import LP, JaddleLP, SaddleState, _wide
 
@@ -14913,6 +14914,12 @@ class _BranchAndBound:
         )
 
         self.original = mip  # the MIP as given: incumbents are checked on it
+        # The native presolve this search is inside of (``NativePresolve``,
+        # its caller sets it), the incumbent in that MIP's columns, and the
+        # points that did not hold there.
+        self.given = None
+        self.lifted = None
+        self.points_refused = 0
         self.device = _search_device(device, mip.A.nnz)
         # The MIP searched: the original, or it with tightened coefficients;
         # cuts extend ``self.mip``.
@@ -18335,6 +18342,7 @@ class _BranchAndBound:
             version=np.int64(_CHECKPOINT_VERSION),
             fingerprint=np.str_(mip_fingerprint(self.original)),
             presolved=np.bool_(getattr(self, "presolved_search", False)),
+            presolver=np.str_("" if self.given is None else "native"),
             seconds=np.float64(time.time() - self.start),
             nodes_done=np.int64(self.nodes + self.resumed_nodes_done()),
             bound=np.float64(self.global_bound()),
@@ -19060,6 +19068,34 @@ class _BranchAndBound:
             return None
         return np.array(highs.getSolution().col_value, np.float64)
 
+    def lift(self, x):
+        """Postsolve a feasible point of the presolved MIP and check it on
+        the given one, solving for the continuous columns again if it misses
+        a row there (postsolve can magnify what the point was off by).
+        Whether it holds; ``self.lifted`` is then the point."""
+        given = self.given.mip
+        full = self.given.postsolve(x)
+        if not given.is_feasible(full, self.feas_tol):
+            if given.integrality.all():
+                return False
+            lower = np.where(given.integrality, full, given.lower)
+            upper = np.where(given.integrality, full, given.upper)
+            limit = 10.0 if self.deadline is None else self.deadline - time.time()
+            status, full, _, _ = _exact_node_lp(
+                _highs_rows(given), given, lower, upper, min(10.0, max(limit, 0.1))
+            )
+            if status != "optimal":
+                return False
+            full = np.clip(full, lower, upper)
+            value = float(given.c @ full) + given.offset
+            held = float(self.mip.c @ x) + self.original.offset
+            if not given.is_feasible(full, self.feas_tol) or value > held + 1e-6 * (
+                1.0 + abs(held)
+            ):
+                return False
+        self.lifted = full
+        return True
+
     def try_incumbent(self, x, source, warm):
         """Round ``x``'s integers and make it the incumbent if it is feasible
         and better. With continuous variables, a rounded point that is not
@@ -19100,6 +19136,10 @@ class _BranchAndBound:
             1.0 + abs(self.incumbent[0])
         ):
             return True
+        if self.given is not None and not self.lift(candidate):
+            self.points_refused += 1
+            self.failed_roundings.add(candidate[self.is_int].tobytes())
+            return False
         switch = self.incumbent is None
         if self.node_policy is not None and not switch:
             from jaddle.jaddle_nodesel import TREE_SOURCES
@@ -33324,6 +33364,15 @@ def solve(
     ``highs_options`` (a dict) is applied to the HiGHS instance that reads
     and presolves.
 
+    ``presolve="native"`` presolves with Jaddle's own presolve, in Rust
+    (``jaddle.native_presolve``). It stops at a work limit, where HiGHS's
+    can run for minutes (mzzv11), and its time counts towards
+    ``max_seconds`` and ``"seconds"``. Each new incumbent is checked on the
+    model as given at once. ``result["native_presolve"]`` has the sizes
+    before and after, the reductions by rule and ``"points_refused"``, the
+    points that failed that check; if the search ends after one did,
+    ``result["presolve"]`` is ``"failed"`` and the model was solved as given.
+
     Stops when the gap closes, the tree is empty, or at ``max_nodes``,
     ``max_seconds`` (wall clock, from entry), Ctrl-C, or ``primal_target``:
     a value in the model's own sense (offset included) at which the search
@@ -33903,13 +33952,19 @@ def solve(
 
 
 def _resolve_presolve(presolve, model, settings):
-    """``solve``'s ``presolve``: True or False as given; ``"auto"`` presolves
-    unless the search must work in the model's own columns (an incumbent,
+    """``solve``'s ``presolve``: True, False or ``"native"`` as given;
+    ``"auto"`` presolves unless the search must work in the model's own columns (an incumbent,
     cut or node queue, an incumbent callback, or a checkpoint written
     without presolve to resume from) or the model is a CVXPY problem."""
     if presolve != "auto":
+        if presolve == "native":
+            if not native_presolve.available():
+                raise ImportError("presolve='native' needs jaddle's native module")
+            return presolve
         if presolve not in (True, False):
-            raise ValueError(f"presolve must be 'auto', True or False, not {presolve!r}")
+            raise ValueError(
+                f"presolve must be 'auto', 'native', True or False, not {presolve!r}"
+            )
         return bool(presolve)
     if _is_cvxpy_problem(model):
         return False
@@ -33918,6 +33973,8 @@ def _resolve_presolve(presolve, model, settings):
             return False
     if settings.get("resume_from") is not None:
         state = load_checkpoint(settings["resume_from"])
+        if str(state.get("presolver", "")) == "native":
+            return "native"
         return bool(state.get("presolved", False))
     return True
 
@@ -33929,7 +33986,7 @@ def _solve_model(model, presolve, precision, highs_options, feasibility_toleranc
 
         model = to_mip(model).mip
     with jo.local_settings(precision=precision):
-        if presolve:
+        if presolve is True:
             return _solve_with_presolve(
                 model, highs_options, feasibility_tolerance, settings
             )
@@ -33951,6 +34008,8 @@ def _solve_model(model, presolve, precision, highs_options, feasibility_toleranc
                     mip.col_names = model.col_names
         else:
             mip = from_highs(model, highs_options=highs_options)
+        if presolve == "native":
+            return _solve_with_native_presolve(mip, feasibility_tolerance, settings)
         return _BranchAndBound(mip, **settings).run()
 
 
@@ -33961,6 +34020,278 @@ def _is_cvxpy_problem(model):
 
     cvxpy = sys.modules.get("cvxpy")
     return cvxpy is not None and isinstance(model, cvxpy.Problem)
+
+
+def _settled_result(status_name, settings, mip_start, start_x, presolve, presolve_seconds):
+    """The result of a solve that presolve ended."""
+    return {
+        "x": None,
+        "objective": None,
+        "bound": None,
+        "search_bound": None,
+        "gap": np.inf,
+        "status": status_name,
+        "converged": False,
+        "bound_rigorous": True,
+        "nodes": 0,
+        "infeasible_nodes": 0,
+        "unresolved_nodes": 0,
+        "integral_splits": 0,
+        "near_integral": {"tries": 0, "finds": 0},
+        "background_roundings": 0,
+        "background_jumps": 0,
+        "gpu_dives": {
+            "runs": 0, "dives": 0, "steps": 0, "leaves": 0, "finds": 0,
+            "seconds": 0.0,
+        },
+        "exact_plunges": {"plunges": 0, "nodes": 0, "max depth": 0, "seconds": 0.0},
+        "block_decomposition": None,
+        "lagrange": None,
+        "cupdlpx_nodes": None,
+        "exact_nodes": {
+            "solved": 0,
+            "infeasible": 0,
+            "failed": 0,
+            "seconds": 0.0,
+            "bound_gain": 0.0,
+            "strong_lps": 0,
+            "strong_seconds": 0.0,
+            "children_reused": 0,
+            "pivots": 0,
+            "strong_iterations": 0,
+            "warm_bases": 0,
+            "direct": 0,
+            "overflow_nodes": 0,
+            "overflow_converged": 0,
+            "band": 0.0,
+            "band_min": 0.0,
+            "band_max": 0.0,
+            "band_scale": _EXACT_BAND_GAP_SCALE,
+            "band_scale_min": _EXACT_BAND_GAP_SCALE,
+            "band_scale_max": _EXACT_BAND_GAP_SCALE,
+            "band_tunes": 0,
+            "band_rates": (None, None),
+            "band_cap_nodes": None,
+            "band_capped_batches": 0,
+        },
+        "inout_cuts": 0,
+        "inout_rounds": 0,
+        "tree_cut_refreshes": 0,
+        "tree_cut_async_jobs": 0,
+        "exact_bounds_reused": 0,
+        "tree_pool_refreshes": 0,
+        "tree_pool_skipped": 0,
+        "tree_pool_seconds": 0.0,
+        "tree_cut_requeued": 0,
+        "tree_cut_seconds": 0.0,
+        "tree_cut_pool_hits": 0,
+        "tree_cut_skipped": 0,
+        "tree_cut_families": {},
+        "cut_pool": 0,
+        "global_redcost_fixed": 0,
+        "cut_pool_rows": 0,
+        "lp_epochs": 0,
+        "tree_seconds": 0.0,
+        "seconds": time.time() - settings["start"],
+        "history": [],
+        "cuts": {
+            "gomory": 0,
+            "cover": 0,
+            "gubcover": 0,
+            "mir": 0,
+            "flowcover": 0,
+            "clique": 0,
+            "zerohalf": 0,
+            "objective": 0,
+            "impliedbound": 0,
+        },
+        "root_bound_before_cuts": None,
+        "heuristic_seconds": 0.0,
+        "batches": 0,
+        "objective_step": None,
+        "reduced_cost_tightenings": 0,
+        "dual_repairs": {"tried": 0, "improved": 0, "seconds": 0.0},
+        "support_gate": {
+            "tested": 0, "empty": 0, "rens_tested": 0, "rens_empty": 0,
+            "dives_skipped": 0, "seconds": 0.0,
+        },
+        "dual_polish": {
+            "tried": 0, "improved": 0, "closed": 0, "made_rigorous": 0,
+            "gain": 0.0, "seconds": 0.0, "child_tried": 0,
+            "child_improved": 0, "child_closed": 0, "child_gain": 0.0,
+            "child_seconds": 0.0,
+        },
+        "children_pruned": 0,
+        "lp_repairs": 0,
+        "lp_repairs_skipped": 0,
+        "coefficients_tightened": 0,
+        "tree_cuts_added": 0,
+        "tree_cuts_dropped": 0,
+        "symmetry": None,
+        "dicut_rows": None,
+        "restarts": 0,
+        "restart_log": [],
+        "rins_calls": 0,
+        "rins_finds": 0,
+        "rens_calls": 0,
+        "rens_finds": 0,
+        "dual_fix_calls": 0,
+        "dual_fix_finds": 0,
+        "dual_fix_rate": float(settings["dual_fix_rate"]),
+        "projected_pdhg_calls": 0,
+        "projected_pdhg_finds": 0,
+        "rins_fixing_rate": 1.0,
+        "batch_timing": {
+            "wait_seconds": 0.0, "evaluate_seconds": 0.0, "bound_seconds": 0.0,
+            "cut_refresh_seconds": 0.0, "exact_collect_seconds": 0.0,
+            "exact_service_seconds": 0.0,
+            "branch_seconds": 0.0, "heuristic_seconds": 0.0,
+        },
+        "crossover_calls": 0,
+        "crossover_finds": 0,
+        "proximity_calls": 0,
+        "proximity_finds": 0,
+        "proximity_empty": 0,
+        "local_branching_calls": 0,
+        "local_branching_finds": 0,
+        "local_branching_empty": 0,
+        "product_lns": None,
+        "submip_lane_seconds": 0.0,
+        "cutoff_probing": None,
+        "restart_presolve": [],
+        "objective_levels": None,
+        "exact_cut_rounds": None,
+        "mip_start_accepted": None if mip_start is None else start_x is not None,
+        "one_opt_finds": 0,
+        "plunges_stopped": 0,
+        "implied_branchings": 0,
+        "presolve": presolve,
+        "presolve_seconds": presolve_seconds,
+    }
+
+
+def _start_answers(result, original, start_x, cutoff):
+    """The start ``start_x`` as the answer of a search that found nothing
+    below ``cutoff`` (min form, with offsets), into ``result``."""
+
+    def min_form(key):
+        value = result.get(key)
+        return np.nan if value is None else original.sign * value
+
+    start_value = float(original.c @ start_x) + original.offset
+    if result["status"] == "infeasible":
+        # No point beats the cutoff: proven as far as the search's
+        # bound is (``bound``, its proven part, can be lower).
+        result["status"], result["converged"] = "optimal", True
+        proven = min_form("bound")
+        search = cutoff
+        bound = search if np.isnan(proven) else min(search, proven)
+    else:
+        bound, search = min_form("bound"), min_form("search_bound")
+        bound = start_value if np.isnan(bound) else min(bound, start_value)
+        search = start_value if np.isnan(search) else min(search, start_value)
+    result["x"] = start_x
+    result["objective"] = original.objective(start_x)
+    result["bound"] = original.sign * bound
+    result["search_bound"] = original.sign * search
+    result["gap"] = _relative_gap(start_value, bound)
+    result["postsolve_feasible"] = True
+
+
+# The native presolve's time limit: a tenth of what is left, at most this.
+_NATIVE_PRESOLVE_SECONDS = 20.0
+
+
+def _solve_with_native_presolve(original, feasibility_tolerance, settings):
+    """``solve(..., presolve="native")``: Jaddle's presolve
+    (``jaddle.native_presolve``) and branch and bound on the reduced MIP.
+    Every new incumbent is postsolved and checked on the given MIP at once
+    (``_BranchAndBound.lift``). If one failed there and the search then
+    ended, its end proves nothing, and the MIP is solved as given in the
+    time left, from the best point found."""
+    for key, why in (
+        ("incumbent_queue", "points"), ("incumbent_callback", "points"),
+        ("cut_queue", "cuts"), ("node_queue", "boxes"),
+    ):
+        if settings.get(key) is not None:
+            raise ValueError(f"{key} needs presolve=False: its {why} are in the model's columns")
+    seconds = _NATIVE_PRESOLVE_SECONDS
+    if settings["deadline"] is not None:
+        seconds = min(seconds, 0.1 * max(settings["deadline"] - time.time(), 0.0))
+    held = native_presolve.NativePresolve(original, seconds=seconds)
+    stats = held.stats
+    mip_start = check_mip_start(settings["mip_start"], original)
+    if settings["verbose"]:
+        print(
+            f"Presolve: {stats['rows'][0]} rows, {stats['columns'][0]} columns, "
+            f"{stats['nonzeros'][0]} nonzeros -> {stats['rows'][1]}, "
+            f"{stats['columns'][1]}, {stats['nonzeros'][1]} ({stats['seconds']:.2f}s"
+            + (", stopped at its limit)" if stats["stopped"] else ")")
+        )
+
+    def finish(result, status=held.status):
+        result["presolve"] = status
+        result["presolve_seconds"] = stats["seconds"]
+        result["native_presolve"] = stats
+        result["seconds"] = time.time() - settings["start"]
+        return result
+
+    def as_given(start=mip_start):
+        return _BranchAndBound(original, **dict(settings, mip_start=start)).run()
+
+    if held.status == "infeasible":
+        return finish(
+            _settled_result("infeasible", settings, None, None, held.status, stats["seconds"])
+        )
+    if held.status == "not reduced":
+        return finish(as_given())
+    if held.status == "empty":
+        x = held.postsolve(np.zeros(0))
+        if not original.is_feasible(x, feasibility_tolerance):
+            return finish(as_given(), "failed")
+        result = _settled_result("optimal", settings, None, None, held.status, stats["seconds"])
+        result["x"] = x
+        result["objective"] = result["bound"] = result["search_bound"] = original.objective(x)
+        result["gap"], result["postsolve_feasible"] = 0.0, True
+        return finish(result)
+    reduced = held.reduced
+    inner = dict(settings, mip_start=None)
+    start_x = None
+    if mip_start is not None:
+        start_x = _complete_start(
+            original, mip_start, feasibility_tolerance, settings["round_repair_seconds"]
+        )
+        if start_x is None:
+            if settings["verbose"]:
+                print("mip_start: not feasible, ignored")
+        else:
+            crushed = held.crush(start_x)
+            if crushed is not None:
+                inner["mip_start"] = crushed
+            else:
+                # Presolve left the point out: only better ones are searched.
+                value = float(original.c @ start_x) + original.offset
+                allowance = max(settings["mip_abs_gap"], settings["mip_rel_gap"] * abs(value))
+                inner["initial_cutoff"] = value - allowance - reduced.offset
+                inner["cutoff_from_start"] = True
+    search = _BranchAndBound(reduced, **inner)
+    search.presolved_search = True  # written into checkpoints
+    search.given = held
+    result = search.run()
+    if mip_start is not None:
+        result["mip_start_accepted"] = start_x is not None
+    stats["points_refused"] = search.points_refused
+    if result["x"] is not None:
+        x = search.lifted
+        result["x"], result["objective"] = x, original.objective(x)
+        result["postsolve_feasible"] = original.is_feasible(x, feasibility_tolerance)
+    elif start_x is not None:
+        _start_answers(result, original, start_x, inner["initial_cutoff"] + reduced.offset)
+    if search.points_refused and result["status"] in ("optimal", "infeasible"):
+        if settings["verbose"]:
+            print("Presolve: a point failed on the model as given; solving that instead")
+        return finish(as_given(result["x"]), "failed")
+    return finish(result)
 
 
 def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):
@@ -34022,150 +34353,9 @@ def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):
         print(f"HiGHS presolve: {status.name} ({presolve_seconds:.1f}s)")
 
     def settled(status_name):
-        return {
-            "x": None,
-            "objective": None,
-            "bound": None,
-            "search_bound": None,
-            "gap": np.inf,
-            "status": status_name,
-            "converged": False,
-            "bound_rigorous": True,
-            "nodes": 0,
-            "infeasible_nodes": 0,
-            "unresolved_nodes": 0,
-            "integral_splits": 0,
-            "near_integral": {"tries": 0, "finds": 0},
-            "background_roundings": 0,
-            "background_jumps": 0,
-            "gpu_dives": {
-                "runs": 0, "dives": 0, "steps": 0, "leaves": 0, "finds": 0,
-                "seconds": 0.0,
-            },
-            "exact_plunges": {"plunges": 0, "nodes": 0, "max depth": 0, "seconds": 0.0},
-            "block_decomposition": None,
-            "lagrange": None,
-            "cupdlpx_nodes": None,
-            "exact_nodes": {
-                "solved": 0,
-                "infeasible": 0,
-                "failed": 0,
-                "seconds": 0.0,
-                "bound_gain": 0.0,
-                "strong_lps": 0,
-                "strong_seconds": 0.0,
-                "children_reused": 0,
-                "pivots": 0,
-                "strong_iterations": 0,
-                "warm_bases": 0,
-                "direct": 0,
-                "overflow_nodes": 0,
-                "overflow_converged": 0,
-                "band": 0.0,
-                "band_min": 0.0,
-                "band_max": 0.0,
-                "band_scale": _EXACT_BAND_GAP_SCALE,
-                "band_scale_min": _EXACT_BAND_GAP_SCALE,
-                "band_scale_max": _EXACT_BAND_GAP_SCALE,
-                "band_tunes": 0,
-                "band_rates": (None, None),
-                "band_cap_nodes": None,
-                "band_capped_batches": 0,
-            },
-            "inout_cuts": 0,
-            "inout_rounds": 0,
-            "tree_cut_refreshes": 0,
-            "tree_cut_async_jobs": 0,
-            "exact_bounds_reused": 0,
-            "tree_pool_refreshes": 0,
-            "tree_pool_skipped": 0,
-            "tree_pool_seconds": 0.0,
-            "tree_cut_requeued": 0,
-            "tree_cut_seconds": 0.0,
-            "tree_cut_pool_hits": 0,
-            "tree_cut_skipped": 0,
-            "tree_cut_families": {},
-            "cut_pool": 0,
-            "global_redcost_fixed": 0,
-            "cut_pool_rows": 0,
-            "lp_epochs": 0,
-            "tree_seconds": 0.0,
-            "seconds": time.time() - start,
-            "history": [],
-            "cuts": {
-                "gomory": 0,
-                "cover": 0,
-                "gubcover": 0,
-                "mir": 0,
-                "flowcover": 0,
-                "clique": 0,
-                "zerohalf": 0,
-                "objective": 0,
-                "impliedbound": 0,
-            },
-            "root_bound_before_cuts": None,
-            "heuristic_seconds": 0.0,
-            "batches": 0,
-            "objective_step": None,
-            "reduced_cost_tightenings": 0,
-            "dual_repairs": {"tried": 0, "improved": 0, "seconds": 0.0},
-            "support_gate": {
-                "tested": 0, "empty": 0, "rens_tested": 0, "rens_empty": 0,
-                "dives_skipped": 0, "seconds": 0.0,
-            },
-            "dual_polish": {
-                "tried": 0, "improved": 0, "closed": 0, "made_rigorous": 0,
-                "gain": 0.0, "seconds": 0.0, "child_tried": 0,
-                "child_improved": 0, "child_closed": 0, "child_gain": 0.0,
-                "child_seconds": 0.0,
-            },
-            "children_pruned": 0,
-            "lp_repairs": 0,
-            "lp_repairs_skipped": 0,
-            "coefficients_tightened": 0,
-            "tree_cuts_added": 0,
-            "tree_cuts_dropped": 0,
-            "symmetry": None,
-            "dicut_rows": None,
-            "restarts": 0,
-            "restart_log": [],
-            "rins_calls": 0,
-            "rins_finds": 0,
-            "rens_calls": 0,
-            "rens_finds": 0,
-            "dual_fix_calls": 0,
-            "dual_fix_finds": 0,
-            "dual_fix_rate": float(settings["dual_fix_rate"]),
-            "projected_pdhg_calls": 0,
-            "projected_pdhg_finds": 0,
-            "rins_fixing_rate": 1.0,
-            "batch_timing": {
-                "wait_seconds": 0.0, "evaluate_seconds": 0.0, "bound_seconds": 0.0,
-                "cut_refresh_seconds": 0.0, "exact_collect_seconds": 0.0,
-                "exact_service_seconds": 0.0,
-                "branch_seconds": 0.0, "heuristic_seconds": 0.0,
-            },
-            "crossover_calls": 0,
-            "crossover_finds": 0,
-            "proximity_calls": 0,
-            "proximity_finds": 0,
-            "proximity_empty": 0,
-            "local_branching_calls": 0,
-            "local_branching_finds": 0,
-            "local_branching_empty": 0,
-            "product_lns": None,
-            "submip_lane_seconds": 0.0,
-            "cutoff_probing": None,
-            "restart_presolve": [],
-            "objective_levels": None,
-            "exact_cut_rounds": None,
-            "mip_start_accepted": None if mip_start is None else start_x is not None,
-            "one_opt_finds": 0,
-            "plunges_stopped": 0,
-            "implied_branchings": 0,
-            "presolve": status.name,
-            "presolve_seconds": presolve_seconds,
-        }
+        return _settled_result(
+            status_name, settings, mip_start, start_x, status.name, presolve_seconds
+        )
 
     if status == PS.kInfeasible:
         return settled("infeasible")
@@ -34211,29 +34401,7 @@ def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):
         )
         reduced_x = result["x"]
         if reduced_x is None and start_x is not None:
-            # Nothing better than the start: it is the answer.
-
-            def min_form(key):
-                value = result.get(key)
-                return np.nan if value is None else original.sign * value
-
-            if result["status"] == "infeasible":
-                # No point beats the cutoff: proven as far as the search's
-                # bound is (``bound``, its proven part, can be lower).
-                result["status"], result["converged"] = "optimal", True
-                search = settings["initial_cutoff"] + reduced.offset
-                proven = min_form("bound")
-                bound = search if np.isnan(proven) else min(search, proven)
-            else:
-                bound, search = min_form("bound"), min_form("search_bound")
-                bound = start_value if np.isnan(bound) else min(bound, start_value)
-                search = start_value if np.isnan(search) else min(search, start_value)
-            result["x"] = start_x
-            result["objective"] = original.objective(start_x)
-            result["bound"] = original.sign * bound
-            result["search_bound"] = original.sign * search
-            result["gap"] = _relative_gap(start_value, bound)
-            result["postsolve_feasible"] = True
+            _start_answers(result, original, start_x, settings["initial_cutoff"] + reduced.offset)
             result["seconds"] = time.time() - start
             return result
     if reduced_x is None:

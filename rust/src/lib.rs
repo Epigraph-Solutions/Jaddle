@@ -12,6 +12,7 @@ mod common;
 mod dicut;
 mod jump;
 mod local_search;
+mod presolve;
 mod probe;
 mod propagate;
 mod separate;
@@ -26,6 +27,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("dicut", dicut::init),
         ("jump", jump::init),
         ("local_search", local_search::init),
+        ("presolve", presolve::init),
         ("probe", probe::init),
         ("propagate", propagate::init),
         ("separate", separate::init),
