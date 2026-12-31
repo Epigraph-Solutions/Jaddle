@@ -29,6 +29,11 @@
 - The native dual simplex starts a cold solve from exact steepest-edge weights
   when its first basis holds columns: mzzv11's root LP takes 10,739 pivots,
   where it was not solved after 24,000.
+- `dicut_cuts` also runs rounds before the root LP, up to 1,000 rows a round
+  found in Rust, and the binding ones join the searched MIP
+  (`result["dicut_rows"]`). mc11's LP bound goes from 609 to its optimum,
+  11,689, in about a second, and mc11, beasleyC3 and p200x1188c now solve in
+  seconds. The cuts also take an unused arc by its binary, not its flow.
 - `gpu_jump` caches its compiled kernels on disk, so only the first solve
   compiles them.
 - Symmetry breaking from a stabilizer chain (Schreier-Sims table cuts), used

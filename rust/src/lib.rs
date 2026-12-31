@@ -9,6 +9,7 @@ use pyo3::prelude::*;
 mod batch;
 mod bound;
 mod common;
+mod dicut;
 mod jump;
 mod local_search;
 mod probe;
@@ -22,6 +23,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     for (name, init) in [
         ("batch", batch::init as fn(&Bound<'_, PyModule>) -> PyResult<()>),
         ("bound", bound::init),
+        ("dicut", dicut::init),
         ("jump", jump::init),
         ("local_search", local_search::init),
         ("probe", probe::init),

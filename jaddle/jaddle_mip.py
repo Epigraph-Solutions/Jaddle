@@ -11693,6 +11693,11 @@ def _shaped_like(solution, template):
     )
 
 
+# Time for the dicut rows before the root: a tenth of what is left, but at least
+# 5 s (or a third of what is left) and at most 20 s.
+_DICUT_SECONDS = 20.0
+
+
 class _HighsCutLP:
     """The LP of the root cut rounds (``exact_cut_loop``) in one HiGHS model:
     ``mip``'s rows over a box, then the cuts as rows."""
@@ -14783,6 +14788,7 @@ class _BranchAndBound:
             )
         self.symmetry = symmetry
         self.symmetry_stats = None
+        self.dicut_stats = None  # ``dicut_rows``
         if int(restarts) < 0:
             raise ValueError(f"restarts must be at least 0, not {restarts!r}")
         self.max_restarts = int(restarts)
@@ -21930,6 +21936,7 @@ class _BranchAndBound:
             "tree_cuts_added": self.tree_cuts_added,
             "tree_cuts_dropped": self.tree_cuts_dropped,
             "symmetry": self.symmetry_stats,
+            "dicut_rows": self.dicut_stats,
             "restarts": len(self.restart_log),
             "restart_log": list(self.restart_log),
             "restarts_refused": dict(self.restart_refused),
@@ -28919,6 +28926,42 @@ class _BranchAndBound:
                 if out is not None:
                     return out
 
+    def add_dicut_rows(self, mip, lower, upper):
+        """Dicut rows of fixed-charge networks (``dicut_cuts``) found on the
+        LP before the root (``jaddle_structure_cuts.dicut_rows``). They join
+        the searched MIP as symmetry breaking's rows do. The root cut rounds
+        take a few cuts a round; these take up to 1,000, on an LP that costs
+        milliseconds (mc11: from 608 to its optimum 11,689 in 11 rounds)."""
+        seconds = _DICUT_SECONDS
+        if self.deadline is not None:
+            left = self.deadline - time.time()
+            seconds = min(seconds, max(0.1 * left, min(5.0, left / 3)))
+        if seconds <= 0:
+            return
+        lower = np.asarray(lower, np.float64)
+        upper = np.asarray(upper, np.float64)
+        kind = _HighsCutLP if _native_simplex() is None else _NativeCutLP
+        found = jaddle_structure_cuts.dicut_rows(
+            mip,
+            lower,
+            upper,
+            self.cut_int,
+            lambda: kind(mip, self.is_int, lower, upper),
+            seconds,
+        )
+        if found is None:
+            return
+        A_rows, b_rows, self.dicut_stats = found
+        self.base = mip.with_rows(A_rows, b_rows)
+        self.set_mip(self.base)
+        if self.verbose:
+            stats = self.dicut_stats
+            print(
+                f"Dicut rows: {stats['rows']} rows in {stats['rounds']} rounds, "
+                f"LP bound {stats['bound_before']:.6g} -> {stats['bound']:.6g}, "
+                f"{stats['seconds']:.2f}s"
+            )
+
     def _prepare(self, lower, upper, first):
         """The root box: propagated, with coefficient tightening over it,
         symmetry breaking (the first round only) and probing. Returns it, or
@@ -28978,6 +29021,9 @@ class _BranchAndBound:
                 return self.empty_root()
             lower, upper = probed.lower, probed.upper
             self.probe_cache = probed.cache
+        if first and self.structure_cut_options["dicut"] and not self.disable_jaddle_lb:
+            self.add_dicut_rows(mip, lower, upper)
+            mip = self.mip
         self.root_lower, self.root_upper = lower, upper
         with np.errstate(invalid="ignore"):
             top = float(
@@ -32262,7 +32308,8 @@ def solve(
       continuous columns cancel and cuts the knapsack left (family
       ``"cancelagg"``); ``dicut_cuts`` finds, by maximum flows, node sets of
       a fixed-charge network whose demand needs more arcs open
-      (``"dicut"``); ``network_cuts`` rounds the capacity into node sets of
+      (``"dicut"``; rounds of them before the root LP also add rows to the
+      searched MIP, ``result["dicut_rows"]``); ``network_cuts`` rounds the capacity into node sets of
       a flow network with integer capacities (``"netcut"``).
       Approximate Gomory cuts (``approx_gomory_cuts``, off by default;
       family ``"approxgomory"``) are c-MIR cuts of approximate tableau
@@ -34079,6 +34126,7 @@ def _solve_with_presolve(model, highs_options, feasibility_tolerance, settings):
             "tree_cuts_added": 0,
             "tree_cuts_dropped": 0,
             "symmetry": None,
+            "dicut_rows": None,
             "restarts": 0,
             "restart_log": [],
             "rins_calls": 0,

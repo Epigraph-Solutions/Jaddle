@@ -16,6 +16,7 @@ point, and called with an LP point ``x``; it returns
 """
 
 import collections
+import time
 
 import numpy as np
 import scipy.sparse as sp
@@ -26,6 +27,15 @@ _MAX_NNZ = 500_000
 # A summed base inequality longer than this is not rounded.
 _MAX_BASE_NNZ = 10_000
 _MIN_VIOLATION = 1e-4
+
+
+def _native_dicut():
+    """The Rust separator (``rust/src/dicut.rs``), or ``None``."""
+    try:
+        from jaddle._native import dicut
+    except ImportError:
+        return None
+    return dicut
 
 
 def _efficacy(idx, coef, rhs, x):
@@ -270,10 +280,13 @@ class Dicut(_Separator):
     less the supply in ``S``:
     ``Σ_{A1} x_a + Σ_{A2} min(u_a, D_a)·y_a >= D`` over the arcs into ``S``,
     ``D_a`` the demand of ``K`` reachable from the head of ``a`` inside ``S``.
-    One maximum flow per sink finds the sets."""
+    One maximum flow per sink finds the sets, and (natively, with ``grow``)
+    each sink's set grown to ``grow`` nodes by the node that sends it most."""
 
     family = "dicut"
-    max_sinks = 200
+    max_sinks = 200  # without the native separator
+    grow = 0
+    seconds = 10.0  # of one native call, over all networks
 
     def __init__(self, rows, variable_bounds=None):
         super().__init__(rows, variable_bounds)
@@ -364,7 +377,12 @@ class Dicut(_Separator):
             np.minimum(u[into], [reachable[v] for v in head[into].tolist()]),
             0.0,
         )
-        switched = (y[into] >= 0) & (coef * x[np.maximum(y[into], 0)] < x[columns[into]])
+        # Ties go to the binary. An unused arc (0 either way) is one: with its
+        # flow in the cut the LP would just use that arc next, at no charge
+        # for opening it.
+        switched = (y[into] >= 0) & (
+            coef * x[np.maximum(y[into], 0)] <= x[columns[into]] + 1e-12 * D
+        )
         flows = columns[into][~switched]
         idx = np.concatenate([flows, y[into][switched]])
         val = np.concatenate([-np.ones(flows.size), -coef[switched]])
@@ -376,6 +394,34 @@ class Dicut(_Separator):
         return idx[keep].astype(np.int64), val[keep], -float(D)
 
     def separate(self, x):
+        native = _native_dicut()
+        if native is None:
+            return self.separate_python(x)
+        cuts, ends = [], time.perf_counter() + self.seconds
+        for n, demand, columns, tail, head, y, u in self.networks:
+            left = ends - time.perf_counter()
+            if left <= 0:
+                break
+            opened = np.where(y >= 0, x[np.maximum(y, 0)], 0.0)
+            ptr, arcs, coef, rhs = native.separate(
+                demand, tail, head, y >= 0, u, x[columns], opened, self.grow, left
+            )
+            if rhs.size == 0:
+                continue
+            # Arcs of one binary add up.
+            col = np.where(coef > 0, y[arcs], columns[arcs])
+            rows = sp.csr_matrix(
+                (np.where(coef > 0, -coef, -1.0), col, ptr), shape=(rhs.size, x.size)
+            )
+            rows.sum_duplicates()
+            for k in range(rhs.size):
+                s, e = rows.indptr[k], rows.indptr[k + 1]
+                cuts.append(
+                    (rows.indices[s:e].astype(np.int64), rows.data[s:e], -float(rhs[k]))
+                )
+        return cuts
+
+    def separate_python(self, x):
         cuts, budget = [], self.max_sinks
         for network in self.networks:
             n, demand, columns, tail, head, y, u = network
@@ -620,3 +666,98 @@ def separators(mip, lower, upper, is_int, variable_bounds=None,
         return []
     built = [cls(rows, variable_bounds) for cls, on in wanted if on]
     return [s for s in built if getattr(s, "applies", s.idle < s.patience)]
+
+
+# ------------------------------------------------------- rows before the root
+_LOOP_ROUNDS = 60
+_LOOP_MAX_NEW = 1000  # rows a round
+_LOOP_GROW = 10  # ``Dicut.grow``
+_LOOP_SLACK_ROUNDS = 3  # a row slack for this many rounds leaves
+_LOOP_MIN_SWITCHED = 0.1  # share of a network's arcs opened by a binary
+_LOOP_STALL = 5  # stop when this many rounds gain under 0.1% of the total
+
+
+def dicut_rows(mip, lower, upper, is_int, lp, seconds):
+    """Dicut rows that raise the LP bound of ``mip`` over the box, found by
+    rounds on ``lp`` (a cut LP of ``jaddle_mip``: ``solve``, ``droppable``,
+    ``change``; called for only if the MIP has such a network). Returns
+    ``(A, b, stats)``, the rows (``A x <= b``) binding at the last LP, or
+    ``None`` without a network or without a gain."""
+    ends = time.perf_counter() + seconds
+    found = separators(mip, lower, upper, is_int, None, False, True, False)
+    if not found:
+        return None
+    separator = found[0]
+    # dano3_3's networks have one or two switched arcs of 529 each: nothing
+    # to gain, and its LP takes 8 s.
+    separator.networks = [
+        net for net in separator.networks if np.mean(net[-2] >= 0) >= _LOOP_MIN_SWITCHED
+    ]
+    if not separator.networks:
+        return None
+    separator.grow = _LOOP_GROW
+    lp = lp()
+
+    def left():
+        return ends - time.perf_counter()
+
+    solved = lp.solve(max(left(), 1e-3))
+    if solved is None:
+        return None
+    values, cuts, best = [solved[3]], [], None
+    for _ in range(_LOOP_ROUNDS):
+        if left() <= 0:
+            break
+        x = solved[0]
+        separator.seconds = left()
+        new = []
+        for idx, coef, rhs in separator.separate(x):
+            violation = (coef @ x[idx] - rhs) / -rhs  # rhs = -D < 0
+            if violation > _MIN_VIOLATION:
+                new.append((violation, idx, coef / -rhs))
+        if not new:
+            break
+        new.sort(key=lambda cut: -cut[0])
+        new = [
+            dict(family="dicut", idx=idx, coef=coef, rhs=-1.0, slack=0)
+            for _, idx, coef in new[:_LOOP_MAX_NEW]
+        ]
+        keep = [
+            k
+            for k, cut in enumerate(cuts)
+            if cut["slack"] < _LOOP_SLACK_ROUNDS or not lp.droppable(k)
+        ]
+        cuts = [cuts[k] for k in keep] + new
+        lp.change(keep, new, cuts)
+        solved = lp.solve(max(left(), 1e-3))
+        if solved is None:
+            break  # out of time: the last solved round's rows stand
+        x = solved[0]
+        for cut in cuts:
+            tight = -1.0 - cut["coef"] @ x[cut["idx"]] <= 1e-7
+            cut["slack"] = 0 if tight else cut["slack"] + 1
+        values.append(solved[3])
+        best = [cut for cut in cuts if cut["slack"] == 0]
+        if len(values) > _LOOP_STALL and (
+            values[-1] - values[-1 - _LOOP_STALL] < 1e-3 * (values[-1] - values[0])
+        ):
+            break
+    gain = values[-1] - values[0]
+    if not best or gain < 1e-4 * max(1.0, abs(values[-1])):
+        return None
+    A = sp.csr_matrix(
+        (
+            np.concatenate([cut["coef"] for cut in best]),
+            np.concatenate([cut["idx"] for cut in best]),
+            np.cumsum([0] + [cut["idx"].size for cut in best]),
+        ),
+        shape=(len(best), mip.A.shape[1]),
+    )
+    stats = {
+        "rows": len(best),
+        "rounds": len(values) - 1,
+        "bound_before": values[0],
+        "bound": values[-1],
+        "seconds": seconds - left(),
+    }
+    return A, -np.ones(len(best)), stats

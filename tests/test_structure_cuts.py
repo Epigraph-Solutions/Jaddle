@@ -188,3 +188,132 @@ def test_structure_cuts_are_valid_and_raise_the_bound(make, family):
         gains.append(bounds[-1] - bounds[0])
     assert family in families
     assert max(gains) > 1e-3
+
+
+def loaded(model):
+    """``model`` as a ``jm.MIP``."""
+    return jm.from_highs(model.highs(model.c))
+
+
+def solve_fixed_charge(mip, **options):
+    return jm.solve(
+        mip, dicut_cuts=True, tree="lean", root_lp="lean", cut_round_lp="lean",
+        gpu_jump=False, verbose=False, max_seconds=60, **options,
+    )
+
+
+def dicut_loop(mip, seconds=20.0):
+    lower, upper = np.asarray(mip.lower, float), np.asarray(mip.upper, float)
+    is_int = np.asarray(mip.integrality, bool)
+    return sc.dicut_rows(
+        mip, lower, upper, is_int,
+        lambda: jm._NativeCutLP(mip, is_int, lower, upper), seconds,
+    )
+
+
+@pytest.mark.parametrize("equations", [False, True])
+def test_native_dicuts_are_valid_with_grown_sets(equations):
+    if sc._native_dicut() is None:
+        pytest.skip("no native module")
+    count = 0
+    for seed in range(6):
+        model = fixed_charge(seed, equations=equations)
+        mip = model.mip()
+        separator = sc.separators(
+            mip, np.array(model.lower), np.array(model.upper), mip.integrality,
+            None, False, True, False,
+        )[0]
+        separator.grow = 6
+        rng = np.random.default_rng(seed)
+        relaxed = model.highs(model.c, integer=False)
+        points = [np.array(relaxed.getSolution().col_value)]
+        points += [points[0] * rng.uniform(0, 1.2, points[0].size) for _ in range(2)]
+        for x in points:
+            for idx, coef, rhs in separator.separate(x):
+                assert coef @ x[idx] > rhs
+                assert np.unique(idx).size == idx.size
+                cost = np.zeros(len(model.c))
+                cost[idx] = coef
+                h = model.highs(cost, maximise=True)
+                assert h.getModelStatus() == highspy.HighsModelStatus.kOptimal
+                assert h.getObjectiveValue() <= rhs + 1e-6 * (1 + abs(rhs))
+                count += 1
+    assert count > 20
+
+
+def test_native_and_python_dicuts_agree_on_what_is_violated(monkeypatch):
+    if sc._native_dicut() is None:
+        pytest.skip("no native module")
+    for seed in range(6):
+        model = fixed_charge(seed)
+        _, native = separate_rounds(model, rounds=20)
+        with monkeypatch.context() as patch:
+            patch.setattr(sc, "_native_dicut", lambda: None)
+            _, python = separate_rounds(model, rounds=20)
+        assert native[-1] == pytest.approx(python[-1], rel=0.02)
+
+
+def test_an_unused_arc_enters_a_dicut_by_its_binary():
+    """Two arcs into one sink, all of the flow on the first: the second's
+    flow in the cut would let the LP move there without opening it."""
+    model = Model()
+    x = [model.var(upper=10) for _ in range(2)]
+    y = [model.var(cost=1, upper=1, integer=True) for _ in range(2)]
+    model.row({x[0]: 1, x[1]: 1}, lower=4)
+    for a, b in zip(x, y):
+        model.row({a: 1, b: -10}, upper=0)
+    mip = model.mip()
+    point = np.zeros(4)
+    point[x[0]], point[y[0]] = 4, 0.4
+    separator = sc.separators(
+        mip, np.array(model.lower), np.array(model.upper), mip.integrality,
+        None, False, True, False,
+    )[0]
+    for separate in (separator.separate, separator.separate_python):
+        assert any(set(idx.tolist()) == set(y) for idx, _, _ in separate(point))
+
+
+def test_dicut_rows_raise_the_bound_and_keep_the_optimum():
+    gained = 0
+    for seed in range(6):
+        model = fixed_charge(seed)
+        mip = loaded(model)
+        optimum = model.highs(model.c)
+        found = dicut_loop(mip)
+        if found is None:
+            continue
+        A, b, stats = found
+        assert A.shape == (stats["rows"], mip.num_variables)
+        assert stats["bound"] > stats["bound_before"]
+        assert stats["bound"] <= optimum.getObjectiveValue() + 1e-5
+        x = np.array(optimum.getSolution().col_value)
+        assert (A @ x <= b + 1e-6).all()
+        # The rows kept give the last round's bound.
+        joined = mip.with_rows(A, b)
+        lp = jm._NativeCutLP(
+            joined, np.asarray(mip.integrality, bool),
+            np.asarray(mip.lower, float), np.asarray(mip.upper, float),
+        )
+        assert lp.solve(20)[3] == pytest.approx(stats["bound"], rel=1e-6)
+        gained += 1
+    assert gained >= 3
+
+
+def test_dicut_rows_leave_other_models_alone():
+    model = Model()
+    y = [model.var(cost=-1, upper=1, integer=True) for _ in range(3)]
+    model.row({v: 2 for v in y}, upper=3)
+    assert dicut_loop(loaded(model)) is None
+
+
+def test_solve_with_dicut_rows_finds_the_optimum():
+    used = 0
+    for seed in range(3):
+        model = fixed_charge(seed)
+        result = solve_fixed_charge(loaded(model))
+        assert result["status"] == "optimal"
+        optimum = model.highs(model.c).getObjectiveValue()
+        assert result["objective"] == pytest.approx(optimum, rel=1e-3, abs=1e-3)
+        assert result["bound"] <= optimum + 1e-5 * (1 + abs(optimum))
+        used += result["dicut_rows"] is not None
+    assert used
