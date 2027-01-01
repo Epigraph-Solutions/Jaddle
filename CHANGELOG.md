@@ -71,6 +71,9 @@
   Other roots still get none, as their rows slowed the feed's tree on
   ns1830653. `feed_lean_options={"root_cuts": ...}` takes `True`, `False` or
   `"flat"`.
+- With `tree="lean"` the root restarts only once 10% of the free integers are
+  fixed, up from 2.5%. roll3000 and binkar10_1 spent seconds on second and
+  third roots for 3-8%, which the tree puts to better use.
 - The lean tree's native plunges see a new incumbent's cutoff at their next node,
   not at their next call, and with several threads they return after 0.05 s, so
   that on models with slow LPs the other threads get their siblings sooner.

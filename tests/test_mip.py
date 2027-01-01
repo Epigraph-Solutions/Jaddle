@@ -7241,6 +7241,7 @@ def force_restarts(monkeypatch, root=0.0, tree=0.0):
     heuristics often find the optimum at the root's bound, which ends the
     search before any restart."""
     monkeypatch.setattr(jm, "_RESTART_ROOT_SHARE", root)
+    monkeypatch.setattr(jm, "_RESTART_LEAN_ROOT_SHARE", root)
     monkeypatch.setattr(jm, "_RESTART_TREE_SHARE", tree)
     monkeypatch.setattr(jm._BranchAndBound, "root_closed", lambda self: False)
     # Small models re-root in no time; the cost test has its own tests.
@@ -7276,6 +7277,19 @@ def test_restart_presolve_keeps_the_optimum(native, monkeypatch):
     )
     assert_solved(result, mip, reference(mip))
     assert any(entry.get("used") for entry in result["restart_presolve"])
+
+
+@pytest.mark.parametrize("tree, restarts", [("lean", 0), ("jaddle", 1)])
+def test_the_lean_root_restarts_only_for_a_larger_share(tree, restarts, monkeypatch):
+    # 5% of the integers fixed at the root restarts the device tree, but not
+    # the lean one, whose nodes are cheap beside a second root.
+    force_restarts(monkeypatch, root=0.025, tree=2.0)
+    monkeypatch.setattr(jm, "_RESTART_LEAN_ROOT_SHARE", 0.10)
+    monkeypatch.setattr(jm._BranchAndBound, "fixed_share", lambda self: 0.05)
+    mip = generalised_assignment(1)
+    result = solve(mip, tree=tree, restarts=1, cuts=False)
+    assert_solved(result, mip, reference(mip))
+    assert result["restarts"] == restarts
 
 
 def test_restart_bound_is_a_floor(monkeypatch):

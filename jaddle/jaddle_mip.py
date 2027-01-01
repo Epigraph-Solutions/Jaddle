@@ -14164,6 +14164,11 @@ _CONFLICT_DECAY = 0.95
 # at the last (re)start that reduced-cost fixing of the root box has fixed
 # since, at the root (after its heuristics) and in the tree.
 _RESTART_ROOT_SHARE = 0.025
+# The lean tree's root asks for more: its nodes are cheap, so the seconds a
+# second root takes are worth many of them. At 2.5% roll3000 and binkar10_1
+# restarted for 3-8% fixed, up to twice; roll3000 had 24-407 nodes after 14 s
+# with a restart and 1,700-2,100 without, with the bound about the same.
+_RESTART_LEAN_ROOT_SHARE = 0.10
 _RESTART_TREE_SHARE = 0.10
 # A tree restart must also pay for itself: the re-root (presolve, root
 # rounds) at most this share of the time left, and the tree it throws away
@@ -29649,7 +29654,8 @@ class _BranchAndBound:
         self.root_phase("exact duals")
         if not self.tighten_root():
             return self.empty_root()
-        if self.restart_due(_RESTART_ROOT_SHARE):
+        lean = self.tree == "lean"
+        if self.restart_due(_RESTART_LEAN_ROOT_SHARE if lean else _RESTART_ROOT_SHARE):
             return "restart"
         if self.root_lower is not lower:
             lower, upper = self.root_lower, self.root_upper
