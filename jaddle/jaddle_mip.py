@@ -9980,12 +9980,17 @@ class _LeanFeed:
         self.auto_threads = self.start_from is not None and req_threads == "auto"
         self.lean_cuts = _lean_cuts_option("feed_lean_cuts", opts.pop("lean_cuts", True))
         self.tree_cut_every = int(opts.pop("tree_cut_every", 100) or 0)
-        # Root cut rounds (``_root_cut_rounds``), unless the feed takes no
-        # cuts at all. A race's lean tree has the main root's.
+        # Root cut rounds (``_root_cut_rounds``). A feed whose tree takes no
+        # cuts has them only at a flat root ("flat"): there they make the
+        # vertex integral, and CMS750_4's bound leaves 250; on ns1830653 their
+        # rows cost the tree more than they gave (376 nodes in 18 s, not
+        # 2,697). A race's lean tree has the main root's.
         root_cuts = opts.pop("root_cuts", None)
-        self.root_cuts = self.start_from is None and bool(
-            self.lean_cuts if root_cuts is None else root_cuts
-        )
+        if root_cuts is None:
+            root_cuts = True if self.lean_cuts else "flat"
+        if root_cuts not in (True, False, "flat"):
+            raise ValueError(f"root_cuts must be True, False or 'flat', not {root_cuts!r}")
+        self.root_cuts = root_cuts if self.start_from is None else False
         self.root_cut_stats = None
         # Sub-MIPs around a flat root's last vertex (``_VertexLane``).
         self.root_rens = bool(opts.pop("root_rens", True))
@@ -10026,6 +10031,7 @@ class _LeanFeed:
         self.lean_stats = {}
         self.search = None
         self.thread = None
+        self.scan_due = 0.0  # when ``_on_tick`` next takes the tree's bound
 
     def offer(self, x, value):
         """Pass an improving incumbent ``x`` (min-form ``value``) to the lean
@@ -10223,7 +10229,13 @@ class _LeanFeed:
             search.try_incumbent(lane.found.popleft(), "E", None)
         if search.recent_points:
             self._share_point(search.recent_points[-1])
-        pb = self._uncapped_proven(search)
+        # It scans every open node under the tree's lock: as often as the
+        # tree's own bound (``_lean_tree``), not at every tick.
+        pb, started = -np.inf, time.perf_counter()
+        if started >= self.scan_due:
+            pb = self._uncapped_proven(search)
+            ended = time.perf_counter()
+            self.scan_due = ended + max(0.25, 20.0 * (ended - started))
         with self.lock:
             if np.isfinite(pb) and pb > self.dual_bound:
                 self.dual_bound = float(pb)
@@ -22859,7 +22871,12 @@ class _BranchAndBound:
         stop_at = None
         if self.deadline is not None:
             stop_at = started + _EXACT_CUT_SHARE * (self.deadline - self.start)
-        for round_number in range(1, self.cut_rounds + 1):
+        bridge = self._lean_feed_bridge
+        flat_only = feed and bridge is not None and bridge.root_cuts == "flat"
+        cut_rounds = self.cut_rounds
+        if flat_only and not flat:
+            cut_rounds = 0  # the root LP's basis and bound alone
+        for round_number in range(1, cut_rounds + 1):
             if self.out_of_time() or (stop_at is not None and time.time() > stop_at):
                 break
             self.collect_heuristics()
@@ -22947,6 +22964,10 @@ class _BranchAndBound:
                 break
             if flat and solved[3] - history[0] > 1e-9 * max(1.0, abs(solved[3])):
                 flat = False  # the bound moves: the usual rounds
+                if flat_only:
+                    # Not flat after all: the tree starts from the LP before.
+                    raise_root_bound(rows_and_bound(solved)[2])
+                    break
             if flat:
                 moves_started = time.time()
                 # Limited by pivots; the clock only guards the rounds' share: cut
@@ -33512,7 +33533,8 @@ def solve(
     simplex and its Gomory cuts; ``cut_rounds`` and the other cut options hold), as HiGHS and SCIP do, and keeps the tight cuts
     as rows; ``result["lean_feed"]["root_cuts"]`` counts them.
     ``feed_lean_options={"root_cuts": False}`` turns them off, and
-    ``feed_lean_cuts=False`` them and its tree cuts. ``feed_lean_cuts="node"``
+    ``feed_lean_cuts=False`` its tree cuts, and them unless the root is flat
+    (below): they stop as soon as the bound moves, without that round's cuts. ``feed_lean_cuts="node"``
     keeps them and gives its tree cuts to single nodes (``lean_cuts="node"``).
     When its root bound stands still and the vertex is very fractional, the
     rounds also pivot inside the optimal face towards an integer point. If

@@ -62,6 +62,14 @@
 
 ### Changed
 
+- `feed_lean=True` with `feed_lean_cuts=False` has root cut rounds where the
+  root is flat (its bound stands still, and at least 15% of the free integers
+  are fractional): CMS750_4's feed bound reaches 251, where it stayed at 250.
+  Other roots still get none, as their rows slowed the feed's tree on
+  ns1830653. `feed_lean_options={"root_cuts": ...}` takes `True`, `False` or
+  `"flat"`.
+- The lean feed takes its tree's bound four times a second at most, not at
+  every tick: it scans all the open nodes under the tree's lock.
 - `presolve="auto"`, the default, is now `"native"`, also with the incumbent, cut
   and node queues. `presolve=True` is still HiGHS's.
 - `restart_presolve=True` uses our own presolve, and its search starts from the

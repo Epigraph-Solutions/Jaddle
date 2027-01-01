@@ -2381,12 +2381,33 @@ def test_lean_feed_root_rounds_end_at_an_optimal_basis(monkeypatch, solver):
     assert search.active_proven <= mip.sign * reference(mip) - mip.offset + 1e-6
 
 
-@pytest.mark.parametrize("off", [{"feed_lean_cuts": False}, {"feed_lean_options": {"root_cuts": False}}])
-def test_lean_feed_root_cuts_off(off):
+@pytest.mark.parametrize("cuts", [True, False])
+def test_lean_feed_root_cuts_off(cuts):
     mip = generalised_assignment()
-    res = solve(mip, feed_lean=True, feed_lean_threads=1, max_seconds=60.0, **off)
+    res = solve(
+        mip, feed_lean=True, feed_lean_threads=1, max_seconds=60.0, feed_lean_cuts=cuts,
+        feed_lean_options={"root_cuts": False},
+    )
     assert_solved(res, mip, reference(mip))
     assert res["lean_feed"]["root_cuts"] is None
+
+
+@pytest.mark.parametrize("make", [generalised_assignment, facility_location])
+def test_lean_feed_without_cuts_keeps_none_at_a_moving_root(make):
+    """``feed_lean_cuts=False``: where cuts move the root's bound, the feed's
+    tree starts without any, from a basis that fits, and keeps the optimum."""
+    mip = make()
+    feed = _lean_feed(mip, time_limit=60, lean_cuts=False)
+    assert feed.root_cuts == "flat"
+    feed.start()
+    feed.offer_root(None)
+    feed.thread.join(120)
+    stats = feed.stats()["root_cuts"]
+    assert stats["kept"] == 0 and stats["rounds"] <= 1
+    assert feed.optimal(), feed.status
+    assert feed.search.incumbent[0] == pytest.approx(mip.sign * reference(mip) - mip.offset, abs=1e-5)
+    with pytest.raises(ValueError, match="root_cuts"):
+        _lean_feed(mip, root_cuts="some")
 
 
 def test_lean_feed_root_cuts_from_a_shared_root():
@@ -2666,12 +2687,13 @@ def test_face_moves_need_a_solved_lp():
     assert session.face_moves(mip.integrality, 100, 1.0) is None
 
 
+@pytest.mark.parametrize("cuts", [True, False])
 @pytest.mark.parametrize("seed", range(4))
-def test_flat_root_rounds_keep_the_optimum(seed):
+def test_flat_root_rounds_keep_the_optimum(seed, cuts):
     """The lean feed's flat root rounds: the vertex kept has no more
     fractional integers than the first, and the optimum is HiGHS's."""
     mip = _flat_root(seed)
-    feed = _lean_feed(mip, time_limit=60)
+    feed = _lean_feed(mip, time_limit=60, lean_cuts=cuts)
     feed.start()
     feed.offer_root(None)
     feed.thread.join(120)
