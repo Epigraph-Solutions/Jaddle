@@ -5,15 +5,17 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::cuts::{self, Pool, Vertex};
 use super::model::{Problem, cleaned, is_feasible, objective};
 use super::queue::{Node, Queue};
+use super::separators::Cut;
 use super::tree::{self, History, RC_TOL, ROUNDOFF};
 use crate::bound::MAX_FIXED_BOUND;
 use crate::presolve::{Arrays, Presolved, presolve_model};
 use crate::simplex::dual::{CompactBasis, FailReason, SimplexSolver};
 use crate::simplex::matrix::TreeLp;
 use crate::simplex::plunge::{LiveCutoff, PropEngine, RowsView};
-use crate::simplex::tree::solve_cold;
+use crate::simplex::tree::{solve_cold, solve_node};
 
 const INF: f64 = f64::INFINITY;
 /// A bound this close below the cutoff, relative, closes the gap.
@@ -37,6 +39,8 @@ pub struct Options {
     pub feas_tol: f64,
     /// The rules of presolve (`presolve_model`), 0 for none.
     pub presolve: u32,
+    /// Cuts, at the root and at single nodes.
+    pub cuts: bool,
     pub verbose: bool,
     /// A point to start from, in the given columns.
     pub start: Option<Vec<f64>>,
@@ -53,6 +57,7 @@ impl Default for Options {
             int_tol: 1e-5,
             feas_tol: 1e-6,
             presolve: (1 << 11) - 1,
+            cuts: true,
             verbose: false,
             start: None,
         }
@@ -77,6 +82,13 @@ pub struct Counters {
     pub leaves: usize,
     /// Node LPs that failed numerically.
     pub failures: usize,
+    /// The root's cut rounds and the cuts they left in the LP; rounds at
+    /// single nodes, and their cuts.
+    pub cut_rounds: usize,
+    pub root_cuts: usize,
+    pub node_cut_rounds: usize,
+    pub node_cuts: usize,
+    pub root_seconds: f64,
 }
 
 pub struct Outcome {
@@ -158,6 +170,8 @@ pub struct Search<'a> {
     events: Option<&'a Sender<Event>>,
     pub live: LiveCutoff,
     pub history: Mutex<History>,
+    /// Cuts for the nodes' own rounds.
+    pub pool: Mutex<Pool>,
     state: Mutex<State>,
     pub wake: Condvar,
 }
@@ -377,6 +391,7 @@ impl<'a> Search<'a> {
             events,
             live,
             history: Mutex::new(History::new(problem.n())),
+            pool: Mutex::new(Pool::default()),
             state: Mutex::new(State {
                 queue: Queue::default(),
                 active: vec![None; options.threads],
@@ -416,6 +431,36 @@ impl<'a> Search<'a> {
 
     pub fn out_of_time(&self) -> bool {
         self.seconds_left() <= 0.0
+    }
+
+    /// Whether the search is to end: the caller's stop, or the time.
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed) || self.out_of_time()
+    }
+
+    /// The root's bound while it is worked on, from its LP's.
+    pub fn raise_root(&self, state: &mut State, bound: f64, rigorous: bool) {
+        let bound = self.round_bound(bound);
+        state.root_bound = state.root_bound.max(bound);
+        let held = state.active[0].get_or_insert((-INF, -INF));
+        held.0 = held.0.max(bound);
+        if rigorous {
+            held.1 = held.1.max(bound);
+        }
+    }
+
+    /// `c·x >= bound` as a row with whole coefficients, where the objective
+    /// has a step.
+    pub fn objective_row(&self, bound: f64) -> Option<Cut> {
+        let step = self.problem.step;
+        let bound = self.round_bound(bound);
+        if step <= 0.0 || !bound.is_finite() {
+            return None;
+        }
+        let c = &self.problem.lp.c;
+        let idx: Vec<i64> = (0..c.len()).filter(|&j| c[j] != 0.0).map(|j| j as i64).collect();
+        let coef = idx.iter().map(|&j| -(c[j as usize] / step).round()).collect();
+        Some(Cut { idx, coef, rhs: -(bound / step).round() })
     }
 
     /// Takes the cutoff that `value`, a point's, leaves.
@@ -561,34 +606,76 @@ impl<'a> Search<'a> {
                     }
                 }
                 _ => {
-                    solved = Some(held);
+                    solved = Some((solver, held));
                     break;
                 }
             }
         }
         let mut state = self.lock();
         state.root = Arc::new(RootBox { lower, upper });
-        if let Some(held) = solved.filter(|held| held.status == "optimal") {
-            let mut y = held.y_eq.unwrap_or_default();
-            y.extend(held.y_ineq.unwrap_or_default());
+        let solved = solved.and_then(|(solver, held)| {
+            let pivots = held.pivots;
+            Vertex::of(held).map(|vertex| (solver, vertex, pivots))
+        });
+        if let Some((solver, mut vertex, pivots)) = solved {
             let (bound, rigorous) = lp.exact_side_bound(
-                &y, &state.root.lower, &state.root.upper, &a.integer, ROUNDOFF, RC_TOL,
+                &vertex.y, &state.root.lower, &state.root.upper, &a.integer, ROUNDOFF, RC_TOL,
             );
-            node.bound = self.round_bound(bound);
-            node.proven = if rigorous { node.bound } else { -INF };
-            node.basis = held.basis;
-            state.root_basis = node.basis.clone();
-            state.root_bound = node.bound;
-            state.root_duals = Some((Arc::clone(lp), y));
-            state.counters.pivots += held.pivots;
+            self.raise_root(&mut state, bound, rigorous);
+            state.root_duals = Some((Arc::clone(lp), vertex.y.clone()));
+            state.counters.pivots += pivots;
             state.counters.lps += 1;
             state.tighten_root(self);
             self.say(format!(
-                "Root LP: {:.8}, {} pivots, {:.1}s",
-                node.bound + a.offset,
-                held.pivots,
+                "Root LP: {:.8}, {pivots} pivots, {:.1}s",
+                state.root_bound + a.offset,
                 self.started.elapsed().as_secs_f64(),
             ));
+            if self.options.cuts && !state.gap_closed(self) && !self.stopped() {
+                let root = Arc::clone(&state.root);
+                let before = state.root_bound;
+                drop(state);
+                let (mut base, mut solver) = (Arc::clone(lp), solver);
+                if let Some(found) = cuts::network_rows(self, lp, &vertex, &root.lower, &root.upper) {
+                    let rows;
+                    (base, vertex, rows) = found;
+                    self.say(format!(
+                        "Network rows: {rows}, LP {:.8}, {:.1}s",
+                        vertex.value + a.offset,
+                        self.started.elapsed().as_secs_f64(),
+                    ));
+                    solver.set_lp(Arc::clone(&base));
+                    // Its tableau is read next.
+                    solve_node(
+                        &mut solver, Some(&vertex.basis), &root.lower, &root.upper, &a.integer, 1_000_000,
+                        self.seconds_left(), None,
+                    );
+                }
+                let done = cuts::rounds(self, &base, solver, vertex, &root.lower, &root.upper);
+                state = self.lock();
+                state.counters.cut_rounds = done.rounds;
+                state.counters.root_cuts = done.cuts;
+                let [lps, gomory, separation, moves] = done.seconds;
+                self.say(format!(
+                    "Cut rounds ({}): bound {:.8} -> {:.8}, {} cuts kept, LPs {lps:.2}s, Gomory \
+                     cuts {gomory:.2}s, separation {separation:.2}s, face moves {moves:.2}s, {:.1}s",
+                    done.rounds,
+                    before + a.offset,
+                    state.root_bound + a.offset,
+                    done.cuts,
+                    self.started.elapsed().as_secs_f64(),
+                ));
+                vertex = done.vertex;
+                state.root_duals = Some((Arc::clone(&done.lp), vertex.y.clone()));
+                state.lp = done.lp;
+                state.tighten_root(self);
+            }
+            state.counters.root_seconds = self.started.elapsed().as_secs_f64();
+            if let Some((bound, proven)) = state.active[0].take() {
+                (node.bound, node.proven) = (bound, proven);
+            }
+            node.basis = Some(vertex.basis);
+            state.root_basis = node.basis.clone();
         } else if self.out_of_time() {
             state.status = "time_limit";
         }

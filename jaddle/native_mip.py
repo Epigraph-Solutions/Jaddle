@@ -15,7 +15,7 @@ SETTINGS = (
     "mip_rel_gap", "mip_abs_gap", "max_nodes", "max_seconds",
     "integrality_tolerance", "feasibility_tolerance", "presolve",
     "presolve_free_columns", "verbose", "mip_start", "incumbent_callback",
-    "lean_threads", "highs_options",
+    "lean_threads", "cuts", "highs_options",
 )
 # The most threads ``lean_threads="auto"`` takes.
 _MAX_THREADS = 8
@@ -44,6 +44,7 @@ def solve(
     mip_start=None,
     incumbent_callback=None,
     lean_threads="auto",
+    cuts=True,
 ):
     """``mip`` (a ``jaddle_mip.MIP``) solved by the native search; the
     settings are ``jm.solve``'s. Returns its result's main entries."""
@@ -87,7 +88,7 @@ def solve(
         threads=int(threads), seconds=max_seconds, max_nodes=max_nodes,
         rel_gap=mip_rel_gap, abs_gap=mip_abs_gap, int_tol=integrality_tolerance,
         feas_tol=feasibility_tolerance, presolve=sum(rules) if presolve else 0,
-        verbose=verbose, start=start, line=print, incumbent=found,
+        cuts=bool(cuts), verbose=verbose, start=start, line=print, incumbent=found,
     )
     x = out["x"]
     bound = out["bound"]

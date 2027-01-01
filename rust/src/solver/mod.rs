@@ -2,9 +2,13 @@
 //! way back to the given model, with no Python in it
 //! (`jaddle_mip.solve(engine="native")`). `search::solve` is the entry.
 
+pub mod cliques;
+pub mod cuts;
 pub mod model;
 pub mod queue;
 pub mod search;
+pub mod separators;
+pub mod structure;
 pub mod tree;
 
 #[cfg(feature = "python")]

@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use super::cuts::max_nnz;
 use super::queue::{Node, Order};
 use super::search::{RootBox, Search, State};
+use super::separators::{Cut, MIN_EFFICACY};
 use crate::simplex::boxes::{Bounds, compress, expand};
 use crate::simplex::dual::SimplexSolver;
 use crate::simplex::matrix::TreeLp;
@@ -241,7 +243,7 @@ impl<'a> Worker<'a> {
         let problem = search.problem;
         let options = &search.options;
         let Held { mut node, left, hot } = job;
-        let (root, cutoff, cutoff_bound, steps, node_pivots, strong_pivots, lps, root_basis);
+        let (root, cutoff, cutoff_bound, steps, node_pivots, strong_pivots, lps, root_basis, best);
         {
             let mut state = search.lock();
             if search.halt.load(Ordering::Relaxed) {
@@ -260,6 +262,7 @@ impl<'a> Worker<'a> {
             let c = &state.counters;
             (node_pivots, strong_pivots, lps) = (c.pivots, c.strong_pivots, c.lps);
             root_basis = state.root_basis.clone();
+            best = if options.cuts { state.incumbent.as_ref().map(|b| b.1.clone()) } else { None };
         }
         let history = search.history.lock().unwrap().clone();
         let strong_iters = match lps {
@@ -277,7 +280,11 @@ impl<'a> Worker<'a> {
         // A node without a basis starts from the root's.
         let basis = if hot { None } else { node.basis.take().or(root_basis) };
         let several = options.threads > 1;
-        let out = run_plunge(
+        // Cuts for single nodes, once there is a cutoff to reach.
+        let cuts = options.cuts && best.is_some();
+        let pool = if cuts { search.pool.lock().unwrap().rows() } else { None };
+        let (pool_nnz, gmi_nnz) = max_nnz(problem.n());
+        let mut out = run_plunge(
             &mut self.solver,
             &mut self.prop,
             &mut self.conflict_prop,
@@ -325,9 +332,9 @@ impl<'a> Worker<'a> {
                 do_propagate: true,
                 do_conflicts: false,
                 want_cuts: false,
-                gmi_max_nnz: 0,
-                gmi_max_cuts: 0,
-                gmi_min_eff: 1e-4,
+                gmi_max_nnz: gmi_nnz,
+                gmi_max_cuts: 32,
+                gmi_min_eff: MIN_EFFICACY,
                 node_seconds: search.seconds_left(),
                 total_seconds: search.seconds_left(),
                 conflicts: None,
@@ -337,14 +344,23 @@ impl<'a> Worker<'a> {
                 strong_pivots: strong_pivots as f64,
                 strong_share: STRONG_SHARE,
                 strong_free: STRONG_FREE,
-                node_cuts: false,
-                cut_pool: None,
-                incumbent: None,
+                node_cuts: cuts,
+                cut_pool: pool.as_deref(),
+                incumbent: best.as_deref(),
                 live: Some(&search.live),
                 batch_seconds: if several { BATCH_SECONDS } else { INF },
             },
         );
         search.history.lock().unwrap().learn(&out);
+        if let (false, Some(best)) = (out.gmi_cuts.is_empty(), &best) {
+            let mut pool = search.pool.lock().unwrap();
+            for (idx, coef, rhs, _) in out.gmi_cuts.drain(..).flat_map(|(_, cuts)| cuts) {
+                let cut = Cut { idx, coef, rhs };
+                if cut.dot(best) <= rhs + 1e-6 * (1.0 + rhs.abs()) {
+                    pool.add(&cut, pool_nnz);
+                }
+            }
+        }
         self.file(&root, node, left, out)
     }
 
@@ -384,6 +400,8 @@ impl<'a> Worker<'a> {
         c.lp_seconds += out.lp_seconds;
         c.strong_lps += out.strong_lps;
         c.strong_pivots += out.strong_pivots;
+        c.node_cut_rounds += out.node_cut_rounds;
+        c.node_cuts += out.node_cuts;
         c.infeasible += out.infeasible;
         c.leaves += out.leaves;
         for (bound, rigorous, proven) in closed {

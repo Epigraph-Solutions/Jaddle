@@ -175,3 +175,66 @@ def test_native_engine_refuses_settings_it_does_not_have():
         jm.solve(knapsack(), engine="native", cut_rounds=3, feed_scip=True)
     with pytest.raises(ValueError, match="engine must be"):
         jm.solve(knapsack(), engine="rust")
+
+
+def _conflict_rows(rng):
+    """Rows over binaries (and an integer) that put literals in conflict."""
+    n = int(rng.integers(5, 14))
+    rows = [(rng.random(n) < 0.35).astype(float) for _ in range(rng.integers(3, 12))]
+    rhs = [1.0] * len(rows)
+    for _ in range(3):
+        row = np.where(rng.random(n) < 0.6, rng.integers(-9, 10, n), 0).astype(float)
+        rows.append(row)
+        rhs.append(float(np.maximum(row, 0).sum() * 0.5 + np.minimum(row, 0).sum() * 0.5))
+    upper = np.ones(n)
+    upper[-1] = 3.0
+    lp = jl.LP(
+        c=np.zeros(n), A_eq=sp.csr_matrix(np.array(rows[:1])), b_eq=np.array(rhs[:1]),
+        A_ineq=sp.csr_matrix(np.array(rows[1:])), b_ineq=np.array(rhs[1:]),
+        lower_bounds=np.zeros(n), upper_bounds=upper,
+    )
+    return jm.MIP(lp, np.ones(n, bool))
+
+
+def test_clique_cuts_are_the_python_ones():
+    from jaddle._native import solver
+
+    found = 0
+    for seed in range(150):
+        rng = np.random.default_rng(seed)
+        mip = _conflict_rows(rng)
+        x = np.round(rng.random(mip.num_variables) * (rng.random(mip.num_variables) < 0.8), 2)
+        want = jm.ConflictGraph([mip], mip.lower, mip.upper).cuts(x)
+        A = sp.csr_matrix(mip.A)
+        idx, coef, rhs = solver.clique_cuts(
+            A.indptr, A.indices, A.data, mip.b, mip.n_eq, mip.integrality, mip.lower, mip.upper, x
+        )
+        assert [(list(i), list(c), r) for _, i, c, r in want] == list(zip(idx, coef, rhs)), seed
+        found += len(rhs)
+    assert found > 100
+
+
+@pytest.mark.parametrize("incumbent", [False, True])
+def test_cut_selection_is_the_python_one(incumbent):
+    from jaddle._native import solver
+
+    for seed in range(60):
+        rng = np.random.default_rng(seed)
+        n, cuts = 30, []
+        for _ in range(40):
+            idx = np.sort(rng.choice(n, int(rng.integers(2, 20)), replace=False))
+            cuts.append(("c", idx, rng.normal(size=idx.size), float(rng.normal())))
+            if rng.random() < 0.5:  # nearly the same again
+                family, idx, coef, rhs = cuts[-1]
+                cuts.append((family, idx, coef * 2 + 1e-3 * rng.normal(size=idx.size), 2 * rhs))
+        x, c, best = rng.random(n), rng.normal(size=n), rng.random(n) if incumbent else None
+        ints = rng.random(n) < 0.5
+        want = jm.select_cuts(
+            cuts, x, n, max_cuts=15, weights=jm._CUT_SCORE_WEIGHTS, objective=c, is_int=ints,
+            incumbent=best,
+        )
+        got = solver.select_cuts(
+            [list(cut[1]) for cut in cuts], [list(cut[2]) for cut in cuts],
+            [cut[3] for cut in cuts], x, c, ints, best, 15,
+        )
+        assert [id(cut) for cut in want] == [id(cuts[k]) for k in got], seed

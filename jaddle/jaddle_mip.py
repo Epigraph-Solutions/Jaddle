@@ -33706,7 +33706,8 @@ def solve(
     ``result["presolve"]`` is ``"failed"`` and the model was solved as given.
     ``engine="native"`` runs the whole search in Rust (``rust/src/solver``,
     ``jaddle.native_mip``) in place of the one described here: presolve, root
-    LP and a lean tree on ``lean_threads`` threads, all in one call. It has
+    LP, cut rounds (``cuts``) and a lean tree on ``lean_threads`` threads with
+    cuts at single nodes, all in one call. It has
     the settings ``native_mip.SETTINGS`` names; any other that is not at its
     default is refused. Its result holds ``"x"``, ``"objective"``,
     ``"bound"``, ``"gap"``, ``"status"`` (``"unresolved"``: the tree ended

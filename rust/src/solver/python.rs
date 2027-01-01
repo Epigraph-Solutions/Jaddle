@@ -9,7 +9,9 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use super::cliques::{ConflictGraph, RowsOf, binaries};
 use super::search::{Event, Options, solve};
+use super::separators::{Cut, select};
 use crate::common::*;
 use crate::presolve::Arrays;
 
@@ -20,7 +22,7 @@ use crate::presolve::Arrays;
 #[pyfunction]
 #[pyo3(signature = (
     indptr, indices, data, row_lower, row_upper, lower, upper, cost, integer, offset, *,
-    threads, seconds, max_nodes, rel_gap, abs_gap, int_tol, feas_tol, presolve, verbose,
+    threads, seconds, max_nodes, rel_gap, abs_gap, int_tol, feas_tol, presolve, cuts, verbose,
     start=None, line=None, incumbent=None
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -44,6 +46,7 @@ fn solve_mip<'py>(
     int_tol: f64,
     feas_tol: f64,
     presolve: u32,
+    cuts: bool,
     verbose: bool,
     start: Option<&Bound<'py, PyAny>>,
     line: Option<&Bound<'py, PyAny>>,
@@ -84,6 +87,7 @@ fn solve_mip<'py>(
         int_tol,
         feas_tol,
         presolve,
+        cuts,
         verbose,
         start: start.map(copy).transpose()?,
     };
@@ -157,9 +161,71 @@ fn solve_mip<'py>(
     d.set_item("infeasible_nodes", c.infeasible)?;
     d.set_item("leaves", c.leaves)?;
     d.set_item("lp_failures", c.failures)?;
+    d.set_item("cut_rounds", c.cut_rounds)?;
+    d.set_item("root_cuts", c.root_cuts)?;
+    d.set_item("node_cut_rounds", c.node_cut_rounds)?;
+    d.set_item("node_cuts", c.node_cuts)?;
+    d.set_item("root_seconds", c.root_seconds)?;
     Ok(d)
 }
 
+type Lists = (Vec<Vec<i64>>, Vec<Vec<f64>>, Vec<f64>);
+
+/// The clique cuts `x` violates, for the tests: of the rows `A x <= b` (the
+/// first `n_eq` equations) over the box.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn clique_cuts<'py>(
+    indptr: &Bound<'py, PyAny>,
+    indices: &Bound<'py, PyAny>,
+    data: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    n_eq: usize,
+    integer: &Bound<'py, PyAny>,
+    lower: &Bound<'py, PyAny>,
+    upper: &Bound<'py, PyAny>,
+    x: &Bound<'py, PyAny>,
+) -> PyResult<Lists> {
+    let (ptr, idx) = (ixs(indptr)?, ixs(indices)?);
+    let wide = |v: &Ix| v.range(0, v.len());
+    let (ptr, idx, val, b) = (wide(&ptr.view()), wide(&idx.view()), f64s(data)?, f64s(b)?);
+    let (integer, lower, upper, x) = (bools(integer)?, f64s(lower)?, f64s(upper)?, f64s(x)?);
+    let (lower, upper) = (slice(&lower), slice(&upper));
+    let rows = RowsOf { ptr: &ptr, idx: &idx, val: slice(&val), b: slice(&b), n_eq };
+    let binary = binaries(slice(&integer), lower, upper);
+    let cuts = ConflictGraph::new(rows, &binary, lower, upper, 1e-6).cuts(slice(&x));
+    let mut out: Lists = Default::default();
+    for (idx, coef, rhs) in cuts {
+        out.0.push(idx);
+        out.1.push(coef);
+        out.2.push(rhs);
+    }
+    Ok(out)
+}
+
+/// `separators::select`'s choice, for the tests: cut `k` is `coef[k] ·
+/// x[idx[k]] <= rhs[k]`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn select_cuts<'py>(
+    idx: Vec<Vec<i64>>,
+    coef: Vec<Vec<f64>>,
+    rhs: Vec<f64>,
+    x: &Bound<'py, PyAny>,
+    cost: &Bound<'py, PyAny>,
+    integer: &Bound<'py, PyAny>,
+    incumbent: Option<&Bound<'py, PyAny>>,
+    most: usize,
+) -> PyResult<Vec<usize>> {
+    let cuts: Vec<Cut> =
+        idx.into_iter().zip(coef).zip(rhs).map(|((idx, coef), rhs)| Cut { idx, coef, rhs }).collect();
+    let (x, cost, integer) = (f64s(x)?, f64s(cost)?, bools(integer)?);
+    let best = incumbent.map(f64s).transpose()?;
+    Ok(select(&cuts, slice(&x), slice(&cost), slice(&integer), best.as_ref().map(|b| slice(b)), most))
+}
+
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(solve_mip, m)?)
+    m.add_function(wrap_pyfunction!(solve_mip, m)?)?;
+    m.add_function(wrap_pyfunction!(clique_cuts, m)?)?;
+    m.add_function(wrap_pyfunction!(select_cuts, m)?)
 }

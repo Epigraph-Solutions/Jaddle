@@ -22,10 +22,10 @@ use pyo3::types::PyList;
 
 use crate::common::*;
 
-const COVER: i64 = 0; // cut families, as `separate` reports them
-const MIR: i64 = 1;
-const FLOW: i64 = 2;
-const GUB: i64 = 3;
+pub(crate) const COVER: i64 = 0; // cut families, as `separate` reports them
+pub(crate) const MIR: i64 = 1;
+pub(crate) const FLOW: i64 = 2;
+pub(crate) const GUB: i64 = 3;
 const VB_TIE: f64 = 1e-6; // `jaddle_mip._VB_TIE`
 const CMIR_FLIP_WORK: usize = 200_000; // `jaddle_mip._CMIR_FLIP_WORK`
 const CMIR_MIN_FLIPS: usize = 16;
@@ -38,25 +38,25 @@ const COVER_CLASSES: usize = 8; // `jaddle_mip._COVER_CLASSES`
 const INF: f64 = f64::INFINITY;
 
 /// A cut `coef · x[idx] <= rhs`.
-type Cut = (Vec<i64>, Vec<f64>, f64);
+pub(crate) type Cut = (Vec<i64>, Vec<f64>, f64);
 
 /// The columns' values and boxes a round reads.
 #[derive(Clone, Copy)]
-struct Point<'a> {
-    x: &'a [f64],
-    lower: &'a [f64],
-    upper: &'a [f64],
+pub(crate) struct Point<'a> {
+    pub(crate) x: &'a [f64],
+    pub(crate) lower: &'a [f64],
+    pub(crate) upper: &'a [f64],
 }
 
 /// Variable bounds by column: entries `ptr[y]..ptr[y + 1]` (kind 0 for an
 /// upper bound `y <= d + c·z`, 1 for a lower one).
 #[derive(Clone, Copy)]
-struct Vb<'a> {
-    ptr: Ix<'a>,
-    kind: Ix<'a>,
-    z: Ix<'a>,
-    c: &'a [f64],
-    d: &'a [f64],
+pub(crate) struct Vb<'a> {
+    pub(crate) ptr: Ix<'a>,
+    pub(crate) kind: Ix<'a>,
+    pub(crate) z: Ix<'a>,
+    pub(crate) c: &'a [f64],
+    pub(crate) d: &'a [f64],
 }
 
 #[inline(always)]
@@ -82,7 +82,7 @@ fn gather<T: Copy>(v: &[T], at: &[usize]) -> Vec<T> {
 }
 
 /// `jaddle_mip._clean_cut`.
-fn clean_cut(idx: &[i64], coef: &[f64], rhs: f64, pt: Point, cut_tiny: f64) -> Option<Cut> {
+pub(crate) fn clean_cut(idx: &[i64], coef: &[f64], rhs: f64, pt: Point, cut_tiny: f64) -> Option<Cut> {
     let mut ix = Vec::with_capacity(idx.len());
     let mut co = Vec::with_capacity(idx.len());
     for k in 0..idx.len() {
@@ -481,7 +481,7 @@ fn class_covers(w: &[f64], z: &[f64], threshold: f64, covers: &mut Vec<Vec<usize
 
 /// `jaddle_mip.cover_cuts`: the cuts, most violated first.
 #[allow(clippy::too_many_arguments)]
-fn cover_cuts_k(idx: &[i64], a: &[f64], b: f64, pt: Point, is_binary: &[bool], max_covers: i64, tol: f64) -> Vec<Cut> {
+pub(crate) fn cover_cuts_k(idx: &[i64], a: &[f64], b: f64, pt: Point, is_binary: &[bool], max_covers: i64, tol: f64) -> Vec<Cut> {
     let mut cuts: Vec<Cut> = Vec::new();
     let Some(ks) = knapsack(idx, a, b, pt, is_binary, tol) else {
         return cuts;
@@ -700,9 +700,9 @@ fn cmir_search(idx: &[i64], a: &[f64], b: f64, pt: Point, is_int: &[bool], max_d
 
 /// Scratch over the columns, left as found: positions (all −1) and sums
 /// (all 0).
-struct Scratch {
-    pos: Vec<i64>,
-    acc: Vec<f64>,
+pub(crate) struct Scratch {
+    pub(crate) pos: Vec<i64>,
+    pub(crate) acc: Vec<f64>,
 }
 
 impl Scratch {
@@ -889,7 +889,7 @@ fn substituted_cmir(
 
 /// `jaddle_mip.cmir_cut`.
 #[allow(clippy::too_many_arguments)]
-fn cmir_cut(
+pub(crate) fn cmir_cut(
     idx: &[i64],
     a: &[f64],
     b: f64,
@@ -1119,16 +1119,16 @@ fn flow_cover_cut(idx: &[i64], a: &[f64], b: f64, pt: Point, is_int: &[bool], vb
 /// The matrix by rows and by columns, and the rows' data, that aggregation
 /// reads.
 #[derive(Clone, Copy)]
-struct Matrix<'a> {
-    a_ptr: Ix<'a>,
-    a_idx: Ix<'a>,
-    a_val: &'a [f64],
-    b_rows: &'a [f64],
-    is_eq: &'a [bool],
-    c_ptr: Ix<'a>,
-    c_row: Ix<'a>,
-    c_val: &'a [f64],
-    relative: &'a [f64],
+pub(crate) struct Matrix<'a> {
+    pub(crate) a_ptr: Ix<'a>,
+    pub(crate) a_idx: Ix<'a>,
+    pub(crate) a_val: &'a [f64],
+    pub(crate) b_rows: &'a [f64],
+    pub(crate) is_eq: &'a [bool],
+    pub(crate) c_ptr: Ix<'a>,
+    pub(crate) c_row: Ix<'a>,
+    pub(crate) c_val: &'a [f64],
+    pub(crate) relative: &'a [f64],
 }
 
 /// `CutSeparator._cancel_order`: the positions worth cancelling, best
@@ -1282,25 +1282,25 @@ fn aggregation_path(
 }
 
 /// A round's settings.
-struct Settings {
-    max_aggregation: i64,
-    aggregate_integers: bool,
-    flow_covers: bool,
-    max_divisors: i64,
-    max_covers: i64,
-    knapsack_tol: f64,
-    cut_tiny: f64,
-    gub_covers: bool,
-    aggregation_width: i64,
-    cmir_per_row: i64,
+pub(crate) struct Settings {
+    pub(crate) max_aggregation: i64,
+    pub(crate) aggregate_integers: bool,
+    pub(crate) flow_covers: bool,
+    pub(crate) max_divisors: i64,
+    pub(crate) max_covers: i64,
+    pub(crate) knapsack_tol: f64,
+    pub(crate) cut_tiny: f64,
+    pub(crate) gub_covers: bool,
+    pub(crate) aggregation_width: i64,
+    pub(crate) cmir_per_row: i64,
 }
 
-struct Found {
-    family: Vec<i64>,
-    ptr: Vec<i64>,
-    idx: Vec<i64>,
-    coef: Vec<f64>,
-    rhs: Vec<f64>,
+pub(crate) struct Found {
+    pub(crate) family: Vec<i64>,
+    pub(crate) ptr: Vec<i64>,
+    pub(crate) idx: Vec<i64>,
+    pub(crate) coef: Vec<f64>,
+    pub(crate) rhs: Vec<f64>,
 }
 
 impl Found {
@@ -1317,7 +1317,7 @@ impl Found {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn separate_k(
+pub(crate) fn separate_k(
     rows: Ix,
     pt: Point,
     is_int: &[bool],
@@ -1607,7 +1607,7 @@ fn clean_cut_py<'py>(
 /// `jaddle_mip.postprocess_cut` on one cut (`coef` over the columns `idx`),
 /// in place: the strengthened right-hand side.
 #[allow(clippy::too_many_arguments)]
-fn postprocess_cut_k(
+pub(crate) fn postprocess_cut_k(
     idx: &[usize],
     coef: &mut [f64],
     mut rhs: f64,
@@ -1728,7 +1728,7 @@ fn postprocess_cuts<'py>(
 /// held and taken rows, accumulated into a dense buffer that only the rows
 /// it touched are reset in: no product matrix is formed.
 #[allow(clippy::too_many_arguments)]
-fn spread_out_k(
+pub(crate) fn spread_out_k(
     d_ptr: Ix, d_idx: Ix, d_val: &[f64], order: Ix, max_cuts: usize,
     h_ptr: Ix, h_idx: Ix, h_val: &[f64], n: usize, max_parallelism: f64,
 ) -> Vec<i64> {
@@ -1810,7 +1810,7 @@ fn spread_out<'py>(
 /// `jaddle_mip.zero_half_cuts` in Rust (flat packed GF(2) elimination,
 /// `trailing_zeros()` cost accumulation, sparse row sums, `clean_cut`).
 #[allow(clippy::too_many_arguments)]
-fn zero_half_cuts_k(
+pub(crate) fn zero_half_cuts_k(
     ptr: Ix,
     idx: Ix,
     val: &[f64],
@@ -2132,7 +2132,7 @@ fn mod_inv(a: u8, p: u8) -> u8 {
 /// and flooring produces a provably valid cut. After elimination, every
 /// nonzero scalar `α ∈ 1..k` is tested to maximize violation.
 #[allow(clippy::too_many_arguments)]
-fn mod_k_cuts_k(
+pub(crate) fn mod_k_cuts_k(
     ptr: Ix,
     idx: Ix,
     val: &[f64],

@@ -6,10 +6,11 @@
 
 - `engine="native"` in `jm.solve` (off by default): the whole search in one
   Rust call, with no JAX, PDHG or HiGHS in it. So far it has the native
-  presolve, the root LP and the lean tree on `lean_threads` threads; it has no
-  cuts, conflict learning or heuristics yet, and refuses settings it lacks.
-  pk1 runs about 80,000 nodes/s on 8 threads, where the lean tree runs about
-  22,000.
+  presolve, the root LP, the root's cut rounds (cliques, network rows and the
+  other families of `cut_round_lp="lean"`) and the lean tree on `lean_threads`
+  threads, with cuts at single nodes. It has no conflict learning or
+  heuristics yet, and refuses settings it lacks. Without cuts pk1 runs about
+  80,000 nodes/s on 8 threads, where the lean tree runs about 22,000.
 - `presolve="native"` in `jm.solve`: a presolve of our own, in Rust. It stops
   at a work limit (HiGHS's takes over 10 s on 5 of 63 benchmark models), its
   time counts in `result["seconds"]`, and new incumbents are checked on the

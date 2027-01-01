@@ -26,17 +26,17 @@ const MIN_VIOLATION: f64 = 1e-4;
 /// Rounding allowance on sums of demands and supplies.
 const SUM_SLACK: f64 = 1e-13;
 
-struct Network<'a> {
+pub(crate) struct Network<'a> {
     /// Nodes; `nodes` itself is the outside.
-    nodes: usize,
-    demand: &'a [f64],
-    tail: Vec<usize>,
+    pub(crate) nodes: usize,
+    pub(crate) demand: &'a [f64],
+    pub(crate) tail: &'a [usize],
     /// The arcs into each node.
-    into: Vec<Vec<usize>>,
-    switched: &'a [bool],
-    capacity: &'a [f64],
-    flow: &'a [f64],
-    open: &'a [f64],
+    pub(crate) into: &'a [Vec<usize>],
+    pub(crate) switched: &'a [bool],
+    pub(crate) capacity: &'a [f64],
+    pub(crate) flow: &'a [f64],
+    pub(crate) open: &'a [f64],
 }
 
 struct Edge {
@@ -200,12 +200,12 @@ impl FlowGraph {
 }
 
 #[derive(Default)]
-struct Cuts {
-    ptr: Vec<i64>,
-    arcs: Vec<i64>,
+pub(crate) struct Cuts {
+    pub(crate) ptr: Vec<i64>,
+    pub(crate) arcs: Vec<i64>,
     /// 0 where the arc's flow is in the cut, else its binary's coefficient.
-    coef: Vec<f64>,
-    rhs: Vec<f64>,
+    pub(crate) coef: Vec<f64>,
+    pub(crate) rhs: Vec<f64>,
 }
 
 struct Tester<'a, 'b> {
@@ -364,7 +364,7 @@ impl Tester<'_, '_> {
     }
 }
 
-fn find(net: &Network, grow: usize, deadline: Instant) -> Cuts {
+pub(crate) fn find(net: &Network, grow: usize, deadline: Instant) -> Cuts {
     let mut graph = FlowGraph::new(net);
     let mut tester = Tester {
         net,
@@ -476,7 +476,7 @@ fn separate<'py>(
                 into[head[a]].push(a);
             }
         }
-        let net = Network { nodes, demand, tail, into, switched, capacity, flow, open };
+        let net = Network { nodes, demand, tail: &tail, into: &into, switched, capacity, flow, open };
         let limit = Duration::from_secs_f64(seconds.clamp(0.0, 1e6));
         find(&net, grow, Instant::now() + limit)
     });
