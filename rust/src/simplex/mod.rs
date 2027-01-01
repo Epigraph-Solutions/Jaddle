@@ -1,6 +1,7 @@
 //! `jaddle._native.simplex`: hyper-sparse Dual Revised Simplex engine for
 //! Jaddle's MIP tree (`_ProbeLane`, `_exact_strong`, `_ExactLane`, `_lean_tree`).
 
+pub mod boxes;
 pub mod dual;
 pub mod lu;
 pub mod matrix;
@@ -11,7 +12,7 @@ pub mod tree;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use numpy::PyArray1;
+use numpy::{PyArray1, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -21,6 +22,18 @@ use crate::simplex::node_cuts::{CutPace, CutRows};
 use dual::{CompactBasis, SimplexSolver};
 use matrix::TreeLp;
 use plunge::{ConflictRows, PlungeChild, PlungeConfig, PropEngine};
+
+type PackedBox = (Vec<i32>, boxes::Bounds, boxes::Bounds);
+
+/// Bounds kept as `float32` or `float64` (`boxes::narrow`), as `f64`.
+fn widened(values: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+    if let Ok(a) = values.cast::<PyArray1<f32>>() {
+        if let Ok(v) = a.readonly().as_slice() {
+            return Ok(v.iter().map(|&x| x as f64).collect());
+        }
+    }
+    Ok(slice(&f64s(values)?).to_vec())
+}
 
 /// Immutable shared LP matrix (`Arc<TreeLp>`), safe to share across worker
 /// threads with zero matrix copies.
@@ -792,7 +805,7 @@ impl PySimplexSession {
         total_seconds, conflicts, conflict_cutoff, conflict_budget,
         node_pivots, strong_pivots, strong_share, strong_free,
         node_cuts=false, cut_pool=None, incumbent=None,
-        live_cutoff=None, batch_seconds=f64::INFINITY,
+        live_cutoff=None, batch_seconds=f64::INFINITY, changes=None, compact=false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn run_plunge<'py>(
@@ -857,7 +870,22 @@ impl PySimplexSession {
         incumbent: Option<&Bound<'py, PyAny>>,
         live_cutoff: Option<&PyLiveCutoff>,
         batch_seconds: f64,
+        changes: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+        compact: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
+        // `changes`: the node's box is `lower` and `upper` with these
+        // (`boxes::expand`). `compact`: the boxes of the siblings and the
+        // continuation come back as such changes against the root box, with
+        // `None` for the upper bounds.
+        let changes = changes
+            .map(|(idx, lo, up)| -> PyResult<_> {
+                let idx: Vec<usize> = match ixs(&idx)?.view() {
+                    Ix::I32(v) => v.iter().map(|&j| j as usize).collect(),
+                    Ix::I64(v) => v.iter().map(|&j| j as usize).collect(),
+                };
+                Ok((idx, widened(&lo)?, widened(&up)?))
+            })
+            .transpose()?;
         let live = live_cutoff.map(|l| Arc::clone(&l.inner));
         let conflict_rows = conflicts.map(|c| Arc::clone(&c.inner));
         let n = self.solver.lp.n;
@@ -906,8 +934,26 @@ impl PySimplexSession {
             (slice(&isd), slice(&isu), slice(&icd), slice(&icu));
         let b_clone = basis.map(|b| b.inner.clone());
 
+        if [up_s.len(), ii_s.len(), rlo_s.len(), rup_s.len(), lo_s.len()].iter().any(|&k| k != n)
+            || changes.as_ref().is_some_and(|(idx, lo, up)| {
+                lo.len() != idx.len() || up.len() != idx.len() || idx.iter().any(|&j| j >= n)
+            })
+        {
+            return Err(PyValueError::new_err("run_plunge dimension mismatch"));
+        }
+
         let (prop_seconds, prop_work) = (self.prop.seconds, self.prop.work);
-        let res = py.detach(|| {
+        let (mut res, sibling_boxes, next_box) = py.detach(|| {
+            let (mut lo_x, mut up_x) = (Vec::new(), Vec::new());
+            let (lo_s, up_s) = match &changes {
+                Some((idx, lo, up)) => {
+                    lo_x.extend_from_slice(lo_s);
+                    up_x.extend_from_slice(up_s);
+                    boxes::expand(idx, lo, up, ii_s, prop_tol, &mut lo_x, &mut up_x);
+                    (&lo_x[..], &up_x[..])
+                }
+                None => (lo_s, up_s),
+            };
             let cfg = PlungeConfig {
                 is_int: ii_s,
                 root_lower: rlo_s,
@@ -961,7 +1007,7 @@ impl PySimplexSession {
                 live: live.as_deref(),
                 batch_seconds,
             };
-            plunge::run_plunge(
+            let res = plunge::run_plunge(
                 &mut self.solver,
                 &mut self.prop,
                 &mut self.conflict_prop,
@@ -975,9 +1021,27 @@ impl PySimplexSession {
                 b_clone,
                 hot_start,
                 &cfg,
-            )
+            );
+            let pack = |c: &PlungeChild| boxes::compress(rlo_s, rup_s, &c.lower, &c.upper);
+            let (mut siblings, mut next) = (Vec::new(), None);
+            if compact {
+                siblings = res.siblings.iter().map(pack).collect();
+                next = res.continuation.as_ref().map(|(c, _)| pack(c));
+            }
+            (res, siblings, next)
         });
 
+        let pack_compact = |c: PlungeChild, held: PackedBox| -> PyResult<Py<PyAny>> {
+            let pb = c.basis.map(|b| Py::new(py, PyBasis { inner: b })).transpose()?;
+            let bounds = |b: boxes::Bounds| match b {
+                boxes::Bounds::Narrow(v) => out(py, v).into_any(),
+                boxes::Bounds::Wide(v) => out(py, v).into_any(),
+            };
+            let changes = (out(py, held.0), bounds(held.1), bounds(held.2));
+            let tup =
+                (changes, py.None(), c.bound, c.proven, c.estimate, c.depth, c.branch, pb);
+            Ok(tup.into_pyobject(py)?.into_any().unbind())
+        };
         let pack_child = |c: PlungeChild| -> PyResult<Py<PyAny>> {
             let pb = match c.basis {
                 Some(b) => Some(Py::new(py, PyBasis { inner: b })?),
@@ -1030,12 +1094,23 @@ impl PySimplexSession {
         }
         d.set_item("incumbent_node", res.incumbent_node.map(pack_child).transpose()?)?;
         let mut py_sibs = Vec::with_capacity(res.siblings.len());
+        if compact {
+            for (s, held) in res.siblings.drain(..).zip(sibling_boxes) {
+                py_sibs.push(pack_compact(s, held)?);
+            }
+        }
         for s in res.siblings {
             py_sibs.push(pack_child(s)?);
         }
         d.set_item("siblings", py_sibs)?;
         match res.continuation {
-            Some((c, hot)) => d.set_item("continuation", (pack_child(c)?, hot))?,
+            Some((c, hot)) => {
+                let child = match next_box {
+                    Some(held) => pack_compact(c, held)?,
+                    None => pack_child(c)?,
+                };
+                d.set_item("continuation", (child, hot))?
+            }
             None => d.set_item("continuation", py.None())?,
         }
         match res.fallback {

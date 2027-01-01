@@ -74,6 +74,11 @@
 - The lean tree's native plunges see a new incumbent's cutoff at their next node,
   not at their next call, and with several threads they return after 0.05 s, so
   that on models with slow LPs the other threads get their siblings sooner.
+- The lean tree expands and compresses its nodes' boxes in Rust, outside the
+  GIL and its lock, and at most 16 no-good jobs wait for their thread. With 8
+  threads and no feed, pk1 runs about 22,000 nodes a second (11,500 before) and
+  mas76 24,000 (16,000), and a time limit is kept: on pk1 the tree used to end
+  with a wait for over 1,000 such jobs, 6.7 s.
 - The lean feed takes its tree's bound four times a second at most, not at
   every tick: it scans all the open nodes under the tree's lock.
 - `presolve="auto"`, the default, is now `"native"`, also with the incumbent, cut

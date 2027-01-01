@@ -5433,6 +5433,13 @@ def postprocess_cuts(cuts, lower, upper, integrality):
     ]
 
 
+# The no-good jobs that may wait for their thread; a box found while there are
+# as many is not learnt from. The lean tree finds them faster than the filter,
+# which is Python, works: on pk1 1,238 were left when the time was up, and
+# waiting for them took ``solve`` 6.7 s past it.
+_NOGOOD_BACKLOG = 16
+
+
 def _nogood_job(prop, incremental, root_lower, root_upper, lower, upper, fixed):
     """``_BranchAndBound.learn_nogood``'s deletion filter (on its thread):
     the binary fixings ``fixed`` of the box ``lower``/``upper``, cut down
@@ -15986,7 +15993,7 @@ class _BranchAndBound:
         self._nogood_thread = None  # no-good deletion filters (``learn_nogood``)
         self._nogood_jobs = []  # (future, lower, upper) not yet collected
         self.nogood_stats = {
-            "attempted": 0, "no_fixings": 0, "too_many": 0, "not_infeasible": 0,
+            "attempted": 0, "no_fixings": 0, "too_many": 0, "skipped": 0, "not_infeasible": 0,
             "found": 0, "kept": 0, "fixings_in": 0, "fixings_out": 0, "seconds": 0.0,
         }
         # The batch's first pass (``prelaunch_strong``), by member id: its
@@ -19042,6 +19049,9 @@ class _BranchAndBound:
             return
         if fixed.size > max_size:
             stats["too_many"] += 1
+            return
+        if len(self._nogood_jobs) >= _NOGOOD_BACKLOG:
+            stats["skipped"] += 1
             return
         prop = self.propagator
         incremental = self.incremental_propagation and self.incremental_base_ok(prop)
@@ -30810,12 +30820,6 @@ class _BranchAndBound:
                 stats["leaves"] += 1
                 self.close(node.bound, proven=node.proven)
                 return None
-            lower, upper = self.expand(node.changes)
-            if np.any(lower > upper):
-                stats["leaves"] += 1
-                floor = self.cutoff_bound()
-                self.close(max(node.bound, floor), proven=max(node.proven, floor))
-                return None
             batch_steps = min(plunge_left + 1, 24)
             if self.max_nodes is not None:
                 rem = max(1, self.max_nodes - self.nodes)
@@ -30900,9 +30904,12 @@ class _BranchAndBound:
 
         native_started = time.perf_counter()
         self.lean_in_native[id(session)] = native_started
+        # The box is expanded, and the children's compressed, outside the GIL
+        # (``expand``, ``compress``), against the root box of this moment. It
+        # only closes in, so a child's box still holds once it has.
         res = session.run_plunge(
-            lower,
-            upper,
+            root_lo,
+            root_up,
             float(node.bound),
             float(node.proven),
             int(node.depth),
@@ -30960,6 +30967,8 @@ class _BranchAndBound:
             incumbent=incumbent_x,
             live_cutoff=self.lean_cutoff,
             batch_seconds=_LEAN_BATCH_SECONDS if several else float("inf"),
+            changes=node.changes,
+            compact=True,
         )
         self.lean_in_native.pop(id(session), None)
         native_seconds = time.perf_counter() - native_started
@@ -31090,14 +31099,12 @@ class _BranchAndBound:
             # The batch started from the bound ``node`` had then: a claim that
             # raised it since (``raise_node``) holds for its children too.
             claimed, claimed_proven = node.bound, node.proven
-            for slo, sup, sbnd, sprov, sest, sdepth, sbranch, sbasis in raw_sibs:
+            for changes, _, sbnd, sprov, sest, sdepth, sbranch, sbasis in raw_sibs:
                 sbnd, sprov = max(sbnd, claimed), max(sprov, claimed_proven)
                 if sbnd >= cur_cutoff:
                     self.close(sbnd, True, sprov)
                     continue
-                child = _Node(
-                    sbnd, sdepth, self.compress(slo, sup), None, sbranch, proven=sprov
-                )
+                child = _Node(sbnd, sdepth, changes, None, sbranch, proven=sprov)
                 child.estimate = sest
                 if same_epoch and sbasis is not None:
                     child.lean_basis = sbasis
@@ -31106,14 +31113,12 @@ class _BranchAndBound:
                 self.push(child)
 
             if cont is not None and fb is None:
-                (clo, cup, cbnd, cprov, cest, cdepth, cbranch, cbasis), chot = cont
+                (changes, _, cbnd, cprov, cest, cdepth, cbranch, cbasis), chot = cont
                 cbnd, cprov = max(cbnd, claimed), max(cprov, claimed_proven)
                 if cbnd >= cur_cutoff:
                     self.close(cbnd, True, cprov)
                     return None
-                cnode = _Node(
-                    cbnd, cdepth, self.compress(clo, cup), None, cbranch, proven=cprov
-                )
+                cnode = _Node(cbnd, cdepth, changes, None, cbranch, proven=cprov)
                 cnode.estimate = cest
                 if same_epoch and cbasis is not None:
                     cnode.lean_basis = cbasis

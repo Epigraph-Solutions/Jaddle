@@ -1,9 +1,11 @@
 """``root_lp="lean"`` and ``cut_round_lp="lean"``: the native simplex at the
 root gives the optima HiGHS does."""
 
+import threading
 import time
 import types
 
+import numpy as np
 import pytest
 
 from jaddle import jaddle_mip as jm
@@ -222,3 +224,80 @@ def test_parking_lean_trees_keep_the_optimum(make, monkeypatch):
         park_tree=True, park_tree_seconds=0.0, verbose=False, max_seconds=60,
     )
     assert_solved(result, mip, reference(mip))
+
+
+def _tree_alone(**options):
+    """``solve`` options that leave a model to one lean thread."""
+    return dict(
+        device="cpu", lean_threads=1, verbose=False, presolve=False, mip_rel_gap=0.0,
+        max_seconds=60, cuts=False, lean_cuts=False, parallel_heuristics=False, feed_highs=False,
+        proximity_seconds=0, local_branching_seconds=0, crossover_seconds=0,
+        **{**LEAN_ONLY, **options},
+    )
+
+
+def test_native_boxes_match_expand_and_compress(monkeypatch):
+    """A plunge told of a node's changes expands them as ``expand`` does, and
+    its ``compact`` children's are those ``compress`` gives."""
+    native = jm._native_simplex()
+    real, checked = native.SimplexSession, []
+
+    class Session:
+        def __init__(self, lp):
+            self.lp, self.inner = lp, real(lp)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def run_plunge(self, *args, **kwargs):
+            basis, hot = args[6:8]
+            if basis is not None and not hot and len(checked) < 20:
+                root = (np.array(args[0]), np.array(args[1]))
+                search = types.SimpleNamespace(
+                    root_lower=root[0], root_upper=root[1], is_int=args[8], feas_tol=args[31]
+                )
+                box = jm._BranchAndBound.expand(search, kwargs["changes"])
+                plain = real(self.lp).run_plunge(
+                    *box, *args[2:], **dict(kwargs, changes=None, compact=False)
+                )
+                small = real(self.lp).run_plunge(*args, **kwargs)
+                assert small["nodes"] == plain["nodes"]
+                assert len(small["siblings"]) == len(plain["siblings"])
+                for ours, theirs in zip(small["siblings"], plain["siblings"]):
+                    want = jm._BranchAndBound.compress(search, theirs[0], theirs[1])
+                    for a, b in zip(ours[0], want):
+                        assert a.dtype == b.dtype and np.array_equal(a, b)
+                    assert ours[2:6] == theirs[2:6]
+                    checked.append(len(want[0]))
+            return self.inner.run_plunge(*args, **kwargs)
+
+    monkeypatch.setattr(native, "SimplexSession", Session)
+    mip = _knapsack_mip(1, n=34, m=4)
+    result = jm.solve(mip, **_tree_alone())
+    assert_solved(result, mip, reference(mip))
+    assert len(checked) >= 20 and max(checked) > 1
+
+
+def test_the_nogood_backlog_is_short(monkeypatch):
+    """No-good jobs found faster than their thread filters them are skipped,
+    so the tree does not end on a wait for hundreds of them."""
+    mip = _knapsack_mip(0)
+    search = jm._BranchAndBound(mip, **{**jm_settings(), "tree": "lean"})
+    search.root_lower, search.root_upper = mip.lower.copy(), mip.upper.copy()
+    gate, real = threading.Event(), jm._nogood_job
+
+    def held(*args):
+        gate.wait(30)
+        return real(*args)
+
+    monkeypatch.setattr(jm, "_nogood_job", held)
+    upper = mip.upper.copy()
+    upper[:3] = 0.0
+    for _ in range(jm._NOGOOD_BACKLOG + 5):
+        search.learn_nogood(mip.lower, upper)
+    assert len(search._nogood_jobs) == jm._NOGOOD_BACKLOG
+    assert search.nogood_stats["skipped"] == 5
+    gate.set()
+    search.collect_nogoods(wait=True)
+    assert not search._nogood_jobs
+    search._nogood_thread.shutdown()

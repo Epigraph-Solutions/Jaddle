@@ -745,6 +745,7 @@ pub fn run_plunge(
 ) -> PlungeOutput {
     let started = Instant::now();
     let mut cfg = *cfg;
+    let empty = init_lower.iter().zip(init_upper).any(|(l, u)| l > u);
     // The LP a queued basis was made for: the shared one and its own cuts,
     // without those that went slack once they are half of them.
     let init_basis = init_basis.map(|basis| {
@@ -812,6 +813,17 @@ pub fn run_plunge(
         cut_points: Vec::new(),
         gmi_cuts: Vec::new(),
     };
+
+    // The root box has closed in on the node since it was queued.
+    if empty {
+        out.leaves += 1;
+        out.closed_leaves.push((
+            init_bound.max(cfg.cutoff_bound),
+            true,
+            init_proven.max(cfg.cutoff_bound),
+        ));
+        return out;
+    }
 
     // Local mutable copies of pseudocosts so observations made during this
     // plunge immediately improve variable selection on deeper steps.
