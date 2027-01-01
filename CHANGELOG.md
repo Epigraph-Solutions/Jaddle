@@ -56,6 +56,9 @@
   tree's lock, over its threads) and `incumbent_seconds`, and the log has lines
   for what runs before the root LP: presolve and setup, propagation, symmetry,
   probing and dicut rows, each where it takes 0.05 s or more.
+- `park_tree=True` with `tree="lean"` and `feed_lean=True` also parks the lean
+  feed's tree while the main tree's bound leads it by a wide margin, and gives
+  the feed more threads when it is the one that leads.
 - `benchmark_mip.py --lean-cuts {off,on,node}`.
 - `benchmark_mip.py --tree {auto,jaddle,lean}`. Its lean runs no longer force
   one thread.

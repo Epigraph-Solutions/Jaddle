@@ -343,9 +343,18 @@ def test_basis_compacted_handles_basic_and_nonbasic_drops():
 
 
 @pytest.mark.parametrize("tree_cut_async", [True, False])
-def test_lean_cuts_compaction_and_async(tree_cut_async):
+def test_lean_cuts_compaction_and_async(tree_cut_async, monkeypatch):
     # Generalised assignment with tight tree_cut_rows=10 so aging + compaction
     # recycles stale cuts cleanly while solving to the proven optimum.
+    plunge = jm._BranchAndBound._lean_plunge_batch
+
+    def slow_plunge(self, *args, **kwargs):
+        # The rounds run beside the tree, every 0.05 s without their own
+        # thread: at full speed it could end before them.
+        time.sleep(0.03)
+        return plunge(self, *args, **kwargs)
+
+    monkeypatch.setattr(jm._BranchAndBound, "_lean_plunge_batch", slow_plunge)
     mip = generalised_assignment()
     ref = reference(mip)
     res = solve(
@@ -2183,8 +2192,12 @@ def test_lean_thread_target_counts_running_plunges():
     search.lean_in_native = {1: time.perf_counter() - 1.95}
     assert target(search, 2.0) > 1
     # A lean feed's threads are not there to grow into.
-    search.lean_feed = types.SimpleNamespace(threads=os.cpu_count(), done=lambda: False)
+    search.lean_feed = types.SimpleNamespace(
+        threads=os.cpu_count(), done=lambda: False, parked=False
+    )
     assert target(search, 2.0) == 1
+    search.lean_feed.parked = True  # its threads wait (``park_tree``)
+    assert target(search, 2.0) > 1
 
 
 # %% ``tree="auto"``: the lean and device trees race from the same root

@@ -9117,6 +9117,9 @@ _PARK_GAP_SHARE = 0.5
 # How often the parked state is checked (the frontier bound walks the open
 # nodes), and how long a parked loop waits between its polls.
 _PARK_CHECK_SECONDS = 1.0
+# A lean feed parked behind the lean tree goes on once the tree's bound has
+# stood still this long.
+_PARK_STALL_SECONDS = 10.0
 _PARK_WAIT_SECONDS = 0.2
 
 
@@ -10031,6 +10034,7 @@ class _LeanFeed:
         self.lean_stats = {}
         self.search = None
         self.thread = None
+        self.parked = False  # ``park``
         self.scan_due = 0.0  # when ``_on_tick`` next takes the tree's bound
 
     def offer(self, x, value):
@@ -10485,6 +10489,17 @@ class _LeanFeed:
             target=run, name="jaddle-lean-feed", daemon=True
         )
         self.thread.start()
+
+    def park(self, parked):
+        """Stop its tree from taking nodes, or let it go on; the rest (its
+        lanes, incumbents both ways) runs on."""
+        self.parked = bool(parked)
+        self.search.jaddle_lb_live = not self.parked
+
+    def grow_to(self, threads):
+        """Run its tree on at least ``threads`` threads."""
+        if threads > self.threads:
+            self.threads = self.search.lean_grow_to = int(threads)
 
     def done(self):
         return self.thread is not None and not self.thread.is_alive()
@@ -14735,6 +14750,12 @@ class _BranchAndBound:
         if not float(park_tree_seconds) >= 0:
             raise ValueError(f"park_tree_seconds must be at least 0, not {park_tree_seconds!r}")
         self.park_tree = bool(park_tree)
+        # ``park_lean_feed``: its last check, since when the feed has trailed,
+        # and the best bound of this tree and when it was reached.
+        self.feed_park_checked = 0.0
+        self.feed_behind_since = None
+        self.feed_park_bound, self.feed_park_risen = -np.inf, 0.0
+        self.lean_grow_to = 0  # threads asked of a running ``_lean_tree``
         self.park_tree_seconds = float(park_tree_seconds)
         self.parked = False
         self.parked_at = 0.0
@@ -17200,6 +17221,56 @@ class _BranchAndBound:
                 f"{now - self.park_behind_since:.0f}s",
             )
         return self.parked
+
+    def park_lean_feed(self):
+        """The other way round from ``tree_parked``, for ``tree="lean"`` with
+        ``feed_lean``, two trees that search the same box under one GIL: with
+        ``park_tree``, the feed's tree takes no new nodes once this one's
+        bound has led it by the same margin for ``park_tree_seconds``. It goes
+        on when the lead shrinks, this tree parks, or this tree's bound has
+        stood still for as long (at least ``_PARK_STALL_SECONDS``).
+
+        When this tree is the one parked, and the feed holds the bound, the
+        feed gets threads in its place."""
+        feed = self.lean_feed
+        other = None if feed is None or feed.done() else feed.search
+        if other is None or self.race is not None:
+            return
+        now = time.time()
+        if now - self.feed_park_checked < _PARK_CHECK_SECONDS:
+            return
+        self.feed_park_checked = now
+        if self.parked and self.jaddle_lb_live and self.floor_holder() is feed:
+            feed.grow_to(max(1, min(_LEAN_MAX_THREADS, (os.cpu_count() or 2) // 2)))
+        bound = self.frontier_bound()
+        if bound > self.feed_park_bound:
+            self.feed_park_bound, self.feed_park_risen = bound, now
+        behind = False
+        if self.park_tree and not self.parked and self.incumbent is not None:
+            gap = self.cutoff() - bound
+            behind = gap > 0 and bound - feed.bound() > _PARK_GAP_SHARE * gap
+        stalled = now - self.feed_park_risen > max(_PARK_STALL_SECONDS, self.park_tree_seconds)
+        if not behind or stalled:
+            self.feed_behind_since = None
+            if feed.parked:
+                self.set_feed_parked(False, "this tree's bound stands still" if stalled
+                                     else "it no longer trails, or this tree parked")
+            return
+        if self.feed_behind_since is None:
+            self.feed_behind_since = now
+        if not feed.parked and now - self.feed_behind_since >= self.park_tree_seconds:
+            self.set_feed_parked(
+                True,
+                f"its bound {self.model_value(feed.bound()):.10g} trails the tree's "
+                f"{self.model_value(bound):.10g}",
+            )
+
+    def set_feed_parked(self, parked, reason):
+        self.lean_feed.park(parked)
+        kind = "park feed" if parked else "unpark feed"
+        self.park_events.append((time.time() - self.start, kind, reason))
+        if self.verbose:
+            print(f"Lean feed {'parked' if parked else 'unparked'}: {reason}", flush=True)
 
     def set_parked(self, parked, reason):
         now = time.time()
@@ -28955,7 +29026,7 @@ class _BranchAndBound:
         if self.outside_feed:
             self.start_highs_feed()
         elif self.park_tree and self.verbose and self.settings_queue is None:
-            print("park_tree needs feed_highs or feed_scip: the tree will not park")
+            print("park_tree needs feed_highs, feed_scip or feed_lean: the tree will not park")
         if self.gpu_jump:
             self.start_gpu_jump()
         self.root_phase("presolve, search setup and feeds", 0.05)
@@ -30000,7 +30071,7 @@ class _BranchAndBound:
         parallel += sum(now - since for since in list(self.lean_in_native.values()))
         python = max(seconds - parallel, 1e-9)
         cpus, feed = os.cpu_count() or 2, self.lean_feed
-        taken = 0 if feed is None or feed.done() else feed.threads
+        taken = 0 if feed is None or feed.done() or feed.parked else feed.threads
         cap = max(1, min(_LEAN_MAX_THREADS, cpus // 2, cpus - taken))
         return int(min(cap, max(1, round(0.5 + parallel / python))))
 
@@ -30365,7 +30436,10 @@ class _BranchAndBound:
                     self.collect_submip()
                     self.feed_submip()
                     self.tree_parked()  # the workers' ``take`` reads ``parked``
+                    self.park_lean_feed()
                     now = time.time()
+                    if self.lean_grow_to > len(pool) and not self.parked:
+                        grow(self.lean_grow_to)
                     # Nodes can take seconds each (rococoB10-011000: 38 in
                     # 20 s), so time alone sizes the pool too.
                     if auto and len(pool) < _LEAN_MAX_THREADS and (
@@ -33584,7 +33658,10 @@ def solve(
     tree ran 1.1 nodes/s with its own bound 24,161 below HiGHS's, and its
     host evaluation took a core and its open nodes grew the RSS from 6 to
     16.5 GB. The result's ``"tree_parked"`` has the seconds parked and the
-    events ``(seconds, "park" or "unpark", reason)``.
+    events ``(seconds, "park" or "unpark", reason)``. With ``tree="lean"`` and
+    ``feed_lean`` it works both ways: the lean feed's tree parks while this
+    tree's bound leads it by that margin (``"park feed"``, ``"unpark feed"``),
+    and a feed that leads the parked tree gets more threads.
 
     ``disable_jaddle_lb=True`` (with ``feed_highs``) leaves the bound and
     the proof to HiGHS: no root LP, cut rounds or tree. The root box is still

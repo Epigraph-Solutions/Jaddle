@@ -2,12 +2,13 @@
 root gives the optima HiGHS does."""
 
 import time
+import types
 
 import pytest
 
 from jaddle import jaddle_mip as jm
-from test_mip import assert_solved, reference
-from test_simplex import facility_location, generalised_assignment
+from test_mip import assert_solved, jm_settings, reference
+from test_simplex import LEAN_ONLY, _knapsack_mip, facility_location, generalised_assignment
 
 pytest.importorskip("jaddle._native")
 
@@ -150,11 +151,14 @@ def test_a_plunge_under_way_sees_a_lower_cutoff(monkeypatch):
             return self.inner.run_plunge(*args, **kwargs)
 
     monkeypatch.setattr(native, "SimplexSession", Session)
-    mip = generalised_assignment()
+    mip = _knapsack_mip(0, n=34, m=4)
+    # Nothing but the tree: the rest could solve it before a plunge.
     result = jm.solve(
-        mip, device="cpu", tree="lean", lean_threads=1, verbose=False, cuts=False,
-        feasibility_jump=False, rens_seconds=0, rins_seconds=0, max_seconds=60,
+        mip, device="cpu", lean_threads=1, verbose=False, presolve=False, mip_rel_gap=0.0,
+        max_seconds=60, cuts=False, lean_cuts=False, parallel_heuristics=False, feed_highs=False,
+        proximity_seconds=0, local_branching_seconds=0, crossover_seconds=0, **LEAN_ONLY,
     )
+    assert result["lean_tree"]["plunges"] > 0
     assert_solved(result, mip, reference(mip))
     assert seen and seen[0]["lps"] == 0 and len(seen[0]["closed_leaves"]) == 1
 
@@ -166,5 +170,55 @@ def test_short_batches_keep_the_optimum(make, monkeypatch):
     mip = make()
     result = jm.solve(
         mip, device="cpu", tree="lean", lean_threads=2, verbose=False, cuts=False, max_seconds=60
+    )
+    assert_solved(result, mip, reference(mip))
+
+
+def test_the_trailing_lean_tree_parks():
+    """``park_tree`` with two lean trees: the feed parks while this tree leads,
+    goes on when it catches up or this tree stalls, and grows when it leads."""
+    mip = generalised_assignment()
+    search = jm._BranchAndBound(
+        mip, **{**jm_settings(), "tree": "lean", "park_tree": True, "park_tree_seconds": 0.0}
+    )
+    held = {"bound": -100.0, "own": -50.0}
+    feed = jm._LeanFeed(mip, 1e-6, 1e-6, False, options={"threads": 1})
+    feed.search = types.SimpleNamespace(jaddle_lb_live=True, lean_grow_to=0)
+    feed.bound = lambda: held["bound"]
+    search.lean_feed = feed
+    search.incumbent = (0.0, None)
+    search.frontier_bound = lambda: held["own"]
+    search.cutoff = lambda: 0.0
+    search.floor_holder = lambda: feed
+
+    def step():
+        search.feed_park_checked = 0.0
+        search.park_lean_feed()
+        assert feed.search.jaddle_lb_live is not feed.parked
+        return feed.parked
+
+    assert step()
+    held["bound"] = -60.0
+    assert not step()
+    held["bound"] = -100.0
+    assert step()
+    search.feed_park_risen -= 1000.0  # no progress for long
+    assert not step()
+    held["own"] = -40.0
+    assert step()
+    search.parked = True
+    assert not step()
+    assert feed.search.lean_grow_to == feed.threads > 1
+    search.parked, search.park_tree = False, False
+    assert not step()
+
+
+@pytest.mark.parametrize("make", [generalised_assignment, facility_location])
+def test_parking_lean_trees_keep_the_optimum(make, monkeypatch):
+    monkeypatch.setattr(jm, "_PARK_CHECK_SECONDS", 0.0)
+    mip = make()
+    result = jm.solve(
+        mip, device="cpu", tree="lean", feed_lean=True, feed_lean_threads=1, lean_threads=1,
+        park_tree=True, park_tree_seconds=0.0, verbose=False, max_seconds=60,
     )
     assert_solved(result, mip, reference(mip))
