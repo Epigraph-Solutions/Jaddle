@@ -18,11 +18,12 @@ mod common;
 mod dicut;
 mod jump;
 mod local_search;
-mod presolve;
+pub mod presolve;
 mod probe;
 mod propagate;
 mod separate;
 mod simplex;
+pub mod solver;
 
 #[cfg(feature = "python")]
 #[pymodule]
@@ -39,6 +40,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("propagate", propagate::init),
         ("separate", separate::init),
         ("simplex", simplex::init),
+        ("solver", solver::init),
     ] {
         let sub = PyModule::new(py, name)?;
         init(&sub)?;

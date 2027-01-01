@@ -33,6 +33,7 @@ import bisect
 import collections
 import functools
 import heapq
+import inspect
 import itertools
 import math
 import os
@@ -32169,6 +32170,7 @@ def solve(
     conflict_pool_size=5000,
     conflict_max_nnz=None,
     presolve="auto",
+    engine="python",
     highs_options=None,
     lp_options=None,
     node_lp_options=None,
@@ -33702,6 +33704,14 @@ def solve(
     before and after, the reductions by rule and ``"points_refused"``, the
     points that failed that check; if the search ends after one did,
     ``result["presolve"]`` is ``"failed"`` and the model was solved as given.
+    ``engine="native"`` runs the whole search in Rust (``rust/src/solver``,
+    ``jaddle.native_mip``) in place of the one described here: presolve, root
+    LP and a lean tree on ``lean_threads`` threads, all in one call. It has
+    the settings ``native_mip.SETTINGS`` names; any other that is not at its
+    default is refused. Its result holds ``"x"``, ``"objective"``,
+    ``"bound"``, ``"gap"``, ``"status"`` (``"unresolved"``: the tree ended
+    but for ``"unresolved_nodes"`` whose LPs failed), ``"nodes"``,
+    ``"history"`` and the LP counts.
     ``incumbent_queue``, ``incumbent_callback``, ``cut_queue`` and
     ``node_queue`` stay in the model's own columns: points, cuts and boxes
     are mapped. A cut that treats columns presolve has merged differently is
@@ -33991,6 +34001,8 @@ def solve(
       (``"gomory"``, ``"cover"``, ``"mir"``, ``"flowcover"``); ``"root_bound_before_cuts"``: the root bound
       before them (``None`` when no cut round ran).
     """
+    if engine != "python":
+        return _solve_native_engine(dict(locals()))
     start = time.time()
     deadline = None if max_seconds is None else start + max_seconds
     if memory_limit is not None:
@@ -34287,6 +34299,37 @@ def solve(
     return _solve_model(
         model, presolve, precision, highs_options, feasibility_tolerance, settings
     )
+
+
+def _solve_native_engine(given):
+    """``solve(engine="native")`` with ``solve``'s arguments ``given``."""
+    from jaddle import native_mip
+
+    engine = given.pop("engine")
+    if engine != "native":
+        raise ValueError(f"engine must be 'python' or 'native', not {engine!r}")
+    if not native_mip.available():
+        raise ImportError("engine='native' needs jaddle's native module")
+    defaults = inspect.signature(solve).parameters
+    other = sorted(
+        name for name, value in given.items()
+        if name != "model" and name not in native_mip.SETTINGS
+        and not (value is defaults[name].default or value == defaults[name].default)
+    )
+    if other:
+        raise ValueError(f"engine='native' does not have {', '.join(other)}")
+    model, highs_options = given["model"], given["highs_options"]
+    if _is_cvxpy_problem(model):
+        from jaddle.jaddle_cvxpy import to_mip
+
+        model = to_mip(model).mip
+    elif not isinstance(model, MIP):
+        model = from_highs(model, highs_options=highs_options)
+    settings = {
+        name: given[name] for name in native_mip.SETTINGS
+        if name in given and name != "highs_options"
+    }
+    return native_mip.solve(model, **settings)
 
 
 def _resolve_presolve(presolve, model, settings):

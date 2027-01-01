@@ -1,0 +1,810 @@
+//! The search's entry (`solve`), its shared state, and the root.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use super::model::{Problem, cleaned, is_feasible, objective};
+use super::queue::{Node, Queue};
+use super::tree::{self, History, RC_TOL, ROUNDOFF};
+use crate::bound::MAX_FIXED_BOUND;
+use crate::presolve::{Arrays, Presolved, presolve_model};
+use crate::simplex::dual::{CompactBasis, FailReason, SimplexSolver};
+use crate::simplex::matrix::TreeLp;
+use crate::simplex::plunge::{LiveCutoff, PropEngine, RowsView};
+use crate::simplex::tree::solve_cold;
+
+const INF: f64 = f64::INFINITY;
+/// A bound this close below the cutoff, relative, closes the gap.
+const GAP_ROUNDOFF: f64 = 1e-9;
+/// Presolve's entries read: per nonzero, and at least; and its seconds.
+const PRESOLVE_WORK: u64 = 400;
+const PRESOLVE_MIN_WORK: u64 = 20_000_000;
+const PRESOLVE_SECONDS: f64 = 20.0;
+/// Seconds for an LP over the continuous columns of a rounded point.
+const COMPLETE_SECONDS: f64 = 5.0;
+
+#[derive(Clone)]
+pub struct Options {
+    pub threads: usize,
+    /// Infinity for no limit.
+    pub seconds: f64,
+    pub max_nodes: usize,
+    pub rel_gap: f64,
+    pub abs_gap: f64,
+    pub int_tol: f64,
+    pub feas_tol: f64,
+    /// The rules of presolve (`presolve_model`), 0 for none.
+    pub presolve: u32,
+    pub verbose: bool,
+    /// A point to start from, in the given columns.
+    pub start: Option<Vec<f64>>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            threads: 1,
+            seconds: INF,
+            max_nodes: usize::MAX,
+            rel_gap: 1e-4,
+            abs_gap: 1e-6,
+            int_tol: 1e-5,
+            feas_tol: 1e-6,
+            presolve: (1 << 11) - 1,
+            verbose: false,
+            start: None,
+        }
+    }
+}
+
+/// What the search tells its caller while it runs.
+pub enum Event {
+    Line(String),
+    /// A better point, in the given columns.
+    Incumbent { x: Vec<f64>, objective: f64, bound: f64, nodes: usize, seconds: f64, source: char },
+}
+
+#[derive(Clone, Default)]
+pub struct Counters {
+    pub lps: usize,
+    pub pivots: usize,
+    pub lp_seconds: f64,
+    pub strong_lps: usize,
+    pub strong_pivots: usize,
+    pub infeasible: usize,
+    pub leaves: usize,
+    /// Node LPs that failed numerically.
+    pub failures: usize,
+}
+
+pub struct Outcome {
+    /// `"optimal"`, `"infeasible"`, `"unbounded_or_infeasible"`,
+    /// `"time_limit"`, `"node_limit"`, `"interrupted"` or `"unresolved"`: the
+    /// tree ended, but for nodes whose LPs failed.
+    pub status: &'static str,
+    pub x: Option<Vec<f64>>,
+    pub objective: f64,
+    /// The bound proved, and the one the search pruned on: the same unless a
+    /// bound rests on reduced costs dropped within the LP's tolerance.
+    pub bound: f64,
+    pub search_bound: f64,
+    pub nodes: usize,
+    pub open_nodes: usize,
+    pub unresolved: usize,
+    pub root_bound: f64,
+    pub counters: Counters,
+    /// Points that held on the presolved model and not on the given one.
+    pub refused: usize,
+    pub start_accepted: bool,
+    /// Rows, columns and entries of the presolved model, and its seconds.
+    pub presolved: (usize, usize, usize, f64),
+    /// Presolve's end: `"reduced"`, `"infeasible"`, `"empty"`, `"failed"` (the
+    /// model was solved as given after all) or `"none"`.
+    pub presolve: &'static str,
+    pub seconds: f64,
+}
+
+pub struct RootBox {
+    pub lower: Vec<f64>,
+    pub upper: Vec<f64>,
+}
+
+pub struct State {
+    pub queue: Queue,
+    /// The bound and the rigorous bound of each worker's node.
+    pub active: Vec<Option<(f64, f64)>>,
+    /// The lowest bound, and rigorous bound, a region was closed at.
+    pub closed: f64,
+    pub closed_proven: f64,
+    /// The value (without the offset) and point of the incumbent.
+    pub incumbent: Option<(f64, Vec<f64>)>,
+    /// The incumbent in the given columns.
+    pub lifted: Option<Vec<f64>>,
+    /// Regions whose bound reaches this hold nothing worth finding, and the
+    /// bound of one shown to hold nothing below it.
+    pub cutoff: f64,
+    pub cutoff_bound: f64,
+    /// A cutoff from elsewhere than this search's points.
+    initial_cutoff: f64,
+    pub root: Arc<RootBox>,
+    pub root_basis: Option<CompactBasis>,
+    /// Duals of a root LP, for reduced-cost fixing.
+    root_duals: Option<(Arc<TreeLp>, Vec<f64>)>,
+    pub lp: Arc<TreeLp>,
+    pub nodes: usize,
+    pub takes: usize,
+    pub counters: Counters,
+    pub unresolved: usize,
+    pub unresolved_bound: f64,
+    pub refused: usize,
+    pub root_bound: f64,
+    pub status: &'static str,
+    pub done: bool,
+    logged: Option<Instant>,
+}
+
+pub struct Search<'a> {
+    pub problem: &'a Problem,
+    given: &'a Given,
+    pub options: &'a Options,
+    /// The caller's: an interrupt.
+    pub stop: Arc<AtomicBool>,
+    /// The tree's own: it has ended, or is out of time.
+    pub halt: Arc<AtomicBool>,
+    pub crashed: AtomicBool,
+    started: Instant,
+    events: Option<&'a Sender<Event>>,
+    pub live: LiveCutoff,
+    pub history: Mutex<History>,
+    state: Mutex<State>,
+    pub wake: Condvar,
+}
+
+/// The model as given, and the way back to it.
+pub struct Given {
+    arrays: Arrays,
+    presolved: Option<Presolved>,
+    lp: OnceLock<Arc<TreeLp>>,
+}
+
+/// `x`'s integers rounded, and its continuous columns solved for over `lp`
+/// with them fixed.
+fn complete(
+    arrays: &Arrays,
+    lp: &Arc<TreeLp>,
+    x: &[f64],
+    seconds: f64,
+    stop: &Arc<AtomicBool>,
+) -> Option<Vec<f64>> {
+    let (mut lower, mut upper) = (arrays.lower.clone(), arrays.upper.clone());
+    for j in (0..x.len()).filter(|&j| arrays.integer[j]) {
+        let v = x[j].round();
+        if v < lower[j] || v > upper[j] {
+            return None;
+        }
+        (lower[j], upper[j]) = (v, v);
+    }
+    let mut solver = SimplexSolver::new(Arc::clone(lp));
+    solver.stop = Some(Arc::clone(stop));
+    let solved = solve_cold(
+        &mut solver, &lower, &upper, &arrays.integer, 1_000_000, seconds.min(COMPLETE_SECONDS),
+    );
+    let mut x = solved.x?;
+    for (j, v) in x.iter_mut().enumerate() {
+        *v = v.max(lower[j]).min(upper[j]);
+    }
+    Some(x)
+}
+
+/// `x` with its integers rounded, within the bounds.
+fn rounded(arrays: &Arrays, x: &[f64]) -> Vec<f64> {
+    x.iter()
+        .enumerate()
+        .map(|(j, &v)| {
+            let v = if arrays.integer[j] { v.round() } else { v };
+            v.max(arrays.lower[j]).min(arrays.upper[j])
+        })
+        .collect()
+}
+
+impl Given {
+    /// A point of the searched model in the given columns, if it holds there.
+    fn lift(&self, x: &[f64], tol: f64, seconds: f64, stop: &Arc<AtomicBool>) -> Option<Vec<f64>> {
+        let Some(presolved) = &self.presolved else { return Some(x.to_vec()) };
+        let full = rounded(&self.arrays, &presolved.postsolve(x));
+        if is_feasible(&self.arrays, &full, tol) {
+            return Some(full);
+        }
+        if self.arrays.integer.iter().all(|&int| int) {
+            return None;
+        }
+        // Postsolve can magnify what the point was off by.
+        let held = objective(&self.arrays, &full);
+        let lp = self.lp.get_or_init(|| Arc::new(super::model::standard_form(&self.arrays)));
+        let full = complete(&self.arrays, lp, &full, seconds, stop)?;
+        let value = objective(&self.arrays, &full);
+        (is_feasible(&self.arrays, &full, tol) && value <= held + 1e-6 * (1.0 + held.abs()))
+            .then_some(full)
+    }
+}
+
+/// Tightens the box by `c·x <= cutoff`, and adds the columns that moved to
+/// `moved`. Returns whether nothing is left. Unbounded columns get bounds from
+/// it, and duals with a tiny wrong-sign cost on one then prove a bound.
+fn objective_bounds(
+    c: &[f64],
+    cutoff: f64,
+    is_int: &[bool],
+    lower: &mut [f64],
+    upper: &mut [f64],
+    moved: &mut Vec<usize>,
+) -> bool {
+    let least = |j: usize, l: &[f64], u: &[f64]| if c[j] > 0.0 { c[j] * l[j] } else { c[j] * u[j] };
+    let (mut sum, mut free) = (0.0, 0);
+    for j in (0..c.len()).filter(|&j| c[j] != 0.0) {
+        let v = least(j, lower, upper);
+        if v.is_finite() { sum += v } else { free += 1 }
+    }
+    let side = cutoff + 1e-6 * (1.0 + cutoff.abs());
+    if free == 0 && sum > side {
+        return true;
+    }
+    if free > 1 {
+        return false;
+    }
+    for j in (0..c.len()).filter(|&j| c[j] != 0.0) {
+        let v = least(j, lower, upper);
+        let rest = match (free, v.is_finite()) {
+            (0, _) => sum - v,
+            (_, false) => sum,
+            _ => continue,
+        };
+        let at = (side - rest) / c[j];
+        if at.abs() >= MAX_FIXED_BOUND {
+            continue;
+        }
+        let whole = is_int[j];
+        if c[j] > 0.0 {
+            let at = if whole { (at + 1e-6).floor() } else { at };
+            if at < upper[j] - 1e-6 * (1.0 + at.abs()) {
+                upper[j] = at;
+                moved.push(j);
+            }
+        } else {
+            let at = if whole { (at - 1e-6).ceil() } else { at };
+            if at > lower[j] + 1e-6 * (1.0 + at.abs()) {
+                lower[j] = at;
+                moved.push(j);
+            }
+        }
+    }
+    false
+}
+
+impl State {
+    /// A region is done with at `bound`, of which `proven` is rigorous. It
+    /// may have lost points between the cutoff and the incumbent to
+    /// reduced-cost fixing, so it counts for no more than the cutoff.
+    pub fn close(&mut self, bound: f64, proven: f64) {
+        let bound = if self.incumbent.is_some() { bound.min(self.cutoff_bound) } else { bound };
+        self.closed = self.closed.min(bound);
+        self.closed_proven = self.closed_proven.min(proven.min(bound));
+    }
+
+    /// Depth first, for a first point.
+    pub fn diving(&self) -> bool {
+        self.incumbent.is_none() && self.initial_cutoff == INF
+    }
+
+    /// The bound of every region there is, capped by the incumbent.
+    pub fn bound(&self) -> f64 {
+        let active = self.active.iter().flatten().map(|a| a.0.max(a.1)).fold(INF, f64::min);
+        let bound = self.queue.bound().min(active).min(self.closed);
+        self.incumbent.as_ref().map_or(bound, |held| bound.min(held.0))
+    }
+
+    /// `bound` from rigorous bounds alone.
+    fn proven(&self) -> f64 {
+        let active = self.active.iter().flatten().map(|a| a.1).fold(INF, f64::min);
+        let bound = self.queue.proven().min(active).min(self.closed_proven);
+        self.incumbent.as_ref().map_or(bound, |held| bound.min(held.0))
+    }
+
+    pub fn gap_closed(&self, search: &Search) -> bool {
+        let Some((value, _)) = &self.incumbent else { return false };
+        let slack = GAP_ROUNDOFF * (1.0 + (value + search.problem.arrays.offset).abs());
+        self.bound() >= self.cutoff - slack
+    }
+
+    /// Reduced-cost fixing of the root box at the cutoff. Every region is
+    /// closed when nothing is left of it.
+    fn tighten_root(&mut self, search: &Search) {
+        let Some((lp, y)) = self.root_duals.clone() else { return };
+        if !self.cutoff.is_finite() {
+            return;
+        }
+        let (mut lower, mut upper) = (self.root.lower.clone(), self.root.upper.clone());
+        let is_int = &search.problem.arrays.integer;
+        let (mut r, mut moved) = (vec![0.0; lower.len()], Vec::new());
+        let (_, bound, rigorous) = lp.exact_bound_and_rc_fix(
+            &y, &mut lower, &mut upper, is_int, ROUNDOFF, RC_TOL, self.cutoff, &mut r, &mut moved,
+        );
+        let tol = search.options.feas_tol;
+        let empty = rigorous && bound >= self.cutoff
+            || objective_bounds(&lp.c, self.cutoff, is_int, &mut lower, &mut upper, &mut moved)
+            || !moved.is_empty()
+                && PropEngine::new(lp.m)
+                    .propagate_changed(&lp, is_int, &mut lower, &mut upper, &moved, tol);
+        if empty {
+            while let Some(node) = self.queue.take(super::queue::Order::Newest) {
+                let floor = node.bound.max(self.cutoff_bound);
+                self.close(floor, floor);
+            }
+        } else if !moved.is_empty() {
+            self.root = Arc::new(RootBox { lower, upper });
+        }
+    }
+}
+
+impl<'a> Search<'a> {
+    fn new(
+        problem: &'a Problem,
+        given: &'a Given,
+        options: &'a Options,
+        stop: &Arc<AtomicBool>,
+        started: Instant,
+        events: Option<&'a Sender<Event>>,
+    ) -> Self {
+        let a = &problem.arrays;
+        // No point costs more than this: an infeasible LP ends at it.
+        let top: f64 = (0..a.cost.len())
+            .filter(|&j| a.cost[j] != 0.0)
+            .map(|j| (a.cost[j] * a.lower[j]).max(a.cost[j] * a.upper[j]))
+            .sum();
+        let top = if top.is_finite() { top + 1e-6 * (1.0 + top.abs()) + 1e-9 } else { INF };
+        let live = LiveCutoff::default();
+        live.lower(top, top);
+        Search {
+            problem,
+            given,
+            options,
+            stop: Arc::clone(stop),
+            halt: Arc::new(AtomicBool::new(false)),
+            crashed: AtomicBool::new(false),
+            started,
+            events,
+            live,
+            history: Mutex::new(History::new(problem.n())),
+            state: Mutex::new(State {
+                queue: Queue::default(),
+                active: vec![None; options.threads],
+                closed: INF,
+                closed_proven: INF,
+                incumbent: None,
+                lifted: None,
+                cutoff: top,
+                cutoff_bound: top,
+                initial_cutoff: INF,
+                root: Arc::new(RootBox { lower: a.lower.clone(), upper: a.upper.clone() }),
+                root_basis: None,
+                root_duals: None,
+                lp: Arc::clone(&problem.lp),
+                nodes: 0,
+                takes: 0,
+                counters: Counters::default(),
+                unresolved: 0,
+                unresolved_bound: INF,
+                refused: 0,
+                root_bound: -INF,
+                status: "optimal",
+                done: false,
+                logged: None,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    pub fn seconds_left(&self) -> f64 {
+        (self.options.seconds - self.started.elapsed().as_secs_f64()).max(0.0)
+    }
+
+    pub fn out_of_time(&self) -> bool {
+        self.seconds_left() <= 0.0
+    }
+
+    /// Takes the cutoff that `value`, a point's, leaves.
+    fn lower_cutoff(&self, state: &mut State, value: f64) {
+        let offset = self.problem.arrays.offset;
+        let gap = self.options.abs_gap.max(self.options.rel_gap * (value + offset).abs());
+        // A better point is at least one step better.
+        let mut cutoff = (value - gap).min(value - 0.5 * self.problem.step);
+        cutoff = cutoff.min(state.cutoff);
+        state.cutoff = cutoff;
+        state.cutoff_bound = self.round_bound(cutoff);
+        self.live.lower(state.cutoff, state.cutoff_bound);
+    }
+
+    /// `bound` rounded up to a multiple of the objective's step, less a
+    /// little for its rounding error.
+    fn round_bound(&self, bound: f64) -> f64 {
+        let step = self.problem.step;
+        if step <= 0.0 || !bound.is_finite() {
+            return bound;
+        }
+        let q = bound / step;
+        let margin = 1e-6 + 1e-9 * q.abs();
+        if margin >= 1.0 { bound } else { step * (q - margin).ceil() }
+    }
+
+    /// Offers `x`, its integers rounded and, where that misses a row, its
+    /// continuous columns solved for again. Returns the value of the point
+    /// that holds, whether or not it beats the incumbent. Takes the lock.
+    pub fn offer(&self, x: &[f64], source: char) -> Option<f64> {
+        let a = &self.problem.arrays;
+        let tol = self.options.feas_tol;
+        let mut point = rounded(a, x);
+        if !is_feasible(a, &point, tol) {
+            if a.integer.iter().all(|&int| int) {
+                return None;
+            }
+            point = complete(a, &self.problem.lp, &point, self.seconds_left(), &self.stop)?;
+            if !is_feasible(a, &point, tol) {
+                return None;
+            }
+        }
+        let value = self.problem.value(&point);
+        let worse = |state: &State| {
+            state.incumbent.as_ref().is_some_and(|h| value >= h.0 - 1e-12 * (1.0 + h.0.abs()))
+        };
+        if worse(&self.lock()) {
+            return Some(value);
+        }
+        let lifted = self.given.lift(&point, tol, self.seconds_left().max(1.0), &self.stop);
+        let mut state = self.lock();
+        let Some(lifted) = lifted else {
+            state.refused += 1;
+            return None;
+        };
+        if worse(&state) {
+            return Some(value);
+        }
+        state.incumbent = Some((value, point));
+        state.lifted = Some(lifted.clone());
+        self.lower_cutoff(&mut state, value);
+        let cutoff = state.cutoff;
+        while let Some(node) = state.queue.take_pruned(cutoff) {
+            state.close(node.bound, node.proven);
+        }
+        state.tighten_root(self);
+        self.log(&mut state, source, true);
+        if let Some(events) = self.events {
+            let _ = events.send(Event::Incumbent {
+                objective: objective(&self.given.arrays, &lifted),
+                x: lifted,
+                bound: state.bound() + a.offset,
+                nodes: state.nodes,
+                seconds: self.started.elapsed().as_secs_f64(),
+                source,
+            });
+        }
+        drop(state);
+        self.wake.notify_all();
+        Some(value)
+    }
+
+    pub fn say(&self, line: String) {
+        if let (true, Some(events)) = (self.options.verbose, self.events) {
+            let _ = events.send(Event::Line(line));
+        }
+    }
+
+    /// A line of progress, once a second unless `force`.
+    pub fn log(&self, state: &mut State, source: char, force: bool) {
+        let due = state.logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+        if !self.options.verbose || !(due || force) {
+            return;
+        }
+        state.logged = Some(Instant::now());
+        let offset = self.problem.arrays.offset;
+        let bound = state.bound() + offset;
+        let (best, gap) = match &state.incumbent {
+            None => ("-".to_string(), "-".to_string()),
+            Some((value, _)) => {
+                let value = value + offset;
+                let gap = (value - bound).abs() / value.abs().max(1e-10);
+                (format!("{value:.10}"), format!("{:.2}%", 100.0 * gap))
+            }
+        };
+        self.say(format!(
+            " {source} {:>9} {:>9}  {bound:>18.8}  {best:>22}  {gap:>8}  {:>7.1}s",
+            state.nodes,
+            state.queue.len(),
+            self.started.elapsed().as_secs_f64(),
+        ));
+    }
+
+    /// The root: its box propagated and its LP solved. Returns whether there
+    /// is a tree to search.
+    fn root(&self) -> bool {
+        let a = &self.problem.arrays;
+        let lp = &self.problem.lp;
+        let (mut lower, mut upper) = (a.lower.clone(), a.upper.clone());
+        if lower.iter().zip(&upper).any(|(l, u)| l > u)
+            || PropEngine::new(lp.m).propagate_rows(
+                &RowsView::of_lp(lp), &a.integer, &mut lower, &mut upper, &[], true, 20,
+                self.options.feas_tol,
+            )
+        {
+            return false;
+        }
+        let mut node = Node::root();
+        let mut solved = None;
+        for seed in 0..3 {
+            let mut solver = SimplexSolver::new(Arc::clone(lp));
+            solver.stop = Some(Arc::clone(&self.stop));
+            solver.reseed(seed + 0x51A9);
+            let held = solve_cold(
+                &mut solver, &lower, &upper, &a.integer, 10_000_000, self.seconds_left(),
+            );
+            match held.status {
+                "infeasible" => return false,
+                "failed" => {
+                    if solver.stats.last_fail == Some(FailReason::Phase1DualInfeasible) {
+                        self.lock().status = "unbounded_or_infeasible";
+                        return false;
+                    }
+                }
+                _ => {
+                    solved = Some(held);
+                    break;
+                }
+            }
+        }
+        let mut state = self.lock();
+        state.root = Arc::new(RootBox { lower, upper });
+        if let Some(held) = solved.filter(|held| held.status == "optimal") {
+            let mut y = held.y_eq.unwrap_or_default();
+            y.extend(held.y_ineq.unwrap_or_default());
+            let (bound, rigorous) = lp.exact_side_bound(
+                &y, &state.root.lower, &state.root.upper, &a.integer, ROUNDOFF, RC_TOL,
+            );
+            node.bound = self.round_bound(bound);
+            node.proven = if rigorous { node.bound } else { -INF };
+            node.basis = held.basis;
+            state.root_basis = node.basis.clone();
+            state.root_bound = node.bound;
+            state.root_duals = Some((Arc::clone(lp), y));
+            state.counters.pivots += held.pivots;
+            state.counters.lps += 1;
+            state.tighten_root(self);
+            self.say(format!(
+                "Root LP: {:.8}, {} pivots, {:.1}s",
+                node.bound + a.offset,
+                held.pivots,
+                self.started.elapsed().as_secs_f64(),
+            ));
+        } else if self.out_of_time() {
+            state.status = "time_limit";
+        }
+        state.file(node);
+        true
+    }
+
+    /// Searches, and puts what it found into an `Outcome`.
+    fn run(&self) -> Outcome {
+        let tree = self.root();
+        if tree && !self.out_of_time() {
+            tree::run(self);
+        } else if tree {
+            self.lock().status = "time_limit";
+        }
+        let mut state = self.lock();
+        self.log(&mut state, ' ', true);
+        if self.stop.load(Ordering::Relaxed) && !state.done && state.status == "optimal" {
+            state.status = "interrupted";
+        }
+        if state.status == "optimal" && state.unresolved_bound < state.cutoff {
+            state.status = "unresolved";
+        }
+        if state.status == "optimal" && state.incumbent.is_none() {
+            state.status = "infeasible";
+        }
+        if self.crashed.load(Ordering::Relaxed) {
+            state.status = "error";
+        }
+        let offset = self.problem.arrays.offset;
+        let bound = if self.crashed.load(Ordering::Relaxed) { -INF } else { state.proven() };
+        Outcome {
+            status: state.status,
+            x: state.lifted.clone(),
+            objective: state.lifted.as_ref().map_or(INF, |x| objective(&self.given.arrays, x)),
+            bound: bound + offset,
+            search_bound: state.bound() + offset,
+            nodes: state.nodes,
+            open_nodes: state.queue.len(),
+            unresolved: state.unresolved,
+            root_bound: state.root_bound + offset,
+            counters: state.counters.clone(),
+            refused: state.refused,
+            start_accepted: false,
+            presolved: (0, 0, 0, 0.0),
+            presolve: "none",
+            seconds: self.started.elapsed().as_secs_f64(),
+        }
+    }
+}
+
+/// Solves `min cost·x + offset` over `given`. `stop`, once set, ends it as an
+/// interrupt does. An error says what is wrong with the arrays.
+pub fn solve(
+    given: Arrays,
+    options: &Options,
+    stop: &Arc<AtomicBool>,
+    events: Option<&Sender<Event>>,
+) -> Result<Outcome, &'static str> {
+    let started = Instant::now();
+    let given = cleaned(given);
+    let shape = (given.row_lower.len(), given.cost.len(), given.val.len(), 0.0);
+    // A start that holds on the given model, completed if need be.
+    let mut start = options.start.clone();
+    if let Some(x) = &start {
+        if x.len() != given.cost.len() {
+            return Err("the start has the wrong length");
+        }
+        let whole = (0..x.len()).all(|j| !given.integer[j] || (x[j] - x[j].round()).abs() <= 1e-4);
+        let mut point = rounded(&given, x);
+        if !whole {
+            start = None;
+        } else if !is_feasible(&given, &point, options.feas_tol) {
+            let lp = Arc::new(super::model::standard_form(&given));
+            start = complete(&given, &lp, &point, options.seconds, stop)
+                .filter(|x| is_feasible(&given, x, options.feas_tol));
+        } else {
+            start = Some(std::mem::take(&mut point));
+        }
+    }
+    let accepted = start.is_some();
+    let finish = |mut out: Outcome, presolve, presolved| {
+        (out.presolve, out.presolved) = (presolve, presolved);
+        out.start_accepted = accepted;
+        out.seconds = started.elapsed().as_secs_f64();
+        // The start stands where the search found nothing better.
+        if let Some(x) = &start {
+            let value = objective(&given, x);
+            if out.x.is_none() || value < out.objective {
+                out.x = Some(x.clone());
+                out.objective = value;
+                if out.status == "infeasible" {
+                    out.status = "optimal";
+                }
+                let gap = options.abs_gap.max(options.rel_gap * value.abs());
+                if out.status == "optimal" {
+                    out.bound = out.bound.min(value).max(value - gap);
+                }
+            }
+        }
+        out.bound = out.bound.min(out.objective);
+        out.search_bound = out.search_bound.min(out.objective).max(out.bound);
+        out
+    };
+    let search_given = |presolved: Option<Presolved>, arrays: Arrays, from: Option<&Vec<f64>>| {
+        let problem = Problem::new(arrays);
+        let held = Given { arrays: given.clone(), presolved, lp: OnceLock::new() };
+        let search = Search::new(&problem, &held, options, stop, started, events);
+        search.say(format!(
+            "MIP: {} variables ({} integer), {} rows, {} nonzeros, {} threads",
+            problem.n(),
+            problem.arrays.integer.iter().filter(|&&int| int).count(),
+            problem.arrays.row_lower.len(),
+            problem.arrays.val.len(),
+            options.threads,
+        ));
+        search.say(format!(
+            " {:>11} {:>9}  {:>18}  {:>22}  {:>8}  {:>8}",
+            "Nodes", "Open", "Bound", "Best", "Gap", "Time"
+        ));
+        if let Some(x) = from {
+            let crushed = match &held.presolved {
+                None => x.clone(),
+                Some(presolved) => presolved.crush(x),
+            };
+            if search.offer(&crushed, 'S').is_none() {
+                // Presolve left the point out: only better ones are searched.
+                let mut state = search.lock();
+                search.lower_cutoff(&mut state, objective(&given, x) - problem.arrays.offset);
+                state.initial_cutoff = state.cutoff;
+                state.refused = 0;
+            }
+        }
+        search.run()
+    };
+    if options.presolve == 0 || given.cost.is_empty() {
+        return Ok(finish(search_given(None, given.clone(), start.as_ref()), "none", shape));
+    }
+    let work = PRESOLVE_MIN_WORK.max(PRESOLVE_WORK * given.val.len() as u64);
+    let seconds = PRESOLVE_SECONDS.min(0.1 * options.seconds);
+    let presolved = presolve_model(&given, options.presolve, work, seconds)?;
+    let took = presolved.seconds;
+    if presolved.status == "infeasible" {
+        let empty = Outcome {
+            status: "infeasible",
+            x: None,
+            objective: INF,
+            bound: INF,
+            search_bound: INF,
+            nodes: 0,
+            open_nodes: 0,
+            unresolved: 0,
+            root_bound: INF,
+            counters: Counters::default(),
+            refused: 0,
+            start_accepted: false,
+            presolved: shape,
+            presolve: "infeasible",
+            seconds: 0.0,
+        };
+        return Ok(finish(empty, "infeasible", (0, 0, 0, took)));
+    }
+    let arrays = cleaned(presolved.arrays());
+    let held = (arrays.row_lower.len(), arrays.cost.len(), arrays.val.len(), took);
+    if let (true, Some(events)) = (options.verbose, events) {
+        let _ = events.send(Event::Line(format!(
+            "Presolve: {} rows, {} columns, {} nonzeros -> {}, {}, {} ({took:.2}s)",
+            shape.0, shape.1, shape.2, held.0, held.1, held.2
+        )));
+    }
+    let name = if arrays.cost.is_empty() { "empty" } else { "reduced" };
+    let out = search_given(Some(presolved), arrays, start.as_ref());
+    if out.refused > 0 && matches!(out.status, "optimal" | "infeasible") {
+        // A point was lost on the way back, so the end proves nothing.
+        let from = out.x.or(start.clone());
+        return Ok(finish(search_given(None, given.clone(), from.as_ref()), "failed", held));
+    }
+    Ok(finish(out, name, held))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_objective_bounds_an_unbounded_column() {
+        let (mut lower, mut upper, mut moved) = (vec![0.0, 1.0], vec![INF, 4.0], Vec::new());
+        let c = [2.0, 3.0];
+        assert!(!objective_bounds(&c, 10.0, &[true; 2], &mut lower, &mut upper, &mut moved));
+        assert_eq!((upper.clone(), moved.clone()), (vec![3.0, 3.0], vec![0, 1]));
+        assert!(objective_bounds(&c, 2.0, &[true; 2], &mut lower, &mut upper, &mut moved));
+    }
+
+    fn knapsack(threads: usize) -> Outcome {
+        let given = Arrays {
+            ptr: vec![0, 4],
+            idx: vec![0, 1, 2, 3],
+            val: vec![5.0, 7.0, 4.0, 3.0],
+            row_lower: vec![-INF],
+            row_upper: vec![14.0],
+            lower: vec![0.0; 4],
+            upper: vec![1.0; 4],
+            cost: vec![-8.0, -11.0, -6.0, -4.0],
+            integer: vec![true; 4],
+            offset: 0.0,
+        };
+        let options = Options { threads, rel_gap: 0.0, ..Options::default() };
+        solve(given, &options, &Arc::new(AtomicBool::new(false)), None).unwrap()
+    }
+
+    #[test]
+    fn a_knapsack_without_python() {
+        for threads in [1, 3] {
+            let out = knapsack(threads);
+            assert_eq!((out.status, out.objective, out.bound), ("optimal", -21.0, -21.0));
+            assert_eq!(out.x.unwrap(), [0.0, 1.0, 1.0, 1.0]);
+        }
+    }
+}

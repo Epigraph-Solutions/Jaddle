@@ -7035,7 +7035,10 @@ def jm_settings():
         if value.default is not inspect.Parameter.empty
     }
     defaults.update(PINNED)
-    for key in ("max_seconds", "presolve", "highs_options", "precision", "memory_limit"):
+    for key in (
+        "max_seconds", "presolve", "presolve_free_columns", "engine", "highs_options",
+        "precision", "memory_limit",
+    ):
         defaults.pop(key, None)
     defaults.update(deadline=None, start=time.time())
     return defaults

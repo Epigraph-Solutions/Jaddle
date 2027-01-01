@@ -1,0 +1,581 @@
+//! The tree: worker threads that share one queue. A worker takes a node,
+//! plunges from it in `run_plunge` and files what is left, holding the lock
+//! only to take and to file.
+//!
+//! A region is always in the queue, held by a worker (`State::active`) or
+//! closed (`State::closed`), and moves between them under the lock, so the
+//! global bound never skips one.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use super::queue::{Node, Order};
+use super::search::{RootBox, Search, State};
+use crate::simplex::boxes::{Bounds, compress, expand};
+use crate::simplex::dual::SimplexSolver;
+use crate::simplex::matrix::TreeLp;
+use crate::simplex::node_cuts::CutPace;
+use crate::simplex::plunge::{
+    PlungeChild, PlungeConfig, PlungeFallback, PlungeOutput, PropEngine, run_plunge,
+};
+use crate::simplex::tree;
+
+const INF: f64 = f64::INFINITY;
+/// Reduced costs this small, relative to `1 + max|c|`, are round-off.
+pub const ROUNDOFF: f64 = 1e-9;
+/// The LP's own dual tolerance: a wrong-sign reduced cost at an infinite
+/// bound up to it leaves a bound that is not rigorous but usable.
+pub const RC_TOL: f64 = 1e-7;
+/// Nodes in one call, and the seconds after which it returns with siblings
+/// other threads may want.
+const BATCH_NODES: usize = 24;
+const BATCH_SECONDS: f64 = 0.05;
+/// Nodes of one plunge, with and before an incumbent.
+const PLUNGE_NODES: usize = 64;
+const DIVE_NODES: usize = 10_000;
+/// Every so many nodes the best estimate goes first, not the best bound.
+const ESTIMATE_EVERY: usize = 2;
+const STRONG_CANDIDATES: usize = 8;
+const STRONG_LOOKAHEAD: usize = 4;
+const RELIABLE: usize = 8;
+/// Strong branching's pivots: a share of the node LPs', and free ones.
+const STRONG_SHARE: f64 = 0.5;
+const STRONG_FREE: f64 = 100_000.0;
+/// Bases of queued nodes, in bytes.
+const BASIS_BYTES: usize = 2_000_000_000;
+/// Cold solves tried, each with other perturbations, before a node whose LP
+/// fails is split without one.
+const COLD_TRIES: u64 = 3;
+
+/// What branching has learned, by column.
+#[derive(Clone)]
+pub struct History {
+    pub pc_sum: [Vec<f64>; 2],
+    pub pc_count: [Vec<f64>; 2],
+    pub conflict: Vec<f64>,
+    pub cutoffs: [Vec<f64>; 2],
+    pub children: [Vec<f64>; 2],
+    pub inference_sum: [Vec<f64>; 2],
+    pub inference_count: [Vec<f64>; 2],
+}
+
+impl History {
+    pub fn new(n: usize) -> Self {
+        let pair = || [vec![0.0; n], vec![0.0; n]];
+        History {
+            pc_sum: pair(),
+            pc_count: pair(),
+            conflict: vec![0.0; n],
+            cutoffs: pair(),
+            children: pair(),
+            inference_sum: pair(),
+            inference_count: pair(),
+        }
+    }
+
+    fn learn(&mut self, out: &PlungeOutput) {
+        for &(side, var, gain) in &out.pc_obs {
+            self.pc_sum[side as usize][var] += gain;
+            self.pc_count[side as usize][var] += 1.0;
+        }
+        for &(var, inferred_down, inferred_up, cut_down, cut_up) in &out.branch_stats {
+            for (side, inferred, cut) in [(0, inferred_down, cut_down), (1, inferred_up, cut_up)] {
+                self.children[side][var] += 1.0;
+                self.cutoffs[side][var] += cut as f64;
+                if inferred > 0 {
+                    self.inference_sum[side][var] += inferred as f64;
+                    self.inference_count[side][var] += 1.0;
+                }
+            }
+        }
+    }
+}
+
+fn wide(bounds: &Bounds) -> Vec<f64> {
+    match bounds {
+        Bounds::Narrow(v) => v.iter().map(|&x| x as f64).collect(),
+        Bounds::Wide(v) => v.clone(),
+    }
+}
+
+/// A node of the box `[lower, upper]`, which lies in `root`.
+fn node_of(root: &RootBox, child: PlungeChild, epoch: usize) -> Node {
+    let (columns, lower, upper) = compress(&root.lower, &root.upper, &child.lower, &child.upper);
+    Node {
+        columns,
+        lower,
+        upper,
+        bound: child.bound.max(child.proven),
+        proven: child.proven,
+        estimate: child.estimate,
+        depth: child.depth,
+        branch: child.branch,
+        basis: child.basis,
+        epoch,
+        failures: 0,
+    }
+}
+
+/// A node a worker goes on with: the nodes its plunge may still take, and
+/// whether the worker's solver holds its LP.
+struct Held {
+    node: Node,
+    left: usize,
+    hot: bool,
+}
+
+struct Worker<'a> {
+    search: &'a Search<'a>,
+    index: usize,
+    solver: SimplexSolver,
+    prop: PropEngine,
+    conflict_prop: PropEngine,
+    pace: CutPace,
+    lp: Arc<TreeLp>,
+}
+
+/// Runs the tree on the search's queue until it is empty, closed or stopped.
+pub fn run(search: &Search<'_>) {
+    std::thread::scope(|scope| {
+        for index in 0..search.options.threads {
+            scope.spawn(move || {
+                let worker = std::panic::AssertUnwindSafe(|| Worker::new(search, index).run());
+                if std::panic::catch_unwind(worker).is_err() {
+                    search.crashed.store(true, Ordering::Relaxed);
+                    search.halt.store(true, Ordering::Relaxed);
+                }
+            });
+        }
+        // This thread watches the clock and the gap, and writes the log.
+        loop {
+            let state = search.lock();
+            if state.done || search.halt.load(Ordering::Relaxed) {
+                break;
+            }
+            if search.stop.load(Ordering::Relaxed) {
+                search.halt.store(true, Ordering::Relaxed); // the caller's
+                break;
+            }
+            let (mut state, _) = search.wake.wait_timeout(state, Duration::from_millis(5)).unwrap();
+            if search.out_of_time() {
+                state.status = "time_limit";
+                search.halt.store(true, Ordering::Relaxed);
+            } else if state.gap_closed(search) {
+                state.done = true;
+                search.halt.store(true, Ordering::Relaxed);
+            }
+            search.log(&mut state, ' ', false);
+        }
+        search.wake.notify_all();
+    });
+}
+
+impl<'a> Worker<'a> {
+    fn new(search: &'a Search<'a>, index: usize) -> Self {
+        let lp = search.lock().lp.clone();
+        let mut solver = SimplexSolver::new(Arc::clone(&lp));
+        solver.stop = Some(Arc::clone(&search.halt));
+        Worker {
+            search,
+            index,
+            solver,
+            prop: PropEngine::new(lp.m),
+            conflict_prop: PropEngine::new(0),
+            pace: CutPace::default(),
+            lp,
+        }
+    }
+
+    fn run(&mut self) {
+        let mut held = None;
+        while let Some(job) = held.take().or_else(|| self.take()) {
+            held = self.plunge(job);
+        }
+    }
+
+    /// The next node, counted as this worker's, or `None` at the end.
+    fn take(&self) -> Option<Held> {
+        let search = self.search;
+        let mut state = search.lock();
+        loop {
+            if state.done || search.halt.load(Ordering::Relaxed) {
+                return None;
+            }
+            if state.nodes >= search.options.max_nodes {
+                state.status = "node_limit";
+                search.halt.store(true, Ordering::Relaxed);
+                search.wake.notify_all();
+                return None;
+            }
+            state.takes += 1;
+            let order = if state.diving() {
+                Order::Newest
+            } else if state.takes % ESTIMATE_EVERY == 0 {
+                Order::Estimate
+            } else {
+                Order::Bound
+            };
+            if let Some(node) = state.queue.take(order) {
+                if node.bound >= state.cutoff {
+                    state.close(node.bound, node.proven);
+                    continue;
+                }
+                state.active[self.index] = Some((node.bound, node.proven));
+                let left = if state.diving() { DIVE_NODES } else { PLUNGE_NODES };
+                return Some(Held { node, left, hot: false });
+            }
+            if state.active.iter().all(Option::is_none) {
+                state.done = true;
+                search.wake.notify_all();
+                return None;
+            }
+            state = search.wake.wait_timeout(state, Duration::from_millis(2)).unwrap().0;
+        }
+    }
+
+    /// One `run_plunge` from `job`, its results filed. Returns the node to go
+    /// on with, still this worker's.
+    fn plunge(&mut self, job: Held) -> Option<Held> {
+        let search = self.search;
+        let problem = search.problem;
+        let options = &search.options;
+        let Held { mut node, left, hot } = job;
+        let (root, cutoff, cutoff_bound, steps, node_pivots, strong_pivots, lps, root_basis);
+        {
+            let mut state = search.lock();
+            if search.halt.load(Ordering::Relaxed) {
+                state.active[self.index] = None;
+                state.queue.push(node);
+                return None;
+            }
+            root = Arc::clone(&state.root);
+            (cutoff, cutoff_bound) = (state.cutoff, state.cutoff_bound);
+            let mut most = (left + 1).min(BATCH_NODES);
+            // Its siblings reach the queue only when the call returns.
+            if options.threads > 1 && state.queue.len() < options.threads {
+                most = most.min(2);
+            }
+            steps = most.min(options.max_nodes.saturating_sub(state.nodes).max(1));
+            let c = &state.counters;
+            (node_pivots, strong_pivots, lps) = (c.pivots, c.strong_pivots, c.lps);
+            root_basis = state.root_basis.clone();
+        }
+        let history = search.history.lock().unwrap().clone();
+        let strong_iters = match lps {
+            0 => 100,
+            _ => (2 * node_pivots / lps).clamp(10, 100),
+        };
+        let (mut lower, mut upper) = (root.lower.clone(), root.upper.clone());
+        let columns: Vec<usize> = node.columns.iter().map(|&j| j as usize).collect();
+        let is_int = &problem.arrays.integer;
+        expand(
+            &columns, &wide(&node.lower), &wide(&node.upper), is_int, options.feas_tol,
+            &mut lower, &mut upper,
+        );
+        let hot = hot && self.solver.has_basis;
+        // A node without a basis starts from the root's.
+        let basis = if hot { None } else { node.basis.take().or(root_basis) };
+        let several = options.threads > 1;
+        let out = run_plunge(
+            &mut self.solver,
+            &mut self.prop,
+            &mut self.conflict_prop,
+            &mut self.pace,
+            &lower,
+            &upper,
+            node.bound,
+            node.proven,
+            node.depth,
+            node.branch,
+            basis,
+            hot,
+            &PlungeConfig {
+                is_int,
+                root_lower: &root.lower,
+                root_upper: &root.upper,
+                pc_sum_down: &history.pc_sum[0],
+                pc_sum_up: &history.pc_sum[1],
+                pc_cnt_down: &history.pc_count[0],
+                pc_cnt_up: &history.pc_count[1],
+                conflict_score: &history.conflict,
+                branch_cutoffs_down: &history.cutoffs[0],
+                branch_cutoffs_up: &history.cutoffs[1],
+                branch_children_down: &history.children[0],
+                branch_children_up: &history.children[1],
+                inference_sum_down: &history.inference_sum[0],
+                inference_sum_up: &history.inference_sum[1],
+                inference_cnt_down: &history.inference_count[0],
+                inference_cnt_up: &history.inference_count[1],
+                cutoff,
+                cutoff_bound,
+                objective_step: problem.step,
+                int_tol: options.int_tol,
+                roundoff: ROUNDOFF,
+                rc_tol: RC_TOL,
+                prop_tol: options.feas_tol,
+                base_ineq: problem.n_ineq,
+                max_steps: steps,
+                strong_candidates: STRONG_CANDIDATES,
+                strong_iters,
+                reliable: RELIABLE,
+                strong_lookahead: STRONG_LOOKAHEAD,
+                strong_cutoff: true,
+                plunge_child_mode: 2,
+                do_propagate: true,
+                do_conflicts: false,
+                want_cuts: false,
+                gmi_max_nnz: 0,
+                gmi_max_cuts: 0,
+                gmi_min_eff: 1e-4,
+                node_seconds: search.seconds_left(),
+                total_seconds: search.seconds_left(),
+                conflicts: None,
+                conflict_cutoff: INF,
+                conflict_budget: 0.0,
+                node_pivots: node_pivots as f64,
+                strong_pivots: strong_pivots as f64,
+                strong_share: STRONG_SHARE,
+                strong_free: STRONG_FREE,
+                node_cuts: false,
+                cut_pool: None,
+                incumbent: None,
+                live: Some(&search.live),
+                batch_seconds: if several { BATCH_SECONDS } else { INF },
+            },
+        );
+        search.history.lock().unwrap().learn(&out);
+        self.file(&root, node, left, out)
+    }
+
+    /// Files what `out` left of `node`, which stays this worker's until then.
+    fn file(&mut self, root: &RootBox, node: Node, left: usize, mut out: PlungeOutput) -> Option<Held> {
+        let search = self.search;
+        let epoch = node.epoch;
+        // Worked out before the lock is taken: an integral point, the
+        // siblings' changes against the root box, and a failed LP.
+        let mut children: Vec<Node> = Vec::new();
+        let mut closed = std::mem::take(&mut out.closed_leaves);
+        let siblings = out.siblings.len();
+        children.extend(out.siblings.drain(..).map(|child| node_of(root, child, epoch)));
+        let mut unresolved = None;
+        if let (Some((x, bound, rigorous, proven)), Some(leaf)) =
+            (out.incumbent.take(), out.incumbent_node.take())
+        {
+            let bound = bound.max(node.bound);
+            match self.integral_leaf(x, bound, leaf) {
+                Leaf::Closed => closed.push((bound, rigorous, proven.max(node.proven))),
+                Leaf::Split(parts) => {
+                    children.extend(parts.into_iter().map(|child| node_of(root, child, epoch)))
+                }
+                Leaf::Unresolved => unresolved = Some(bound),
+            }
+        }
+        if let Some(fallback) = out.fallback.take() {
+            self.rescue(root, fallback, &node, &mut children, &mut closed, &mut unresolved);
+        }
+        let next = out.continuation.take().map(|(child, hot)| (node_of(root, child, epoch), hot));
+
+        let mut state = search.lock();
+        state.nodes += out.nodes;
+        let c = &mut state.counters;
+        c.lps += out.lps;
+        c.pivots += out.pivots;
+        c.lp_seconds += out.lp_seconds;
+        c.strong_lps += out.strong_lps;
+        c.strong_pivots += out.strong_pivots;
+        c.infeasible += out.infeasible;
+        c.leaves += out.leaves;
+        for (bound, rigorous, proven) in closed {
+            state.close(bound, if rigorous { proven.max(bound) } else { proven });
+        }
+        if let Some(bound) = unresolved {
+            state.unresolved += 1;
+            state.close(bound, bound);
+            state.unresolved_bound = state.unresolved_bound.min(bound);
+        }
+        for child in children {
+            state.file(child);
+        }
+        state.queue.trim(BASIS_BYTES);
+        let mut held = None;
+        if let Some((child, hot)) = next {
+            let left = left.saturating_sub(siblings);
+            if child.bound >= state.cutoff {
+                state.close(child.bound, child.proven);
+            } else if left > 0 || siblings == 0 {
+                held = Some(Held { node: child, left, hot });
+            } else {
+                state.queue.push(child);
+            }
+        }
+        state.active[self.index] = held.as_ref().map(|h| (h.node.bound, h.node.proven));
+        drop(state);
+        if siblings > 0 || held.is_none() {
+            search.wake.notify_all();
+        }
+        held
+    }
+
+    /// Settles a node whose LP point `x` is integral to the tolerance. The
+    /// point rounded may cost more than the LP's, or miss a row: behind a
+    /// large capacity the last 1e-6 of a binary carries flow. Better points
+    /// may then be left in the box, and it is split on the integer furthest
+    /// from its rounding.
+    fn integral_leaf(&mut self, x: Vec<f64>, bound: f64, leaf: PlungeChild) -> Leaf {
+        let search = self.search;
+        let value = search.offer(&x, 'T');
+        let cutoff = search.lock().cutoff;
+        let target = match value {
+            Some(value) => {
+                let offset = search.problem.arrays.offset;
+                cutoff.min(value - 1e-6 * (1.0 + (value + offset).abs()))
+            }
+            None => cutoff,
+        };
+        let is_int = &search.problem.arrays.integer;
+        let free: Vec<usize> =
+            (0..x.len()).filter(|&j| is_int[j] && leaf.lower[j] < leaf.upper[j]).collect();
+        if bound >= target {
+            return Leaf::Closed;
+        }
+        let off = |j: usize| (x[j] - x[j].round()).abs();
+        let Some(&first) = free.first() else {
+            // Every integer is fixed: its LP's point, off the rows by more
+            // than the tolerance or worse than its bound, is all there is.
+            return if value.is_some() { Leaf::Closed } else { Leaf::Unresolved };
+        };
+        let mut var = free.iter().copied().fold(first, |a, b| if off(b) > off(a) { b } else { a });
+        if off(var) <= 1e-12 {
+            let weight = |j: usize| search.problem.lp.c[j].abs();
+            var = free.iter().copied().fold(first, |a, b| if weight(b) > weight(a) { b } else { a });
+        }
+        let at = x[var].round();
+        Leaf::Split(split(&leaf, var, if at < leaf.upper[var] { at } else { at - 1.0 }))
+    }
+
+    /// A node whose LP did not finish. Out of time it goes back as it was.
+    /// After a numerical failure it is solved from cold, with other
+    /// perturbations each time, and goes back with that basis; if nothing
+    /// helps it is split on its box alone.
+    fn rescue(
+        &mut self,
+        root: &RootBox,
+        fallback: PlungeFallback,
+        node: &Node,
+        children: &mut Vec<Node>,
+        closed: &mut Vec<(f64, bool, f64)>,
+        unresolved: &mut Option<f64>,
+    ) {
+        let search = self.search;
+        let mut child = PlungeChild {
+            bound: fallback.bound.max(node.bound),
+            proven: fallback.proven.max(node.proven),
+            estimate: fallback.bound.max(node.bound),
+            lower: fallback.lower,
+            upper: fallback.upper,
+            depth: fallback.depth,
+            branch: fallback.branch,
+            basis: fallback.basis,
+        };
+        if fallback.is_timeout || search.halt.load(Ordering::Relaxed) {
+            children.push(node_of(root, child, node.epoch));
+            return;
+        }
+        search.lock().counters.failures += 1;
+        let is_int = &search.problem.arrays.integer;
+        // Its cold basis failed too when warm: no more of those.
+        let again = node.failures > 0 && child.depth == node.depth;
+        for seed in 0..if again { 0 } else { COLD_TRIES } {
+            let mut solver = SimplexSolver::new(Arc::clone(&self.lp));
+            solver.stop = Some(Arc::clone(&search.halt));
+            solver.reseed(seed + 1);
+            let solved = tree::solve_cold(
+                &mut solver, &child.lower, &child.upper, is_int, 1_000_000, search.seconds_left(),
+            );
+            match solved.status {
+                "optimal" => {
+                    child.basis = solved.basis;
+                    let mut back = node_of(root, child, node.epoch);
+                    back.failures = 1;
+                    children.push(back);
+                    return;
+                }
+                "infeasible" => {
+                    let floor = child.bound.max(search.lock().cutoff_bound);
+                    closed.push((floor, true, child.proven.max(floor)));
+                    return;
+                }
+                "time_limit" => {
+                    children.push(node_of(root, child, node.epoch));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        child.basis = None;
+        // The integer with the most values left, split in the middle.
+        let width = |j: usize| child.upper[j] - child.lower[j];
+        let widest = (0..is_int.len())
+            .filter(|&j| is_int[j] && width(j) > 0.0)
+            .max_by(|&a, &b| width(a).total_cmp(&width(b)));
+        match widest {
+            Some(var) => {
+                let (lo, up) = (child.lower[var], child.upper[var]);
+                let at = match (lo.is_finite(), up.is_finite()) {
+                    (true, true) => ((lo + up) / 2.0).floor(),
+                    (true, false) => lo + lo.abs() + 1.0,
+                    (false, true) => up - up.abs() - 2.0,
+                    (false, false) => 0.0,
+                };
+                children.extend(split(&child, var, at).into_iter().map(|c| node_of(root, c, node.epoch)));
+            }
+            None => *unresolved = Some(child.bound),
+        }
+    }
+}
+
+enum Leaf {
+    Closed,
+    Split(Vec<PlungeChild>),
+    /// Every integer is fixed, and there is no point that holds.
+    Unresolved,
+}
+
+/// `node` with `x[var] <= at` and with `x[var] >= at + 1`. Nothing is learnt
+/// from either about `var`'s pseudocosts.
+fn split(node: &PlungeChild, var: usize, at: f64) -> Vec<PlungeChild> {
+    [true, false]
+        .into_iter()
+        .map(|down| {
+            let (mut lower, mut upper) = (node.lower.clone(), node.upper.clone());
+            if down {
+                upper[var] = at;
+            } else {
+                lower[var] = at + 1.0;
+            }
+            PlungeChild {
+                lower,
+                upper,
+                bound: node.bound,
+                proven: node.proven,
+                estimate: node.estimate,
+                depth: node.depth + 1,
+                branch: Some((var, down, 0.0, f64::NAN)),
+                basis: node.basis.clone(),
+            }
+        })
+        .filter(|child| child.lower[var] <= child.upper[var])
+        .collect()
+}
+
+impl State {
+    /// A new node to the queue, or closed when its bound is at the cutoff.
+    pub fn file(&mut self, node: Node) {
+        if node.bound >= self.cutoff {
+            self.close(node.bound, node.proven);
+        } else {
+            self.queue.push(node);
+        }
+    }
+}

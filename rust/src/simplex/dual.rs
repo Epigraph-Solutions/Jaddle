@@ -385,7 +385,7 @@ pub struct SimplexSolver {
     /// Set to true if `lu.factorize` was called after a snapshot was taken.
     mutated_lu: bool,
     pub stats: SolveStats,
-    has_basis: bool,
+    pub has_basis: bool,
     primal_verified: bool,
     phase1_zero_rhs: bool,
     rng: Rng,
