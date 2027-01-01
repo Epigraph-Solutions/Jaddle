@@ -14084,6 +14084,9 @@ _LEAN_OBJECTIVE_ROW = True
 # Every how many-th node the lean tree takes off its queue is the one of best
 # estimate, not of best bound (0: none).
 _LEAN_ESTIMATE_EVERY = 2
+# With several threads, a native plunge returns after this many seconds, not
+# only after its 24 nodes: until then its siblings are in no queue.
+_LEAN_BATCH_SECONDS = 0.05
 # The adaptive band (``exact_band="auto"``): its limits, and the scale it
 # grows by as the relative gap closes (``band_scale / gap``; at the starting
 # scale, half the gap at a 50% gap, all of it from 25% down).
@@ -15025,6 +15028,7 @@ class _BranchAndBound:
         self.lean_active = {}
         self.lean_stats = None  # ``result["lean_tree"]``
         self.lean_node_seconds = float(exact_node_seconds)
+        self.lean_cutoff = None  # ``_lean_tree``'s, for its native plunges
         self.root_lp_stats = {"solver": self.root_lp, "seconds": 0.0, "highs_seconds": 0.0}
         self.exact_cut_stats = None  # ``result["exact_cut_rounds"]``
         self.max_cuts_per_round, self.cut_min_progress = (
@@ -19219,6 +19223,8 @@ class _BranchAndBound:
             if source in TREE_SOURCES:
                 self.node_policy.credit_primal(self.incumbent[0] - value)
         self.incumbent = (value, candidate)
+        if self.lean_cutoff is not None:  # for the plunges under way
+            self.lean_cutoff.lower(float(self.cutoff()), float(self.cutoff_bound()))
         if self._lean_feed_bridge is not None and source != "A":
             self._lean_feed_bridge._on_incumbent(candidate, value)
         for feed in self.feeds:
@@ -30111,6 +30117,8 @@ class _BranchAndBound:
             stats.update({k: v for k, v in before.items() if k in stats and k not in own})
         self.lean_node_lp_seconds = 0.0
         self.lean_in_native = {}
+        spx = _native_simplex()
+        self.lean_cutoff = None if spx is None else spx.LiveCutoff()
         pc_sum, pc_count = self.exact_pc_sum, self.exact_pc_count
         # Pre-build CSR view of the bound propagator so workers can call
         # incremental Rust ``propagate_changed`` concurrently without locking.
@@ -30786,6 +30794,7 @@ class _BranchAndBound:
                 else:
                     stats["conflict_off"] += 1
             learning = conflict_budget > 0.0
+            several = stats["threads"] > 1
             # Its siblings only reach the queue when the call returns: a
             # short one while other workers wait for nodes.
             if stats["threads"] > 1 and self.open_count() < stats["threads"]:
@@ -30875,6 +30884,8 @@ class _BranchAndBound:
             node_cuts=node_cuts,
             cut_pool=cut_pool,
             incumbent=incumbent_x,
+            live_cutoff=self.lean_cutoff,
+            batch_seconds=_LEAN_BATCH_SECONDS if several else float("inf"),
         )
         self.lean_in_native.pop(id(session), None)
         native_seconds = time.perf_counter() - native_started

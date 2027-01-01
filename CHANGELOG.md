@@ -68,6 +68,9 @@
   Other roots still get none, as their rows slowed the feed's tree on
   ns1830653. `feed_lean_options={"root_cuts": ...}` takes `True`, `False` or
   `"flat"`.
+- The lean tree's native plunges see a new incumbent's cutoff at their next node,
+  not at their next call, and with several threads they return after 0.05 s, so
+  that on models with slow LPs the other threads get their siblings sooner.
 - The lean feed takes its tree's bound four times a second at most, not at
   every tick: it scans all the open nodes under the tree's lock.
 - `presolve="auto"`, the default, is now `"native"`, also with the incumbent, cut

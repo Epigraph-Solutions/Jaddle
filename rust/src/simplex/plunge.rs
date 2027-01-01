@@ -7,6 +7,7 @@
 //! selection -> child propagation -> plunge), touching Python and the global
 //! search lock only once per plunge batch instead of 4-5 times per node.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::simplex::dual::{CompactBasis, SimplexSolver, HS_BASIC};
@@ -613,6 +614,30 @@ pub struct PlungeOutput {
     pub gmi_cuts: Vec<(f64, Vec<(Vec<i64>, Vec<f64>, f64, f64)>)>,
 }
 
+/// The search's cutoff, and the bound of a region shown to hold nothing below
+/// it, as a pair: threads lower it while others' plunges run. It never rises.
+pub struct LiveCutoff(Mutex<(f64, f64)>);
+
+impl Default for LiveCutoff {
+    fn default() -> Self {
+        LiveCutoff(Mutex::new((INF, INF)))
+    }
+}
+
+impl LiveCutoff {
+    pub fn lower(&self, cutoff: f64, bound: f64) {
+        let mut held = self.0.lock().unwrap();
+        if cutoff < held.0 {
+            *held = (cutoff, bound);
+        }
+    }
+
+    pub fn get(&self) -> (f64, f64) {
+        *self.0.lock().unwrap()
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct PlungeConfig<'a> {
     pub is_int: &'a [bool],
     pub root_lower: &'a [f64],
@@ -674,6 +699,12 @@ pub struct PlungeConfig<'a> {
     pub node_cuts: bool,
     pub cut_pool: Option<&'a CutRows>,
     pub incumbent: Option<&'a [f64]>,
+
+    /// The cutoff as other threads lower it, read before every node.
+    pub live: Option<&'a LiveCutoff>,
+    /// The plunge ends after this many seconds (at a whole node), so that
+    /// its siblings reach the other threads.
+    pub batch_seconds: f64,
 }
 
 fn mapped_scores(vals: &[f64], out: &mut [f64]) {
@@ -712,6 +743,8 @@ pub fn run_plunge(
     init_hot: bool,
     cfg: &PlungeConfig<'_>,
 ) -> PlungeOutput {
+    let started = Instant::now();
+    let mut cfg = *cfg;
     // The LP a queued basis was made for: the shared one and its own cuts,
     // without those that went slack once they are half of them.
     let init_basis = init_basis.map(|basis| {
@@ -813,7 +846,7 @@ pub fn run_plunge(
 
     // A node from the queue meets the conflicts learned since it was made.
     if let (Some(run), false) = (conflicts.as_mut(), init_hot || init_bound >= cfg.cutoff) {
-        if run.apply(prop, &solver.lp, cfg, &mut cur_lo, &mut cur_up, None, &mut out) {
+        if run.apply(prop, &solver.lp, &cfg, &mut cur_lo, &mut cur_up, None, &mut out) {
             out.leaves += 1;
             out.infeasible += 1;
             let floor = cur_bound.max(cfg.cutoff_bound);
@@ -831,6 +864,11 @@ pub fn run_plunge(
     while next_step < max_steps {
         let step = next_step;
         next_step += 1;
+        if let Some((cutoff, bound)) = cfg.live.map(|live| live.get()) {
+            if cutoff < cfg.cutoff {
+                (cfg.cutoff, cfg.cutoff_bound) = (cutoff, bound);
+            }
+        }
         if cur_bound >= cfg.cutoff {
             out.leaves += 1;
             out.closed_leaves.push((cur_bound, true, cur_proven));
@@ -1590,7 +1628,7 @@ pub fn run_plunge(
                     let mut changed = std::mem::take(&mut prop.moved);
                     changed.push(var);
                     let closed =
-                        run.apply(prop, &solver.lp, cfg, &mut lo, &mut up, Some(&changed), &mut out);
+                        run.apply(prop, &solver.lp, &cfg, &mut lo, &mut up, Some(&changed), &mut out);
                     if closed {
                         out.infeasible += 1;
                         out.leaves += 1;
@@ -1668,7 +1706,7 @@ pub fn run_plunge(
         let pref_hot = !had_sb;
         out.plunges += 1;
 
-        if step + 1 == max_steps {
+        if step + 1 == max_steps || started.elapsed().as_secs_f64() >= cfg.batch_seconds {
             out.continuation = Some((pref, pref_hot));
             break;
         }
@@ -1771,6 +1809,17 @@ mod tests {
             }
         }
         assert!(skipped_all > 0 && tightened > 0);
+    }
+
+    #[test]
+    fn live_cutoff_only_falls_and_keeps_its_bound() {
+        let live = super::LiveCutoff::default();
+        assert_eq!(live.get(), (INF, INF));
+        live.lower(5.0, 6.0);
+        live.lower(7.0, 8.0);
+        assert_eq!(live.get(), (5.0, 6.0));
+        live.lower(3.5, 4.0);
+        assert_eq!(live.get(), (3.5, 4.0));
     }
 
     #[test]

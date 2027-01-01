@@ -126,3 +126,45 @@ def test_the_lean_tree_reports_its_lock_times():
         assert lock.held == 0.0
     assert 0.02 <= lock.held < 1.0
     assert lock.waited < 0.02
+
+
+def test_a_plunge_under_way_sees_a_lower_cutoff(monkeypatch):
+    """``run_plunge`` reads ``LiveCutoff`` before each node: with one below
+    the node's bound it closes the node at once, at the live pair's bound or
+    better, where the cutoff it was called with would have it solved."""
+    native = jm._native_simplex()
+    real, seen = native.SimplexSession, []
+
+    class Session:
+        def __init__(self, *args):
+            self.inner = real(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def run_plunge(self, *args, **kwargs):
+            if not seen:
+                low = native.LiveCutoff()
+                low.lower(args[2] - 1.0, args[2] - 1.0)  # under its bound
+                seen.append(self.inner.run_plunge(*args, **dict(kwargs, live_cutoff=low)))
+            return self.inner.run_plunge(*args, **kwargs)
+
+    monkeypatch.setattr(native, "SimplexSession", Session)
+    mip = generalised_assignment()
+    result = jm.solve(
+        mip, device="cpu", tree="lean", lean_threads=1, verbose=False, cuts=False,
+        feasibility_jump=False, rens_seconds=0, rins_seconds=0, max_seconds=60,
+    )
+    assert_solved(result, mip, reference(mip))
+    assert seen and seen[0]["lps"] == 0 and len(seen[0]["closed_leaves"]) == 1
+
+
+@pytest.mark.parametrize("make", [generalised_assignment, facility_location])
+def test_short_batches_keep_the_optimum(make, monkeypatch):
+    """Two threads whose plunges return after every node."""
+    monkeypatch.setattr(jm, "_LEAN_BATCH_SECONDS", 0.0)
+    mip = make()
+    result = jm.solve(
+        mip, device="cpu", tree="lean", lean_threads=2, verbose=False, cuts=False, max_seconds=60
+    )
+    assert_solved(result, mip, reference(mip))

@@ -792,6 +792,7 @@ impl PySimplexSession {
         total_seconds, conflicts, conflict_cutoff, conflict_budget,
         node_pivots, strong_pivots, strong_share, strong_free,
         node_cuts=false, cut_pool=None, incumbent=None,
+        live_cutoff=None, batch_seconds=f64::INFINITY,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn run_plunge<'py>(
@@ -854,7 +855,10 @@ impl PySimplexSession {
         node_cuts: bool,
         cut_pool: Option<&PyCutRows>,
         incumbent: Option<&Bound<'py, PyAny>>,
+        live_cutoff: Option<&PyLiveCutoff>,
+        batch_seconds: f64,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let live = live_cutoff.map(|l| Arc::clone(&l.inner));
         let conflict_rows = conflicts.map(|c| Arc::clone(&c.inner));
         let n = self.solver.lp.n;
         if conflict_rows.as_ref().is_some_and(|c| c.n != n) {
@@ -954,6 +958,8 @@ impl PySimplexSession {
                 node_cuts,
                 cut_pool: pool.as_deref(),
                 incumbent: best_s,
+                live: live.as_deref(),
+                batch_seconds,
             };
             plunge::run_plunge(
                 &mut self.solver,
@@ -1106,6 +1112,31 @@ impl PySimplexSession {
     }
 }
 
+/// The lean tree's cutoff for plunges under way (`plunge::LiveCutoff`).
+#[pyclass(name = "LiveCutoff", module = "jaddle._native.simplex", frozen)]
+#[derive(Default)]
+struct PyLiveCutoff {
+    inner: Arc<plunge::LiveCutoff>,
+}
+
+#[pymethods]
+impl PyLiveCutoff {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lower the cutoff, with the bound of a region that holds nothing
+    /// below it. A cutoff no lower than the one held changes nothing.
+    fn lower(&self, cutoff: f64, bound: f64) {
+        self.inner.lower(cutoff, bound);
+    }
+
+    fn get(&self) -> (f64, f64) {
+        self.inner.get()
+    }
+}
+
 /// A flag that another thread sets to stop a call that runs without the GIL.
 #[pyclass(name = "StopFlag", module = "jaddle._native.simplex", frozen)]
 #[derive(Default)]
@@ -1215,6 +1246,7 @@ pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreeLp>()?;
     m.add_class::<PyBasis>()?;
     m.add_class::<PyStopFlag>()?;
+    m.add_class::<PyLiveCutoff>()?;
     m.add_class::<PyConflictRows>()?;
     m.add_class::<PyCutRows>()?;
     m.add_class::<PySimplexSession>()?;
