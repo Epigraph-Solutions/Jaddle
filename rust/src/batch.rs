@@ -15,8 +15,11 @@
 //!    inference counting, child widened box bound, optional parallel
 //!    `DualPolish`, and sparse diff compression against `(root_lower, root_upper)`.
 
+#[cfg(feature = "python")]
 use numpy::PyArray1;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::bound::{
@@ -474,6 +477,7 @@ struct EvalItemOut {
 /// optional `DualPolish`, optional local reduced-cost fixing + incremental
 /// propagation, and single-pass hybrid `branching_scores` + `est_rest` for all
 /// `B` nodes in parallel across CPU cores with the GIL released.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn eval_batch<'py>(
@@ -1137,6 +1141,7 @@ struct ChildOut {
 /// across CPU cores with GIL released (split, lazy incremental row propagation,
 /// up to 3 conflict-pool passes, inference counting, widened box bound, optional
 /// parallel child DualPolish, and sparse diff compression).
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn process_children_batch<'py>(
@@ -1753,6 +1758,7 @@ fn process_children_batch<'py>(
     Ok(d)
 }
 
+#[cfg(feature = "python")]
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(eval_batch, m)?)?;
     m.add_function(wrap_pyfunction!(process_children_batch, m)?)?;

@@ -11,8 +11,11 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "python")]
 use numpy::PyArray1;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyDict;
 
 use crate::common::*;
@@ -1806,87 +1809,77 @@ fn deal(x: &mut [f64], columns: &[Vec<u32>], signs: &[bool]) {
 }
 
 /// A presolved model and the way back.
-#[pyclass(module = "jaddle._native")]
-struct Presolved {
+pub struct Presolved {
     model: Model,
     /// The columns kept.
-    kept: Vec<u32>,
+    pub kept: Vec<u32>,
     /// Columns of the given model.
     given: usize,
-    #[pyo3(get)]
-    status: &'static str,
-    #[pyo3(get)]
-    rounds: usize,
-    #[pyo3(get)]
-    seconds: f64,
+    /// `"done"`, `"limit"` (stopped early, the reductions so far stand) or
+    /// `"infeasible"`.
+    pub status: &'static str,
+    pub rounds: usize,
+    pub seconds: f64,
 }
 
-#[pymethods]
+/// A model `min cost·x + offset, row_lower <= A x <= row_upper, lower <= x <=
+/// upper`, `A` in CSR.
+#[derive(Clone, Default)]
+pub struct Arrays {
+    pub ptr: Vec<usize>,
+    pub idx: Vec<u32>,
+    pub val: Vec<f64>,
+    pub row_lower: Vec<f64>,
+    pub row_upper: Vec<f64>,
+    pub lower: Vec<f64>,
+    pub upper: Vec<f64>,
+    pub cost: Vec<f64>,
+    pub integer: Vec<bool>,
+    pub offset: f64,
+}
+
 impl Presolved {
-    /// The reduced model's arrays (rows two-sided, in CSR).
-    fn arrays<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    /// The reduced model (rows two-sided, in CSR).
+    pub fn arrays(&self) -> Arrays {
         let m = &self.model;
         let mut position = vec![u32::MAX; m.lb.len()];
         for (k, &j) in self.kept.iter().enumerate() {
             position[j as usize] = k as u32;
         }
-        let (mut ptr, mut idx, mut val) = (vec![0i64], Vec::<i64>::new(), Vec::new());
-        let (mut rl, mut ru) = (Vec::new(), Vec::new());
+        let pick = |v: &[f64]| self.kept.iter().map(|&j| v[j as usize]).collect::<Vec<f64>>();
+        let mut a = Arrays {
+            ptr: vec![0],
+            lower: pick(&m.lb),
+            upper: pick(&m.ub),
+            cost: pick(&m.cost),
+            integer: self.kept.iter().map(|&j| m.int[j as usize]).collect(),
+            offset: m.offset,
+            ..Default::default()
+        };
         for i in (0..m.rows.len()).filter(|&i| m.row_live[i]) {
-            for &(j, a) in &m.rows[i] {
+            for &(j, v) in &m.rows[i] {
                 if m.col_live[j as usize] {
-                    idx.push(position[j as usize] as i64);
-                    val.push(a);
+                    a.idx.push(position[j as usize]);
+                    a.val.push(v);
                 }
             }
-            ptr.push(idx.len() as i64);
-            rl.push(m.rl[i]);
-            ru.push(m.ru[i]);
+            a.ptr.push(a.idx.len());
+            a.row_lower.push(m.rl[i]);
+            a.row_upper.push(m.ru[i]);
         }
-        let pick = |v: &[f64]| self.kept.iter().map(|&j| v[j as usize]).collect::<Vec<f64>>();
-        let d = PyDict::new(py);
-        d.set_item("indptr", out(py, ptr))?;
-        d.set_item("indices", out(py, idx))?;
-        d.set_item("data", out(py, val))?;
-        d.set_item("row_lower", out(py, rl))?;
-        d.set_item("row_upper", out(py, ru))?;
-        d.set_item("lower", out(py, pick(&m.lb)))?;
-        d.set_item("upper", out(py, pick(&m.ub)))?;
-        d.set_item("cost", out(py, pick(&m.cost)))?;
-        let int: Vec<bool> = self.kept.iter().map(|&j| m.int[j as usize]).collect();
-        d.set_item("integer", out(py, int))?;
-        d.set_item("columns", out(py, self.kept.iter().map(|&j| j as i64).collect::<Vec<_>>()))?;
-        d.set_item("offset", m.offset)?;
-        Ok(d)
+        a
     }
 
     /// Reductions by rule.
-    fn counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let d = PyDict::new(py);
-        let mut names: Vec<_> = self.model.counts.iter().collect();
+    pub fn counts(&self) -> Vec<(&'static str, u64)> {
+        let mut names: Vec<_> = self.model.counts.iter().map(|(&k, &v)| (k, v)).collect();
         names.sort();
-        for (k, v) in names {
-            d.set_item(k, v)?;
-        }
-        d.set_item("work", self.model.work)?;
-        Ok(d)
+        names.push(("work", self.model.work));
+        names
     }
 
     /// A point of the reduced model in the given model's columns.
-    fn postsolve<'py>(
-        &self,
-        py: Python<'py>,
-        x: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let x = f64s(x)?;
-        let x = slice(&x);
-        if x.len() != self.kept.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "the point has {} entries for {} columns",
-                x.len(),
-                self.kept.len()
-            )));
-        }
+    pub fn postsolve(&self, x: &[f64]) -> Vec<f64> {
         let mut full = vec![0.0; self.given];
         for (&j, &v) in self.kept.iter().zip(x) {
             full[j as usize] = v;
@@ -1914,26 +1907,14 @@ impl Presolved {
                 Step::Items { columns, signs, .. } => deal(&mut full, columns, signs),
             }
         }
-        Ok(out(py, full))
+        full
     }
 
     /// A point of the given model in the reduced columns. A reduction can
     /// have left this point out (and kept one as good): the caller checks
     /// it against the reduced model.
-    fn crush<'py>(
-        &self,
-        py: Python<'py>,
-        x: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let x = f64s(x)?;
-        let mut x = slice(&x).to_vec();
-        if x.len() != self.given {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "the point has {} entries for {} columns",
-                x.len(),
-                self.given
-            )));
-        }
+    pub fn crush(&self, x: &[f64]) -> Vec<f64> {
+        let mut x = x.to_vec();
         for step in &self.model.steps {
             match step {
                 Step::Fix { j, v } => x[*j as usize] = *v,
@@ -1951,26 +1932,20 @@ impl Presolved {
                 }
             }
         }
-        Ok(out(py, self.kept.iter().map(|&j| x[j as usize]).collect()))
+        self.kept.iter().map(|&j| x[j as usize]).collect()
     }
 
     /// A box of the reduced columns in the given ones: every point of it
     /// postsolves into the box returned. `lower` and `upper` are the given
     /// model's bounds.
-    fn box_of<'py>(
+    pub fn box_of(
         &self,
-        py: Python<'py>,
-        low: &Bound<'py, PyAny>,
-        high: &Bound<'py, PyAny>,
-        lower: &Bound<'py, PyAny>,
-        upper: &Bound<'py, PyAny>,
-    ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
-        let (low, high, lower, upper) = (f64s(low)?, f64s(high)?, f64s(lower)?, f64s(upper)?);
-        let (low, high) = (slice(&low), slice(&high));
-        let (mut l, mut u) = (slice(&lower).to_vec(), slice(&upper).to_vec());
-        if low.len() != self.kept.len() || high.len() != low.len() || l.len() != self.given || u.len() != l.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err("the box has the wrong size"));
-        }
+        low: &[f64],
+        high: &[f64],
+        lower: &[f64],
+        upper: &[f64],
+    ) -> (Vec<f64>, Vec<f64>) {
+        let (mut l, mut u) = (lower.to_vec(), upper.to_vec());
         for (&j, (&a, &b)) in self.kept.iter().zip(low.iter().zip(high)) {
             (l[j as usize], u[j as usize]) = (a, b);
         }
@@ -1996,24 +1971,15 @@ impl Presolved {
                 }
             }
         }
-        Ok((out(py, l), out(py, u)))
+        (l, u)
     }
 
     /// `coef·x[idx] <= rhs`, which holds for every feasible point of the given
     /// model, in the reduced columns (dense), or `None` where it has no such
     /// form. It holds at a reduced point if the given one does at what that
     /// point postsolves to.
-    fn crush_row<'py>(
-        &self,
-        py: Python<'py>,
-        coef: &Bound<'py, PyAny>,
-        rhs: f64,
-    ) -> PyResult<Option<(Bound<'py, PyArray1<f64>>, f64)>> {
-        let coef = f64s(coef)?;
-        let mut a = slice(&coef).to_vec();
-        if a.len() != self.given {
-            return Err(pyo3::exceptions::PyValueError::new_err("the row has the wrong size"));
-        }
+    pub fn crush_row(&self, coef: &[f64], rhs: f64) -> Option<(Vec<f64>, f64)> {
+        let mut a = coef.to_vec();
         let mut rhs = rhs;
         for step in &self.model.steps {
             match step {
@@ -2032,7 +1998,7 @@ impl Presolved {
                 Step::Parallel { j, k, s, .. } => {
                     let other = std::mem::take(&mut a[*k as usize]);
                     if (other - s * a[*j as usize]).abs() > 1e-12 * other.abs() {
-                        return Ok(None);
+                        return None;
                     }
                 }
                 Step::Items { columns, lower, .. } => {
@@ -2043,7 +2009,7 @@ impl Presolved {
                         let over: f64 = all.map(|v| v - least).sum();
                         if over > 0.0 {
                             if !lower[t].is_finite() {
-                                return Ok(None);
+                                return None;
                             }
                             rhs -= over * lower[t];
                         }
@@ -2054,101 +2020,244 @@ impl Presolved {
             }
         }
         if !rhs.is_finite() || a.iter().any(|v| !v.is_finite()) {
-            return Ok(None);
+            return None;
         }
-        Ok(Some((out(py, self.kept.iter().map(|&j| a[j as usize]).collect()), rhs)))
+        Some((self.kept.iter().map(|&j| a[j as usize]).collect(), rhs))
     }
 }
 
 /// Presolves `min cost·x, row_lower <= A x <= row_upper, lower <= x <= upper`
 /// with `A` in CSR (columns sorted, none twice). `rules` is a mask of the
 /// rules to use; `work` the entries it may read.
-#[pyfunction]
-#[allow(clippy::too_many_arguments)]
-fn presolve<'py>(
-    py: Python<'py>,
-    indptr: &Bound<'py, PyAny>,
-    indices: &Bound<'py, PyAny>,
-    data: &Bound<'py, PyAny>,
-    row_lower: &Bound<'py, PyAny>,
-    row_upper: &Bound<'py, PyAny>,
-    lower: &Bound<'py, PyAny>,
-    upper: &Bound<'py, PyAny>,
-    cost: &Bound<'py, PyAny>,
-    integer: &Bound<'py, PyAny>,
+/// An error names what is wrong with the arrays.
+pub fn presolve_model(
+    given: &Arrays,
     rules: u32,
     work: u64,
     seconds: f64,
-) -> PyResult<Presolved> {
+) -> Result<Presolved, &'static str> {
     let started = Instant::now();
-    let (indptr, indices, data) = (ixs(indptr)?, ixs(indices)?, f64s(data)?);
-    let (rl, ru) = (f64s(row_lower)?, f64s(row_upper)?);
-    let (lb, ub, cost, int) = (f64s(lower)?, f64s(upper)?, f64s(cost)?, bools(integer)?);
-    let (ptr, idx, data) = (indptr.view(), indices.view(), slice(&data));
     let big = |v: &[f64]| -> Vec<f64> {
         v.iter().map(|&v| if v.abs() >= 1e20 { v.signum() * INF } else { v }).collect()
     };
-    let (rl, ru, lb, ub) = (big(slice(&rl)), big(slice(&ru)), big(slice(&lb)), big(slice(&ub)));
-    let (cost, int) = (slice(&cost).to_vec(), slice(&int).to_vec());
+    let (rl, ru) = (big(&given.row_lower), big(&given.row_upper));
+    let (lb, ub) = (big(&given.lower), big(&given.upper));
+    let (cost, int) = (given.cost.clone(), given.integer.clone());
+    let (ptr, idx, data) = (&given.ptr, &given.idx, &given.val);
     let (m, n) = (rl.len(), lb.len());
     let wrong = ru.len() != m || ub.len() != n || cost.len() != n || int.len() != n;
-    if wrong || ptr.len() != m + 1 || idx.len() != data.len() || ptr.at(m) != data.len() {
-        return Err(pyo3::exceptions::PyValueError::new_err("the arrays' lengths do not match"));
+    if wrong || ptr.len() != m + 1 || idx.len() != data.len() || ptr[m] != data.len() {
+        return Err("the arrays' lengths do not match");
     }
     let mut rows = Vec::with_capacity(m);
     let mut cols = vec![Vec::new(); n];
     for i in 0..m {
-        let row: Vec<Entry> = (ptr.at(i)..ptr.at(i + 1))
+        let row: Vec<Entry> = (ptr[i]..ptr[i + 1])
             .filter(|&k| data[k] != 0.0)
-            .map(|k| (idx.at(k) as u32, data[k]))
+            .map(|k| (idx[k], data[k]))
             .collect();
         let sorted = row.windows(2).all(|w| w[0].0 < w[1].0);
         if !sorted || row.last().is_some_and(|e| e.0 as usize >= n) {
-            return Err(pyo3::exceptions::PyValueError::new_err("column indices not in order"));
+            return Err("column indices not in order");
         }
         for &(j, _) in &row {
             cols[j as usize].push(i as u32);
         }
         rows.push(row);
     }
-    let result = py.detach(move || {
-        let mut model = Model {
-            row_len: rows.iter().map(Vec::len).collect(),
-            col_len: cols.iter().map(Vec::len).collect(),
-            rows,
-            cols,
-            rl,
-            ru,
-            lb,
-            ub,
-            cost,
-            offset: 0.0,
-            int,
-            row_live: vec![true; m],
-            col_live: vec![true; n],
-            row_dirty: vec![true; m],
-            acts: Vec::new(),
-            steps: Vec::new(),
-            rules,
-            work: 0,
-            work_limit: work,
-            probe_work: 0,
-            deadline: started + Duration::from_secs_f64(seconds.clamp(0.0, 1e6)),
-            counts: HashMap::new(),
-        };
-        let (status, rounds) = match model.run() {
-            Ok(rounds) => ("done", rounds),
-            Err(Stop::Limit) => ("limit", 0),
-            Err(Stop::Infeasible) => ("infeasible", 0),
-        };
-        let kept = (0..n as u32).filter(|&j| model.col_live[j as usize]).collect();
-        Presolved { model, kept, given: n, status, rounds, seconds: 0.0 }
-    });
-    Ok(Presolved { seconds: started.elapsed().as_secs_f64(), ..result })
+    let mut model = Model {
+        row_len: rows.iter().map(Vec::len).collect(),
+        col_len: cols.iter().map(Vec::len).collect(),
+        rows,
+        cols,
+        rl,
+        ru,
+        lb,
+        ub,
+        cost,
+        offset: 0.0,
+        int,
+        row_live: vec![true; m],
+        col_live: vec![true; n],
+        row_dirty: vec![true; m],
+        acts: Vec::new(),
+        steps: Vec::new(),
+        rules,
+        work: 0,
+        work_limit: work,
+        probe_work: 0,
+        deadline: started + Duration::from_secs_f64(seconds.clamp(0.0, 1e6)),
+        counts: HashMap::new(),
+    };
+    let (status, rounds) = match model.run() {
+        Ok(rounds) => ("done", rounds),
+        Err(Stop::Limit) => ("limit", 0),
+        Err(Stop::Infeasible) => ("infeasible", 0),
+    };
+    let kept = (0..n as u32).filter(|&j| model.col_live[j as usize]).collect();
+    Ok(Presolved {
+        model,
+        kept,
+        given: n,
+        status,
+        rounds,
+        seconds: started.elapsed().as_secs_f64(),
+    })
 }
 
+#[cfg(feature = "python")]
+mod python {
+    use super::*;
+    use pyo3::exceptions::PyValueError;
+
+    #[pyclass(name = "Presolved", module = "jaddle._native")]
+    pub struct PyPresolved {
+        inner: Presolved,
+    }
+
+    type Vector<'py> = Bound<'py, PyArray1<f64>>;
+
+    fn sized(name: &str, held: usize, wanted: usize) -> PyResult<()> {
+        if held == wanted {
+            return Ok(());
+        }
+        Err(PyValueError::new_err(format!("the {name} has {held} entries for {wanted} columns")))
+    }
+
+    #[pymethods]
+    impl PyPresolved {
+        #[getter]
+        fn status(&self) -> &'static str {
+            self.inner.status
+        }
+
+        #[getter]
+        fn rounds(&self) -> usize {
+            self.inner.rounds
+        }
+
+        #[getter]
+        fn seconds(&self) -> f64 {
+            self.inner.seconds
+        }
+
+        /// The reduced model's arrays (rows two-sided, in CSR).
+        fn arrays<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let a = self.inner.arrays();
+            let d = PyDict::new(py);
+            d.set_item("indptr", out(py, a.ptr.iter().map(|&v| v as i64).collect::<Vec<_>>()))?;
+            d.set_item("indices", out(py, a.idx.iter().map(|&v| v as i64).collect::<Vec<_>>()))?;
+            d.set_item("data", out(py, a.val))?;
+            d.set_item("row_lower", out(py, a.row_lower))?;
+            d.set_item("row_upper", out(py, a.row_upper))?;
+            d.set_item("lower", out(py, a.lower))?;
+            d.set_item("upper", out(py, a.upper))?;
+            d.set_item("cost", out(py, a.cost))?;
+            d.set_item("integer", out(py, a.integer))?;
+            let kept: Vec<i64> = self.inner.kept.iter().map(|&j| j as i64).collect();
+            d.set_item("columns", out(py, kept))?;
+            d.set_item("offset", a.offset)?;
+            Ok(d)
+        }
+
+        /// Reductions by rule.
+        fn counts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let d = PyDict::new(py);
+            for (k, v) in self.inner.counts() {
+                d.set_item(k, v)?;
+            }
+            Ok(d)
+        }
+
+        fn postsolve<'py>(
+            &self,
+            py: Python<'py>,
+            x: &Bound<'py, PyAny>,
+        ) -> PyResult<Vector<'py>> {
+            let x = f64s(x)?;
+            sized("point", slice(&x).len(), self.inner.kept.len())?;
+            Ok(out(py, self.inner.postsolve(slice(&x))))
+        }
+
+        fn crush<'py>(&self, py: Python<'py>, x: &Bound<'py, PyAny>) -> PyResult<Vector<'py>> {
+            let x = f64s(x)?;
+            sized("point", slice(&x).len(), self.inner.given)?;
+            Ok(out(py, self.inner.crush(slice(&x))))
+        }
+
+        fn box_of<'py>(
+            &self,
+            py: Python<'py>,
+            low: &Bound<'py, PyAny>,
+            high: &Bound<'py, PyAny>,
+            lower: &Bound<'py, PyAny>,
+            upper: &Bound<'py, PyAny>,
+        ) -> PyResult<(Vector<'py>, Vector<'py>)> {
+            let (low, high, lower, upper) = (f64s(low)?, f64s(high)?, f64s(lower)?, f64s(upper)?);
+            let (low, high, lower, upper) =
+                (slice(&low), slice(&high), slice(&lower), slice(&upper));
+            sized("box", low.len(), self.inner.kept.len())?;
+            sized("box", high.len(), self.inner.kept.len())?;
+            sized("box", lower.len(), self.inner.given)?;
+            sized("box", upper.len(), self.inner.given)?;
+            let (l, u) = self.inner.box_of(low, high, lower, upper);
+            Ok((out(py, l), out(py, u)))
+        }
+
+        fn crush_row<'py>(
+            &self,
+            py: Python<'py>,
+            coef: &Bound<'py, PyAny>,
+            rhs: f64,
+        ) -> PyResult<Option<(Vector<'py>, f64)>> {
+            let coef = f64s(coef)?;
+            sized("row", slice(&coef).len(), self.inner.given)?;
+            Ok(self.inner.crush_row(slice(&coef), rhs).map(|(a, rhs)| (out(py, a), rhs)))
+        }
+    }
+
+    /// `presolve_model` of numpy arrays.
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn presolve<'py>(
+        py: Python<'py>,
+        indptr: &Bound<'py, PyAny>,
+        indices: &Bound<'py, PyAny>,
+        data: &Bound<'py, PyAny>,
+        row_lower: &Bound<'py, PyAny>,
+        row_upper: &Bound<'py, PyAny>,
+        lower: &Bound<'py, PyAny>,
+        upper: &Bound<'py, PyAny>,
+        cost: &Bound<'py, PyAny>,
+        integer: &Bound<'py, PyAny>,
+        rules: u32,
+        work: u64,
+        seconds: f64,
+    ) -> PyResult<PyPresolved> {
+        let (ptr, idx) = (ixs(indptr)?, ixs(indices)?);
+        let (ptr, idx) = (ptr.view(), idx.view());
+        let copy = |v: &Bound<'py, PyAny>| -> PyResult<Vec<f64>> { Ok(slice(&f64s(v)?).to_vec()) };
+        let given = Arrays {
+            ptr: (0..ptr.len()).map(|k| ptr.at(k)).collect(),
+            idx: (0..idx.len()).map(|k| idx.at(k) as u32).collect(),
+            val: copy(data)?,
+            row_lower: copy(row_lower)?,
+            row_upper: copy(row_upper)?,
+            lower: copy(lower)?,
+            upper: copy(upper)?,
+            cost: copy(cost)?,
+            integer: slice(&bools(integer)?).to_vec(),
+            offset: 0.0,
+        };
+        py.detach(|| presolve_model(&given, rules, work, seconds))
+            .map(|inner| PyPresolved { inner })
+            .map_err(PyValueError::new_err)
+    }
+}
+
+#[cfg(feature = "python")]
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<Presolved>()?;
-    m.add_function(wrap_pyfunction!(presolve, m)?)?;
+    m.add_class::<python::PyPresolved>()?;
+    m.add_function(wrap_pyfunction!(python::presolve, m)?)?;
     Ok(())
 }

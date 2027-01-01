@@ -3,9 +3,15 @@
 //! jump and local search), one submodule per family. Each function takes
 //! numpy arrays (no copies when their dtypes already match) and releases
 //! the GIL while it runs.
+//!
+//! All of that is behind the `python` feature. Without it the crate is a
+//! plain Rust library.
+#![cfg_attr(not(feature = "python"), allow(dead_code, unused_imports))]
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
+#[cfg(feature = "python")]
 mod batch;
 mod bound;
 mod common;
@@ -18,6 +24,7 @@ mod propagate;
 mod separate;
 mod simplex;
 
+#[cfg(feature = "python")]
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();

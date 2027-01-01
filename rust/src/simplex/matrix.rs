@@ -43,9 +43,11 @@ fn widen(value: f64, down: bool, continuous: bool) -> f64 {
 
 /// Shared immutable LP data in Jaddle standard form:
 ///
+/// ```text
 ///     min cᵀx
 ///     s.t. A_eq x = b_eq        (rows 0..n_eq)
 ///          A_ineq x <= b_ineq   (rows n_eq..m)
+/// ```
 ///
 /// Internal computational form adds slack variables `s_i` (`n + i`) with
 /// `A x + s = b`, where `s_i in [0, 0]` for `i < n_eq` and `s_i in [0, +inf)`

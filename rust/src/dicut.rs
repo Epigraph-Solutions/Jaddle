@@ -12,7 +12,9 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "python")]
 use numpy::PyArray1;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 use crate::common::*;
@@ -426,6 +428,7 @@ fn find(net: &Network, grow: usize, deadline: Instant) -> Cuts {
     tester.cuts
 }
 
+#[cfg(feature = "python")]
 type Found<'py> = (
     Bound<'py, PyArray1<i64>>,
     Bound<'py, PyArray1<i64>>,
@@ -437,6 +440,7 @@ type Found<'py> = (
 /// cut `k` is `sum over ptr[k]..ptr[k+1] of (coef·y, or x where coef is 0)
 /// >= rhs[k]`. Node `len(demand)` is the outside; `flow` and `open` are the
 /// arcs' `x` and `y`.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn separate<'py>(
@@ -484,6 +488,7 @@ fn separate<'py>(
     ))
 }
 
+#[cfg(feature = "python")]
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(separate, m)?)?;
     Ok(())

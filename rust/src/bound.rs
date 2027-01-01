@@ -8,7 +8,9 @@
 //! for bit; the bound's sum runs in column order where numpy's is
 //! pairwise, so the bounds can differ in the last bits.
 
+#[cfg(feature = "python")]
 use numpy::PyArray1;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 use crate::common::*;
@@ -851,6 +853,7 @@ fn count(v: i64) -> usize {
 }
 
 /// `jaddle_mip.box_bound`: `(bound, rigorous)`.
+#[cfg(feature = "python")]
 #[pyfunction]
 fn box_bound(
     py: Python<'_>,
@@ -867,6 +870,7 @@ fn box_bound(
 
 /// `box_bound` with the continuous variables' bounds widened
 /// (`_BranchAndBound.bound_over`).
+#[cfg(feature = "python")]
 #[pyfunction]
 fn widened_box_bound(
     py: Python<'_>,
@@ -884,6 +888,7 @@ fn widened_box_bound(
 
 /// `jaddle_mip.lagrangian_terms` with `Aᵀ` as CSR arrays: `(−bᵀy, r)`.
 /// `y` is copied, not changed.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn lagrangian_terms<'py>(
@@ -910,6 +915,7 @@ fn lagrangian_terms<'py>(
 /// Fused exact `lagrangian_terms` + `widened_box_bound` in one GIL-released
 /// pass: returns `(constant, r, bound, rigorous)` with `r = c + Aᵀy` summed
 /// in CSR-of-`Aᵀ` order.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn terms_and_widened_bound<'py>(
@@ -945,6 +951,7 @@ fn terms_and_widened_bound<'py>(
 /// clipped, reduced costs at infinite bounds no larger than
 /// `roundoff·(1 + max|c|)` zeroed, continuous bounds widened, and the box
 /// bound. `y_ineq` must hold at least `m − n_eq` entries.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn exact_side_bound(
@@ -1017,6 +1024,7 @@ fn exact_side_bound(
 /// `g` along it changes sign, for `sweeps` passes, or until a pass moves
 /// nothing or the bound reaches `target`. Returns `(y, moves)`; `y` is a
 /// new array.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (c, ptr, idx, val, b, n_eq, y, lower, upper, is_int, sweeps, target, cptr=None, cidx=None))]
 #[allow(clippy::too_many_arguments)]
@@ -1061,6 +1069,7 @@ fn dual_ascent<'py>(
 /// first `full_sweeps` of those over every row and the rest over the rows
 /// of the columns still on the wrong side (`cptr`/`cidx`). Returns `(y,
 /// wrong)`: `wrong` reduced costs still point at an infinite bound.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn dual_sign_fix<'py>(
@@ -1095,6 +1104,7 @@ fn dual_sign_fix<'py>(
     Ok((out(py, y), wrong))
 }
 
+#[cfg(feature = "python")]
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(box_bound, m)?)?;
     m.add_function(wrap_pyfunction!(widened_box_bound, m)?)?;

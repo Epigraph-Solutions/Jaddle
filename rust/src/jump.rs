@@ -17,7 +17,9 @@
 
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "python")]
 use numpy::PyArray1;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 use crate::common::*;
@@ -493,6 +495,7 @@ fn run_k(
 /// The run ends early once `stop` (a `threading.Event`, looked at every
 /// `HALT_SECONDS`) is set or `seconds` have passed; until then neither
 /// changes what it does.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (
     x, w, row_ptr, row_col, row_val, col_ptr, col_row, col_val, row_lower, row_upper, tol,
@@ -570,6 +573,7 @@ fn run<'py>(
 /// `(target, change)` of variable `j`: its jump value and the change in
 /// weighted violation from moving it there. `buf_v`/`buf_w` are scratch of
 /// at least twice the column's length.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(name = "_jump")]
 #[allow(clippy::too_many_arguments)]
@@ -601,6 +605,7 @@ fn jump_py(
     ))
 }
 
+#[cfg(feature = "python")]
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run, m)?)?;
     m.add_function(wrap_pyfunction!(jump_py, m)?)?;

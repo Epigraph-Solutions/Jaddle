@@ -9,7 +9,9 @@
 //! bounds rounded, only clear improvements of a sane size kept, and the
 //! same infeasibility tests.
 
+#[cfg(feature = "python")]
 use numpy::PyArrayMethods;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 use crate::common::*;
@@ -524,6 +526,7 @@ fn probe_chunk_k(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "python")]
 fn rows_of<'a>(
     row_ptr: &'a IxArr,
     row_col: &'a IxArr,
@@ -554,6 +557,7 @@ fn rows_of<'a>(
 
 /// Propagate in place from the variables `seeds` (whose bounds changed).
 /// Returns whether the box is infeasible.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn propagate(
@@ -591,6 +595,7 @@ fn propagate(
 /// `order` gone through, those probed, and for probe `p` and side `s` (0:
 /// `x <= split`) whether it is empty and, when it is not, its implications
 /// `idx`/`lo`/`up` over `ptr[2p + s]:ptr[2p + s + 1]`.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn probe_chunk<'py>(
@@ -744,6 +749,7 @@ const PROBE_CHUNK: usize = 256;
 /// Probes in a row that teach nothing, after which `probe_binaries` stops.
 const PROBE_USELESS: i64 = 2000;
 
+#[cfg(feature = "python")]
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(propagate, m)?)?;
     m.add_function(wrap_pyfunction!(probe_chunk, m)?)?;

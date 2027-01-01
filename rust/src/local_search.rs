@@ -18,6 +18,7 @@
 //! from among its bounds, its current value and the tight values of its
 //! rows.
 
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 use crate::common::*;
@@ -146,6 +147,7 @@ fn local_mip_k(
 /// Up to `iterations` moves of Local-MIP's feasibility search from `x`
 /// (changed in place), with row weights `w` (in place). Returns `(moves,
 /// feasible)`.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn local_mip(
@@ -188,6 +190,7 @@ fn local_mip(
 
 /// Shift each of `cols` in turn (`x` and the activities `act` in place):
 /// see the module docstring.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn shift_values(
@@ -273,6 +276,7 @@ fn shift_values(
     Ok(())
 }
 
+#[cfg(feature = "python")]
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(local_mip, m)?)?;
     m.add_function(wrap_pyfunction!(shift_values, m)?)?;

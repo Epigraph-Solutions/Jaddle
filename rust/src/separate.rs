@@ -13,8 +13,11 @@
 
 use std::collections::HashSet;
 
+#[cfg(feature = "python")]
 use numpy::{PyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyList;
 
 use crate::common::*;
@@ -1391,6 +1394,7 @@ fn separate_k(
 /// cleaned cuts of the rows `rows` (already the tight ones, in order) as
 /// `(family, ptr, idx, coef, rhs)`, cut `k` being family `family[k]`
 /// (`COVER`, `MIR`, `FLOW`, `GUB`) over `idx[ptr[k]:ptr[k + 1]]`.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(signature = (
     rows, x, lower, upper, is_int, is_binary,
@@ -1477,8 +1481,10 @@ fn separate<'py>(
     (out(py, f.family), out(py, f.ptr), out(py, f.idx), out(py, f.coef), out(py, f.rhs)).into_pyobject(py)
 }
 
+#[cfg(feature = "python")]
 type CutLists<'py> = (Bound<'py, PyList>, Bound<'py, PyList>, Bound<'py, PyList>);
 
+#[cfg(feature = "python")]
 fn cut_lists(py: Python<'_>, cuts: Vec<Cut>) -> PyResult<CutLists<'_>> {
     let (idx, coef, rhs) = (PyList::empty(py), PyList::empty(py), PyList::empty(py));
     for (i, c, r) in cuts {
@@ -1491,6 +1497,7 @@ fn cut_lists(py: Python<'_>, cuts: Vec<Cut>) -> PyResult<CutLists<'_>> {
 
 /// `jaddle_mip.cover_cuts`: lists of the cuts' columns, coefficients and
 /// right-hand sides, most violated first.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn cover_cuts<'py>(
@@ -1518,6 +1525,7 @@ fn cover_cuts<'py>(
 
 /// `jaddle_mip.gub_cover_cuts`: lists of the cuts' columns, coefficients
 /// and right-hand sides, most violated first.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn gub_cover_cuts<'py>(
@@ -1545,6 +1553,7 @@ fn gub_cover_cuts<'py>(
 }
 
 /// `jaddle_mip._lift_cover`: `(violated, π)`.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(name = "_lift_cover", signature = (cover, w, z, capacity, floor=None))]
 fn lift_cover_py<'py>(
@@ -1567,6 +1576,7 @@ fn lift_cover_py<'py>(
 }
 
 /// `jaddle_mip._clean_cut`: `(ok, idx, coef, rhs)`.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[pyo3(name = "_clean_cut")]
 #[allow(clippy::type_complexity)]
@@ -1675,6 +1685,7 @@ fn postprocess_cut_k(
 /// `jaddle_mip.postprocess_cut` over many cuts at once: cut `i` has the
 /// entries `ptr[i]..ptr[i+1]` of `idx`/`coef` and right-hand side `rhs[i]`.
 /// Returns the new coefficients (same layout) and right-hand sides.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn postprocess_cuts<'py>(
@@ -1771,6 +1782,7 @@ fn spread_out_k(
     chosen
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn spread_out<'py>(
@@ -2443,6 +2455,7 @@ fn mod_k_cuts_k(
     cuts
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn mod_k_cuts<'py>(
@@ -2477,6 +2490,7 @@ fn mod_k_cuts<'py>(
     cut_lists(py, cuts)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn zero_half_cuts<'py>(
@@ -2730,6 +2744,7 @@ fn gomory_post_lu_k(
     (kinds, cuts)
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn gomory_post_lu<'py>(
@@ -2947,6 +2962,7 @@ fn approx_gomory_post_lu_k(
     cuts
 }
 
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn approx_gomory_post_lu<'py>(
@@ -2997,6 +3013,7 @@ fn approx_gomory_post_lu<'py>(
     cut_lists(py, cuts)
 }
 
+#[cfg(feature = "python")]
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(spread_out, m)?)?;
     m.add_function(wrap_pyfunction!(zero_half_cuts, m)?)?;

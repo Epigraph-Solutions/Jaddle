@@ -3,14 +3,18 @@
 
 use std::cmp::Ordering;
 
+#[cfg(feature = "python")]
 use numpy::{
     Element, PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadwriteArray1,
     PyUntypedArrayMethods,
 };
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyTypeError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 /// `numpy.ascontiguousarray(ob, dtype)`.
+#[cfg(feature = "python")]
 fn contiguous<'py>(ob: &Bound<'py, PyAny>, dtype: &str) -> PyResult<Bound<'py, PyAny>> {
     ob.py()
         .import("numpy")?
@@ -19,6 +23,7 @@ fn contiguous<'py>(ob: &Bound<'py, PyAny>, dtype: &str) -> PyResult<Bound<'py, P
 
 /// `ob` as a contiguous 1-D array of `T` to read: no copy when it already
 /// is one, else converted as numpy converts (`dtype` names `T`).
+#[cfg(feature = "python")]
 pub fn ro<'py, T: Element>(
     ob: &Bound<'py, PyAny>,
     dtype: &str,
@@ -32,16 +37,19 @@ pub fn ro<'py, T: Element>(
     Ok(c.cast_into::<PyArray1<T>>()?.readonly())
 }
 
+#[cfg(feature = "python")]
 pub fn f64s<'py>(ob: &Bound<'py, PyAny>) -> PyResult<PyReadonlyArray1<'py, f64>> {
     ro(ob, "float64")
 }
 
+#[cfg(feature = "python")]
 pub fn bools<'py>(ob: &Bound<'py, PyAny>) -> PyResult<PyReadonlyArray1<'py, bool>> {
     ro(ob, "bool")
 }
 
 /// `ob` as a contiguous 1-D array of `T` changed in place: it must be one
 /// already (`what` names it in the error).
+#[cfg(feature = "python")]
 pub fn rw<'py, T: Element>(
     ob: &Bound<'py, PyAny>,
     what: &str,
@@ -61,11 +69,13 @@ pub fn rw<'py, T: Element>(
 
 /// An index array held for reading: int32 or int64 (others converted to
 /// int64).
+#[cfg(feature = "python")]
 pub enum IxArr<'py> {
     I32(PyReadonlyArray1<'py, i32>),
     I64(PyReadonlyArray1<'py, i64>),
 }
 
+#[cfg(feature = "python")]
 impl<'py> IxArr<'py> {
     pub fn view(&self) -> Ix<'_> {
         match self {
@@ -75,6 +85,7 @@ impl<'py> IxArr<'py> {
     }
 }
 
+#[cfg(feature = "python")]
 pub fn ixs<'py>(ob: &Bound<'py, PyAny>) -> PyResult<IxArr<'py>> {
     if let Ok(a) = ob.cast::<PyArray1<i64>>() {
         if a.is_c_contiguous() {
@@ -126,14 +137,17 @@ impl<'a> Ix<'a> {
     }
 }
 
+#[cfg(feature = "python")]
 pub fn slice<'a, T: Element>(a: &'a PyReadonlyArray1<'_, T>) -> &'a [T] {
     a.as_slice().expect("contiguous")
 }
 
+#[cfg(feature = "python")]
 pub fn slice_mut<'a, T: Element>(a: &'a mut PyReadwriteArray1<'_, T>) -> &'a mut [T] {
     a.as_slice_mut().expect("contiguous")
 }
 
+#[cfg(feature = "python")]
 pub fn out<T: Element>(py: Python<'_>, v: Vec<T>) -> Bound<'_, PyArray1<T>> {
     PyArray1::from_vec(py, v)
 }

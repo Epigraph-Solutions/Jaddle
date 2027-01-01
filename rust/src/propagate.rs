@@ -9,7 +9,9 @@
 //! (column-major) order as the numpy version's `bincount`, so both give the
 //! same bounds bit for bit.
 
+#[cfg(feature = "python")]
 use numpy::PyArray1;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
 
 use crate::common::*;
@@ -437,11 +439,13 @@ fn propagate_changed_k(
     (lower, upper, false)
 }
 
+#[cfg(feature = "python")]
 type Box3<'py> = (Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>, bool);
 
 /// `BoundPropagator.__call__` on CSC arrays (`rows`/`vals` of the entries,
 /// `col_ptr` the column starts). Returns new `(lower, upper, infeasible)`;
 /// the inputs are not changed.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn propagate<'py>(
@@ -483,6 +487,7 @@ fn propagate<'py>(
 /// queued, on infeasibility, or after `max_work` entry visits.
 /// `row_ptr`/`row_cols`/`row_vals` are the rows in CSR. Returns new
 /// `(lower, upper, infeasible)`; the inputs are not changed.
+#[cfg(feature = "python")]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 fn propagate_changed<'py>(
@@ -529,6 +534,7 @@ fn propagate_changed<'py>(
     Ok((out(py, lo), out(py, up), infeasible))
 }
 
+#[cfg(feature = "python")]
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(propagate, m)?)?;
     m.add_function(wrap_pyfunction!(propagate_changed, m)?)?;

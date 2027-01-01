@@ -8,11 +8,17 @@ publish = false
 
 [lib]
 name = "jaddle_native"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+# `python`: the extension module `jaddle._native`. Without it the crate is a
+# plain library, with no Python or numpy in it.
+[features]
+default = ["python"]
+python = ["dep:pyo3", "dep:numpy"]
 
 [dependencies]
-pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }
-numpy = "0.30"
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"], optional = true }
+numpy = { version = "0.30", optional = true }
 
 [profile.release]
 opt-level = 3
