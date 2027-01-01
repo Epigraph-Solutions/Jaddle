@@ -1,6 +1,8 @@
 """``root_lp="lean"`` and ``cut_round_lp="lean"``: the native simplex at the
 root gives the optima HiGHS does."""
 
+import time
+
 import pytest
 
 from jaddle import jaddle_mip as jm
@@ -112,3 +114,15 @@ def test_lean_root_keeps_the_last_solved_round(monkeypatch):
     )
     assert len(calls) >= 2
     assert_solved(result, mip, reference(mip))
+
+
+def test_the_lean_tree_reports_its_lock_times():
+    """The tree's lock is reentrant and counts an outer hold once; the tree's
+    stats have the seconds its threads waited for it and held it."""
+    lock = jm._TimedLock()
+    with lock:
+        with lock:
+            time.sleep(0.02)
+        assert lock.held == 0.0
+    assert 0.02 <= lock.held < 1.0
+    assert lock.waited < 0.02

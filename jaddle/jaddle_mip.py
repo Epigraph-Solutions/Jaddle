@@ -9913,6 +9913,32 @@ class _VertexLane:
             self.thread.join(timeout)
 
 
+class _TimedLock:
+    """The lean tree's lock: a reentrant one that adds up the seconds
+    threads waited for it (``waited``, over all of them) and held it
+    (``held``). Both are written only while it is held."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._depth = 0
+        self._since = 0.0
+        self.waited = self.held = 0.0
+
+    def __enter__(self):
+        asked = time.perf_counter()
+        self._lock.acquire()
+        self._depth += 1
+        if self._depth == 1:
+            self._since = time.perf_counter()
+            self.waited += self._since - asked
+
+    def __exit__(self, *_):
+        self._depth -= 1
+        if not self._depth:
+            self.held += time.perf_counter() - self._since
+        self._lock.release()
+
+
 class _LeanFeed:
     """Rust dual-simplex lean tree (``_lean_tree``) running on CPU cores as a
     cooperative portfolio companion alongside ``tree="jaddle"`` on GPU, or a
@@ -22435,13 +22461,16 @@ class _BranchAndBound:
             return None
         return np.asarray(state[1].primal, np.float64)
 
-    def root_phase(self, name):
+    def root_phase(self, name, least=0.0):
         """A verbose line: the root phase ``name`` has ended, with the time
-        since the last one and since the start."""
+        since the last one and since the start. One under ``least`` seconds
+        gets no line, and its time counts with the next."""
         if not self.verbose:
             return
         now = time.time()
         last = getattr(self, "root_phase_at", None) or self.start
+        if now - last < least:
+            return
         print(f"Root phase {name}: {now - last:.1f}s ({now - self.start:.1f}s in)")
         self.root_phase_at = now
 
@@ -28902,6 +28931,7 @@ class _BranchAndBound:
             print("park_tree needs feed_highs or feed_scip: the tree will not park")
         if self.gpu_jump:
             self.start_gpu_jump()
+        self.root_phase("presolve, search setup and feeds", 0.05)
         try:
             if self.device is None:
                 return self._run()
@@ -29066,11 +29096,13 @@ class _BranchAndBound:
                     )
                     if infeasible:
                         return self.empty_root()
+        self.root_phase("propagation and coefficient tightening", 0.05)
         if self.symmetry and first:
             box = self.break_symmetry(mip, lower, upper)
             if box is None:
                 return self.empty_root()
             mip, lower, upper = self.mip, *box
+            self.root_phase("symmetry", 0.05)
         if self.use_probing and self.propagator is not None and self.probing_budget > 0:
             started = time.time()
             probed = probe(
@@ -29098,9 +29130,11 @@ class _BranchAndBound:
                 return self.empty_root()
             lower, upper = probed.lower, probed.upper
             self.probe_cache = probed.cache
+            self.root_phase("probing", 0.05)
         if first and self.structure_cut_options["dicut"] and not self.disable_jaddle_lb:
             self.add_dicut_rows(mip, lower, upper)
             mip = self.mip
+            self.root_phase("dicut rows", 0.05)
         self.root_lower, self.root_upper = lower, upper
         with np.errstate(invalid="ignore"):
             top = float(
@@ -30037,7 +30071,7 @@ class _BranchAndBound:
         threads = 1 if auto else int(self.lean_threads)
         if before is not None:
             threads = max(threads, before["threads"])
-        lock = threading.RLock()
+        lock = _TimedLock()
         stop = threading.Event()
         self.lean_stats = stats = dict(
             threads=threads, nodes=0, leaves=0, plunges=0, lps=0, lp_seconds=0.0,
@@ -30047,7 +30081,8 @@ class _BranchAndBound:
             gmi_cuts=0, compactions=0, strong_pivots=0, strong_skipped=0,
             conflict_seconds=0.0, conflict_off=0, native_seconds=0.0,
             prop_seconds=0.0, prop_work=0, cutoff_stops=0,
-            node_cut_rounds=0, node_cuts=0,
+            node_cut_rounds=0, node_cuts=0, lock_wait_seconds=0.0,
+            lock_held_seconds=0.0, incumbent_seconds=0.0,
         )
         # Outside the GIL and in all: this tree's own, which size the pool.
         own = ("threads", "seconds", "native_seconds")
@@ -30369,6 +30404,8 @@ class _BranchAndBound:
             if emptied:
                 self.close_all()  # children the workers made after it
             stats["seconds"] = time.time() - started
+            stats["lock_wait_seconds"] += lock.waited
+            stats["lock_held_seconds"] += lock.held
             self.tree_seconds += stats["seconds"]
             self.tree_clock = None
             if before is not None:
@@ -31032,7 +31069,9 @@ class _BranchAndBound:
         split on the integer furthest from its rounding, as the device
         tree's are (``evaluate``). ``warm``: the node's basis and its rows,
         or ``None``."""
+        tried = time.perf_counter()
         feasible = self.try_incumbent(x, "T", None)
+        self.lean_stats["incumbent_seconds"] += time.perf_counter() - tried
         if feasible and self.incumbent is not None:
             # With (nearly) no gap allowed, rounding error is not a gap.
             value = self.incumbent[0]

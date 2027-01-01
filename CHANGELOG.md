@@ -52,6 +52,10 @@
   in popso, all off by default: `cancel_aggregation` (rows summed so that their
   continuous columns cancel), `dicut_cuts` (fixed-charge networks) and
   `network_cuts` (flow networks with integer capacities).
+- `result["lean_tree"]` has `lock_wait_seconds` and `lock_held_seconds` (the
+  tree's lock, over its threads) and `incumbent_seconds`, and the log has lines
+  for what runs before the root LP: presolve and setup, propagation, symmetry,
+  probing and dicut rows, each where it takes 0.05 s or more.
 - `benchmark_mip.py --lean-cuts {off,on,node}`.
 - `benchmark_mip.py --tree {auto,jaddle,lean}`. Its lean runs no longer force
   one thread.
