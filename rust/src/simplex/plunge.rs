@@ -886,21 +886,19 @@ pub fn run_plunge(
             out.closed_leaves.push((cur_bound, true, cur_proven));
             break;
         }
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                out.fallback = Some(PlungeFallback {
-                    lower: cur_lo,
-                    upper: cur_up,
-                    bound: cur_bound,
-                    proven: cur_proven,
-                    depth: cur_depth,
-                    branch: cur_branch,
-                    basis: cur_basis,
-                    is_timeout: true,
-                    lp_seconds: 0.0,
-                });
-                break;
-            }
+        if solver.past(deadline) {
+            out.fallback = Some(PlungeFallback {
+                lower: cur_lo,
+                upper: cur_up,
+                bound: cur_bound,
+                proven: cur_proven,
+                depth: cur_depth,
+                branch: cur_branch,
+                basis: cur_basis,
+                is_timeout: true,
+                lp_seconds: 0.0,
+            });
+            break;
         }
 
         // 1. Solve node LP (reusing hot LU when plunging from parent!).

@@ -8833,6 +8833,53 @@ def _stop_on(highs, stop):
     return highs
 
 
+class _LeanStop(threading.Event):
+    """The lean tree's stop: ``set`` also ends the LPs its workers have under
+    way, native (``watch`` a ``SimplexSession``) or HiGHS's (a ``Highs``).
+    Without it the tree waited for them: on dano3_3, with the lean feed's
+    bound closing the gap while the root's LPs ran, ``solve`` went on for 17 s
+    to a minute after that.
+
+    HiGHS's simplex calls its interrupt callback every iteration, each time
+    taking the GIL (beside a busy Python thread dano3_3's root made 1,474
+    pivots in 8 s, 24,246 without), so it is only switched on to stop: the
+    LP then ends within milliseconds."""
+
+    def __init__(self):
+        super().__init__()
+        spx = _native_simplex()
+        self.flag = None if spx is None else spx.StopFlag()
+        self.highs = []
+
+    def watch(self, solver):
+        """Stop ``solver`` too. Returns it."""
+        if hasattr(solver, "stop_on"):
+            solver.stop_on(self.flag)
+            return solver
+
+        def interrupt(kind, message, out, data_in, user_data):
+            data_in.user_interrupt = True
+
+        solver.setCallback(interrupt, None)
+        self.highs.append(solver)
+        if self.is_set():  # ``set`` may have missed it
+            self._interrupt(solver)
+        return solver
+
+    def set(self):
+        super().set()
+        if self.flag is not None:
+            self.flag.set()
+        for highs in list(self.highs):
+            self._interrupt(highs)
+
+    @staticmethod
+    def _interrupt(highs):
+        import highspy
+
+        highs.startCallback(highspy.cb.HighsCallbackType.kCallbackSimplexInterrupt)
+
+
 # How long a lane's shutdown waits for its running jobs to finish once told
 # to stop (``_wait_stopped``), in seconds: a job that cannot be interrupted
 # (a native separation round, a single time-limited LP) ends within its own
@@ -14846,7 +14893,7 @@ class _BranchAndBound:
         # Published boxes by node uid, for claims on nodes split since
         # (the last ``_NODE_QUEUE_BOXES``).
         self.delegated_boxes = collections.OrderedDict()
-        self.lean_stop = threading.Event()  # the lean tree's, while it runs
+        self.lean_stop = _LeanStop()  # the lean tree's, while it runs
         # Where the tree loop's time goes (``time_accounting``): seconds by
         # step, measured around each step of ``_tree``'s loop.
         self.loop_seconds = collections.defaultdict(float)
@@ -30202,7 +30249,7 @@ class _BranchAndBound:
         if before is not None:
             threads = max(threads, before["threads"])
         lock = _TimedLock()
-        stop = threading.Event()
+        self.lean_stop = stop = _LeanStop()
         self.lean_stats = stats = dict(
             threads=threads, nodes=0, leaves=0, plunges=0, lps=0, lp_seconds=0.0,
             pivots=0, strong_lps=0, strong_seconds=0.0, infeasible=0,
@@ -30320,13 +30367,13 @@ class _BranchAndBound:
                     }
                 spx = _native_simplex()
                 session = (
-                    spx.SimplexSession(tlp)
+                    stop.watch(spx.SimplexSession(tlp))
                     if (spx is not None and tlp is not None)
                     else None
                 )
                 worker_state = {
                     "has_basis": False,
-                    "highs": None if session is not None else _highs_rows(rows["mip"]),
+                    "highs": None if session is not None else stop.watch(_highs_rows(rows["mip"])),
                     "highs_rows": 0 if session is not None else rows["mip"].A.shape[0],
                 }
                 cols = np.arange(n, dtype=np.int32)
@@ -30433,7 +30480,6 @@ class _BranchAndBound:
 
         grow(threads)
         cut_thread = None
-        self.lean_stop = stop
         if cutting and self.tree_cut_async:
 
             def cut_worker():
@@ -31161,7 +31207,7 @@ class _BranchAndBound:
                         max(fbnd, node.bound), fdepth, self.compress(flo, fup), None,
                         fbranch, proven=max(fprov, node.proven),
                     )
-                    if self.out_of_time():
+                    if self.out_of_time() or self.lean_stop.is_set():
                         self.push(fnode)
                         return None
                     if fb_sec >= 0.95 * node_limit and node.lean_timeouts < 3:
@@ -31345,10 +31391,15 @@ class _BranchAndBound:
                 status_str = "time_limit"
                 basis = nb_out
 
+        if not solved_native and self.lean_stop.is_set():
+            with lock:
+                self.push(node)  # unsolved: it keeps the bound
+            return None
+
         def get_highs():
             h = worker_state["highs"]
             if h is None:
-                h = worker_state["highs"] = _highs_rows(mip)
+                h = worker_state["highs"] = self.lean_stop.watch(_highs_rows(mip))
                 worker_state["highs_rows"] = m
             elif worker_state["highs_rows"] < m:
                 old = worker_state["highs_rows"]
@@ -31399,6 +31450,8 @@ class _BranchAndBound:
                     stats["pivots"] += highs.getInfo().simplex_iteration_count
                 if hstatus in (MS.kOptimal, MS.kInfeasible) or self.out_of_time():
                     break
+                if self.lean_stop.is_set():
+                    break
                 if seconds >= 0.95 * limit:
                     break  # ran out of its time: below, not a restart from scratch
                 highs.clearSolver()  # once more, from scratch
@@ -31430,7 +31483,8 @@ class _BranchAndBound:
             return None
         if status_str != "optimal":
             with lock:
-                if self.out_of_time():
+                # Stopped: not a failed LP, whose node closes without a proof.
+                if self.out_of_time() or self.lean_stop.is_set():
                     self.push(node)  # unsolved: it keeps the bound
                     return None
                 if seconds >= 0.95 * limit and node.lean_timeouts < 3:

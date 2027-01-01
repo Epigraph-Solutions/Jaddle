@@ -6,6 +6,7 @@
 //! - O(1) snapshot/rollback for strong branching and cutoff probing
 //! - Rigorous Farkas infeasibility verification & in-loop Lagrangian cutoff
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -208,6 +209,12 @@ pub struct SolveOptions {
     pub cleanup_budget: Option<usize>,
 }
 
+/// Whether `deadline` has passed or `stop` is set.
+fn past(deadline: Option<Instant>, stop: &Option<Arc<AtomicBool>>) -> bool {
+    stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed))
+        || deadline.is_some_and(|dl| Instant::now() >= dl)
+}
+
 impl Default for SolveOptions {
     fn default() -> Self {
         SolveOptions {
@@ -333,6 +340,8 @@ pub struct SimplexSolver {
     /// `lp` without the `cuts` of `node_cuts` (the same one if there are none).
     base_lp: Arc<TreeLp>,
     cuts: Option<Arc<CutRows>>,
+    /// Once set, every solve ends as at its deadline.
+    pub stop: Option<Arc<AtomicBool>>,
     pub lu: LuFactor,
     ws: LuWorkspace,
 
@@ -398,6 +407,11 @@ pub struct SimplexSolver {
 }
 
 impl SimplexSolver {
+    /// Whether a solve with this deadline should end now (`stop`, `past`).
+    pub fn past(&self, deadline: Option<Instant>) -> bool {
+        past(deadline, &self.stop)
+    }
+
     pub fn new(lp: Arc<TreeLp>) -> Self {
         let m = lp.m;
         let n = lp.n;
@@ -434,6 +448,7 @@ impl SimplexSolver {
             basic_up: vec![0.0; m],
             infeas_sq: vec![0.0; m],
             last_farkas: None,
+            stop: None,
             mutated_lu: false,
             stats: SolveStats::default(),
             has_basis: false,
@@ -1944,10 +1959,11 @@ impl SimplexSolver {
         pivots: &mut usize,
     ) -> Result<(), SolveStatus> {
         let (n, m) = (self.lp.n, self.lp.m);
+        let stop = self.stop.clone();
         let stopped = |round: usize, pivots: usize| {
             if pivots >= opts.max_iters {
                 Some(SolveStatus::IterationLimit)
-            } else if round & 63 == 0 && opts.deadline.is_some_and(|dl| Instant::now() >= dl) {
+            } else if round & 63 == 0 && past(opts.deadline, &stop) {
                 Some(SolveStatus::TimeLimit)
             } else {
                 None
@@ -2319,15 +2335,13 @@ impl SimplexSolver {
                 };
             }
             if pivots & 15 == 0 {
-                if let Some(dl) = opts.deadline {
-                    if Instant::now() >= dl {
-                        return SolveOutcome {
-                            status: SolveStatus::TimeLimit,
-                            pivots,
-                            obj: self.obj,
-                            rigorous_bound: None,
-                        };
-                    }
+                if self.past(opts.deadline) {
+                    return SolveOutcome {
+                        status: SolveStatus::TimeLimit,
+                        pivots,
+                        obj: self.obj,
+                        rigorous_bound: None,
+                    };
                 }
             }
 
@@ -2851,7 +2865,7 @@ impl SimplexSolver {
             if pivots >= max_pivots {
                 return Err((pivots, SolveStatus::IterationLimit));
             }
-            if round & 15 == 0 && deadline.is_some_and(|dl| Instant::now() >= dl) {
+            if round & 15 == 0 && self.past(deadline) {
                 return Err((pivots, SolveStatus::TimeLimit));
             }
             let mut q = NONE;

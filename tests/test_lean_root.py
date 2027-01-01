@@ -301,3 +301,75 @@ def test_the_nogood_backlog_is_short(monkeypatch):
     search.collect_nogoods(wait=True)
     assert not search._nogood_jobs
     search._nogood_thread.shutdown()
+
+
+def test_lean_stop_ends_native_and_highs_lps():
+    """A set ``_LeanStop`` ends an LP in either solver, watched before or
+    after it was set."""
+    mip = generalised_assignment()
+    highs = jm._highs_rows(mip)  # a solve no one stops
+    highs.run()
+    assert highs.getModelStatus().name == "kOptimal"
+    for before in (True, False):
+        stop = jm._LeanStop()
+        make = [
+            lambda: jm._native_simplex().SimplexSession(jm._tree_lp(mip)),
+            lambda: jm._highs_rows(mip),
+        ]
+        if before:
+            session, highs = (stop.watch(m()) for m in make)
+            stop.set()
+        else:
+            stop.set()
+            session, highs = (stop.watch(m()) for m in make)
+        out = session.solve_cold(mip.lower, mip.upper, mip.integrality, 25_000, 60.0)
+        assert out[0] == "time_limit"
+        highs.run()
+        assert highs.getModelStatus().name == "kInterrupt"
+
+
+@pytest.mark.parametrize("parked", [False, True])
+@pytest.mark.parametrize("closes", [False, True])
+def test_the_tree_ends_with_its_root_lp_under_way(parked, closes, monkeypatch):
+    """Another search closes the gap while this tree, parked or not, is in its
+    root's LP: the tree does not wait for the LP, and the root, unsolved, goes
+    back to the queue with its bound rather than closing."""
+    native = jm._native_simplex()
+    real, state = native.SimplexSession, {}
+    mip = generalised_assignment()
+    search = jm._BranchAndBound(
+        mip, **{**jm_settings(), "tree": "lean", "lean_threads": 1, "cuts": False,
+                "lean_cuts": False, "park_tree": parked}
+    )
+
+    class Slow:
+        """A session whose first LP lasts until the tree's stop."""
+
+        def __init__(self, lp):
+            self.inner = real(lp)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def solve_cold(self, *args):
+            search.parked = parked
+            state["floor"] = -np.inf if not closes else 1e30
+            if not closes:
+                search.deadline = time.time()  # the other way to end
+            state["ended"] = search.lean_stop.wait(30)
+            return self.inner.solve_cold(*args)
+
+    monkeypatch.setattr(native, "SimplexSession", Slow)
+    search.start = time.time()
+    search.root_lower, search.root_upper = mip.lower.copy(), mip.upper.copy()
+    search.incumbent = (1e6, mip.lower.copy())
+    search.tree_parked = lambda: search.parked
+    search.highs_floor = lambda: state.get("floor", -np.inf)
+    search.tighten_root = lambda: True
+    search.push(jm._Node(-1e6, 0, search.compress(mip.lower, mip.upper), None, None))
+    started = time.time()
+    search._lean_tree()
+    assert state["ended"] and time.time() - started < 20
+    assert search.unresolved_nodes == 0 and search.lean_stats["failed"] == 0
+    assert [node.bound for node in search.open_nodes()] == [-1e6] and not search.lean_active
+    assert search.frontier_bound() == -1e6

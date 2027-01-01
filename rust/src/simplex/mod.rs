@@ -377,6 +377,12 @@ impl PySimplexSession {
         }
     }
 
+    /// Every later call, and one under way, ends as at its time limit once
+    /// `flag` is set.
+    fn stop_on(&mut self, flag: &PyStopFlag) {
+        self.solver.stop = Some(Arc::clone(&flag.set));
+    }
+
     /// Back to the shared LP, without node cuts. Returns whether it had any:
     /// it then has no basis.
     fn drop_cuts(&mut self) -> bool {

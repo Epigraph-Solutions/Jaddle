@@ -71,6 +71,9 @@
   Other roots still get none, as their rows slowed the feed's tree on
   ns1830653. `feed_lean_options={"root_cuts": ...}` takes `True`, `False` or
   `"flat"`.
+- The lean tree no longer waits for the node LPs its threads have under way
+  once the search is over. On dano3_3, whose root LPs are long, the lean feed's
+  bound closed the gap and `solve` went on for 17 s to a minute at a gap of 0%.
 - `jm.solve` ends closer to `max_seconds`: a feasibility jump under way sees
   the end of the search, GPU launches are kept to about 0.25 s, and every lane
   is told to stop before any is waited for. pg5_34 with a 9 s limit ended at

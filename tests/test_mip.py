@@ -9737,11 +9737,18 @@ def test_lean_tree_runs_its_nodes():
 
 
 @pytest.mark.parametrize("threads", [1, 3])
-def test_lean_cuts_add_tree_cuts(threads):
+def test_lean_cuts_add_tree_cuts(threads, monkeypatch):
     """``lean_cuts``: the lean tree separates at its nodes' vertices and
     appends the cuts to its rows (each thread's HiGHS model takes them, and
     the queued nodes' bases are widened to them)."""
-    # Large enough that the tree outlives the cut thread's first round.
+    # Slow enough that the tree outlives the cut thread's first round.
+    batch = jm._BranchAndBound._lean_plunge_batch
+
+    def slow(self, *args):
+        time.sleep(0.03)
+        return batch(self, *args)
+
+    monkeypatch.setattr(jm._BranchAndBound, "_lean_plunge_batch", slow)
     mip = generalised_assignment(seed=7)
     options = dict(LEAN_ONLY, cuts=False, tree_cut_every=1, lean_threads=threads)
     result = solve(mip, **options, lean_cuts=True)

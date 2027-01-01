@@ -367,10 +367,8 @@ pub fn strong_branch(
     let mut y_full = vec![0.0_f64; solver.lp.m];
 
     for &var in chosen {
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                break;
-            }
+        if solver.past(deadline) {
+            break;
         }
         if looking && behind >= look_limit {
             break;
