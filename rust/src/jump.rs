@@ -15,6 +15,8 @@
 //! by 1 and the best variable of a random violated row moves anyway (1% of
 //! the time a random one).
 
+use std::time::{Duration, Instant};
+
 use numpy::PyArray1;
 use pyo3::prelude::*;
 
@@ -23,6 +25,8 @@ use crate::common::*;
 const SAMPLE: usize = 25; // improving variables sampled per step, as in HiGHS
 const INSERTION_SORT_MAX: usize = 64; // interval ends sorted in place up to this many
 const EPS: f64 = 1e-12;
+const HALT_MOVES: i64 = 64; // moves between looks at the clock
+const HALT_SECONDS: f64 = 0.1; // between looks at `stop`, which take the GIL
 const INF: f64 = f64::INFINITY;
 
 #[inline(always)]
@@ -270,6 +274,7 @@ fn run_k(
     improve_abs: f64,
     improve_rel: f64,
     best_x: &mut [f64],
+    mut halt: impl FnMut() -> bool,
 ) -> RunOut {
     let mut rng = Rng::new(seed);
     let m = md.row_lower.len();
@@ -359,7 +364,7 @@ fn run_k(
             }
             continue;
         }
-        if moves >= iterations {
+        if moves >= iterations || (moves % HALT_MOVES == HALT_MOVES - 1 && halt()) {
             break;
         }
         moves += 1;
@@ -484,7 +489,16 @@ fn run_k(
 /// `max(improve_abs, improve_rel·|objective|)` (scaled), and the moves
 /// continue with the weights as they are. `best_x` then holds the best
 /// point found, and `row_upper` (changed in place) its tightened bound.
+///
+/// The run ends early once `stop` (a `threading.Event`, looked at every
+/// `HALT_SECONDS`) is set or `seconds` have passed; until then neither
+/// changes what it does.
 #[pyfunction]
+#[pyo3(signature = (
+    x, w, row_ptr, row_col, row_val, col_ptr, col_row, col_val, row_lower, row_upper, tol,
+    lower, upper, is_int, iterations, seed, improve_row, improve_abs, improve_rel, best_x,
+    stop=None, seconds=None,
+))]
 #[allow(clippy::too_many_arguments)]
 fn run<'py>(
     py: Python<'py>,
@@ -508,6 +522,8 @@ fn run<'py>(
     improve_abs: f64,
     improve_rel: f64,
     best_x: &Bound<'py, PyAny>,
+    stop: Option<Py<PyAny>>,
+    seconds: Option<f64>,
 ) -> PyResult<(i64, bool, Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
     let (mut x, mut w) = (rw::<f64>(x, "x")?, rw::<f64>(w, "w")?);
     let (rp, rc, rv) = (ixs(row_ptr)?, ixs(row_col)?, f64s(row_val)?);
@@ -528,8 +544,25 @@ fn run<'py>(
     if improve_row >= 0 && best.len() != x.len() {
         return Err(pyo3::exceptions::PyValueError::new_err("best_x must be as long as x"));
     }
+    let started = Instant::now();
+    let mut looked = started;
+    let halt = || {
+        let now = Instant::now();
+        if seconds.is_some_and(|s| (now - started).as_secs_f64() >= s) {
+            return true;
+        }
+        let Some(stop) = &stop else { return false };
+        if now - looked < Duration::from_secs_f64(HALT_SECONDS) {
+            return false;
+        }
+        looked = now;
+        // An error here (not an event) never stops the run.
+        Python::attach(|py| {
+            stop.call_method0(py, "is_set").and_then(|set| set.is_truthy(py)).unwrap_or(false)
+        })
+    };
     let o = py.detach(|| {
-        run_k(md, x, w, ru, iterations, seed, improve_row, improve_abs, improve_rel, best)
+        run_k(md, x, w, ru, iterations, seed, improve_row, improve_abs, improve_rel, best, halt)
     });
     Ok((o.moves, o.found, out(py, o.target), out(py, o.score)))
 }

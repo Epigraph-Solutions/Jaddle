@@ -2406,6 +2406,40 @@ def test_native_jump_scores_match_a_fresh_computation(make):
 
 
 @NEEDS_NATIVE
+def test_native_jump_stops_inside_a_call():
+    # ``solve`` waits for the jump, so a call under way must see ``stop`` and
+    # its time limit, and neither may change a run they do not end.
+    from jaddle._native import jump as _jump_native
+
+    # x0 + ... + x9 = 4.5 over binaries: no point meets it.
+    A = sp.csr_matrix(np.ones((1, 10)))
+    C = A.tocsc()
+    rows = (A.indptr, A.indices, A.data, C.indptr, C.indices, C.data)
+    half = np.array([4.5])
+
+    def run(moves, **options):
+        x = np.zeros(10)
+        done, found, _, _ = _jump_native.run(
+            x, np.ones(1), *rows, half, half.copy(), np.array([1e-6]), np.zeros(10),
+            np.ones(10), np.ones(10, bool), moves, 3, -1, 0.0, 0.0, np.empty(0), **options
+        )
+        assert not found
+        return done, x
+
+    never, forever = threading.Event(), 10**12
+    done, x = run(5000)
+    same, y = run(5000, stop=never, seconds=60.0)
+    assert done == same == 5000 and np.array_equal(x, y)
+    started = time.time()
+    assert run(forever, stop=never, seconds=0.2)[0] < forever
+    stop = threading.Event()
+    timer = threading.Timer(0.2, stop.set)
+    timer.start()
+    assert run(forever, stop=stop)[0] < forever
+    assert time.time() - started < 10.0
+
+
+@NEEDS_NATIVE
 @pytest.mark.parametrize("rows", [1, 5, 31, 32, 33, 60])
 def test_native_jump_value_minimises_the_weighted_violation(rows):
     # A continuous column in ``rows`` rows: its jump value must reach the

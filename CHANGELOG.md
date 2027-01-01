@@ -71,6 +71,10 @@
   Other roots still get none, as their rows slowed the feed's tree on
   ns1830653. `feed_lean_options={"root_cuts": ...}` takes `True`, `False` or
   `"flat"`.
+- `jm.solve` ends closer to `max_seconds`: a feasibility jump under way sees
+  the end of the search, GPU launches are kept to about 0.25 s, and every lane
+  is told to stop before any is waited for. pg5_34 with a 9 s limit ended at
+  12.9 s, now at 9.2 s.
 - With `tree="lean"` the root restarts only once 10% of the free integers are
   fixed, up from 2.5%. roll3000 and binkar10_1 spent seconds on second and
   third roots for 3-8%, which the tree puts to better use.

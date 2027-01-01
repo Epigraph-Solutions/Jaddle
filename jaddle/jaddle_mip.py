@@ -7712,8 +7712,9 @@ def _feasibility_jump_host(
     deadline checked between them; each chunk recomputes the activities, which
     keeps rounding error from building up. With ``improve``, the search goes
     on after each point it finds, for better ones (see ``feasibility_jump``),
-    and returns the best. ``stop`` (a ``threading.Event``) ends it between
-    chunks too."""
+    and returns the best. ``stop`` (a ``threading.Event``) ends it too. A
+    chunk under way sees both: on pg5_34 one took 3 s, which ``solve`` then
+    waited for."""
     fj = _native_jump()
     if improve and cutoff is None:
         cutoff = np.inf  # an objective row to tighten once a point is found
@@ -7767,6 +7768,8 @@ def _feasibility_jump_host(
             size,
             (seed * 1_000_003 + chunk) % 2**32,
             *improvement,
+            stop=stop,
+            seconds=None if deadline is None else deadline - time.time(),
         )
         steps += int(moves)
         if found:
@@ -10562,12 +10565,18 @@ class _LeanFeed:
 # and how long the lane's thread sleeps between checks of a running launch.
 _GPU_JUMP_MEMORY_SHARE = 0.25
 _GPU_JUMP_POLL_SECONDS = 0.002
+# A launch cannot be stopped, and ``solve`` waits for the last one, so a
+# launch gets the moves that take about this long, from a short first one:
+# 2,000 moves took 1.5 s on pg5_34.
+_GPU_JUMP_LAUNCH_SECONDS = 0.25
+_GPU_JUMP_FIRST_MOVES = 200
 
 
 class _GpuJumpLane:
     """Feasibility jump chains on a CUDA GPU (``solve(gpu_jump=True)``,
     ``jaddle._jump_cuda``) in a background thread. The thread launches
-    ``moves`` moves on every chain, waits for them (sleeping, so it holds
+    at most ``moves`` moves on every chain, fewer on models where they take
+    over ``_GPU_JUMP_LAUNCH_SECONDS``, waits for them (sleeping, so it holds
     neither the GIL nor the search), lowers the chains' cutoff to the best
     objective it has been told of (``offer``), and keeps each launch's best
     points for the search (``poll``), which checks them as any incumbent.
@@ -10644,6 +10653,7 @@ class _GpuJumpLane:
                 mip.integrality, step / obj_scale, step_rel, x0, self.chains, seed=self.seed,
             )
             told = np.inf
+            moves = min(self.moves_per_launch, _GPU_JUMP_FIRST_MOVES)
             while not self.stop.is_set():
                 with self.lock:
                     offered = self.offered
@@ -10651,10 +10661,14 @@ class _GpuJumpLane:
                     told = offered
                     population.lower_cutoff(told / obj_scale)
                 started = time.perf_counter()
-                population.launch(self.moves_per_launch)
+                population.launch(moves)
+                launched = time.perf_counter()  # the first call compiles
                 while not population.done():
                     time.sleep(_GPU_JUMP_POLL_SECONDS)
-                self.busy_seconds += time.perf_counter() - started
+                ended = time.perf_counter()
+                self.busy_seconds += ended - started
+                fit = moves * _GPU_JUMP_LAUNCH_SECONDS / max(ended - launched, 1e-6)
+                moves = max(1, int(min(fit, 4 * moves, self.moves_per_launch)))
                 self.launches += 1
                 found = population.harvest()
                 self.moves = population.moves()
@@ -29064,10 +29078,12 @@ class _BranchAndBound:
             wait = _INTERRUPT_WAIT if stopped else _SHUTDOWN_WAIT
             for feed in self.feeds:
                 feed.cancel()
-            if self.submip_lane is not None:
-                self.submip_lane.stop.set()
-            if self.workers is not None:
-                self.workers.stop.set()
+            for lane in (
+                self.submip_lane, self.workers, self.gpu_jump_lane, self.exact_lane,
+                self.library_lane, self.probe_lane, self.level_lane,
+            ):
+                if lane is not None:
+                    lane.stop.set()
             for feed in self.feeds:
                 feed.join(_INTERRUPT_WAIT if stopped else 10.0)
             if self.gpu_jump_lane is not None:
