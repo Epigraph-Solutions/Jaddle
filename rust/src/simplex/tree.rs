@@ -14,6 +14,12 @@ use crate::simplex::matrix::TreeLp;
 
 const INF: f64 = f64::INFINITY;
 
+/// The time `seconds` from now, or `None` for no limit: not a number, below
+/// zero, or so long (1e9 s, 30 years) that a `Duration` may not hold it.
+pub fn deadline_in(seconds: f64) -> Option<Instant> {
+    (0.0..1e9).contains(&seconds).then(|| Instant::now() + Duration::from_secs_f64(seconds))
+}
+
 /// Result of a single strong-branching side.
 pub struct StrongSideResult {
     pub var: usize,
@@ -100,11 +106,7 @@ pub fn solve_node(
         Ok(true) => {}
     }
 
-    let deadline = if seconds.is_finite() && seconds >= 0.0 {
-        Some(Instant::now() + Duration::from_secs_f64(seconds))
-    } else {
-        None
-    };
+    let deadline = deadline_in(seconds);
 
     let opts = SolveOptions {
         max_iters,
@@ -197,8 +199,7 @@ pub fn crossover(
     // Only a runaway cleanup should reach the default: finishing one costs
     // less than starting over.
     let budget = cleanup_budget.unwrap_or(10 * solver.lp.m + 1000);
-    let deadline = (seconds.is_finite() && seconds >= 0.0)
-        .then(|| Instant::now() + Duration::from_secs_f64(seconds));
+    let deadline = deadline_in(seconds);
     let opts = SolveOptions {
         max_iters,
         deadline,
@@ -245,11 +246,7 @@ pub fn solve_cold(
     max_iters: usize,
     seconds: f64,
 ) -> NodeSolveResult {
-    let deadline = if seconds.is_finite() && seconds >= 0.0 {
-        Some(Instant::now() + Duration::from_secs_f64(seconds))
-    } else {
-        None
-    };
+    let deadline = deadline_in(seconds);
 
     let opts = SolveOptions {
         max_iters,
@@ -353,7 +350,7 @@ pub fn strong_branch(
     // holds warm DSE weights from solving the parent node LP.
     let snap = solver.snapshot(false)?;
     let node_value = snap.obj_value();
-    let deadline = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
+    let deadline = seconds.and_then(|s| deadline_in(s.max(0.0)));
     let looking = lookahead.is_some();
     let look_limit = lookahead.unwrap_or(usize::MAX);
     let exact_cut = objective_bound.map(|b| (b, roundoff, rc_tol));

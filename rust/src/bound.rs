@@ -87,6 +87,11 @@ pub(crate) fn widened_box_bound_k(
     (constant + total, rigorous)
 }
 
+/// Reduced-cost fixing sets no bound past this. A reduced cost of 1e-15 that
+/// is only rounding gives an unbounded integer a bound of 1e16, and the next
+/// dual bound is then off by rounding times that: it can pass the optimum.
+pub(crate) const MAX_FIXED_BOUND: f64 = 1e9;
+
 /// How far a solution's objective may lie above `bound` and still beat
 /// `cutoff`, for reduced-cost fixing. The cutoff is taken a hair higher, as in
 /// Python's `reduced_cost_tightening`: with no room at all, a reduced cost of

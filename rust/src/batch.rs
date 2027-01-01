@@ -309,13 +309,13 @@ fn rc_tighten_inplace(
         let rj = r[j];
         if rj > 0.0 {
             let nu = (lo[j] + room / rj + 1e-6).floor();
-            if nu.is_finite() && nu < up[j] {
+            if nu.abs() < crate::bound::MAX_FIXED_BOUND && nu < up[j] {
                 up[j] = nu;
                 moved.push(j);
             }
         } else if rj < 0.0 {
             let nl = (up[j] - room / (-rj) - 1e-6).ceil();
-            if nl.is_finite() && nl > lo[j] {
+            if nl.abs() < crate::bound::MAX_FIXED_BOUND && nl > lo[j] {
                 lo[j] = nl;
                 moved.push(j);
             }

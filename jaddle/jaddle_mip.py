@@ -2461,6 +2461,12 @@ class DualPolish:
         return y if moves or moved else None
 
 
+# Reduced-cost fixing sets no bound past this (``bound.rs`` has the same): a
+# reduced cost of 1e-15 that is only rounding gives an unbounded integer a
+# bound of 1e16, and the next dual bound is then off by rounding times that.
+_MAX_FIXED_BOUND = 1e9
+
+
 def reduced_cost_tightening(r, bound, cutoff, lower, upper, integrality):
     """
     Integer bounds tightened by reduced costs: integer values that cannot
@@ -2487,8 +2493,10 @@ def reduced_cost_tightening(r, bound, cutoff, lower, upper, integrality):
         reach = room / np.abs(r)
         new_upper = np.floor(lower + reach + 1e-6)
         new_lower = np.ceil(upper - reach - 1e-6)
-    tighten_upper = ints & (r > 0) & np.isfinite(new_upper) & (new_upper < upper)
-    tighten_lower = ints & (r < 0) & np.isfinite(new_lower) & (new_lower > lower)
+    near = _MAX_FIXED_BOUND
+    with np.errstate(invalid="ignore"):
+        tighten_upper = ints & (r > 0) & (np.abs(new_upper) < near) & (new_upper < upper)
+        tighten_lower = ints & (r < 0) & (np.abs(new_lower) < near) & (new_lower > lower)
     if not (tighten_upper.any() or tighten_lower.any()):
         return lower, upper, False
     lower, upper = lower.copy(), upper.copy()

@@ -561,14 +561,14 @@ impl TreeLp {
                     if rj > 0.0 {
                         let reach = room / rj;
                         let nu = (lower[j] + reach + 1e-6).floor();
-                        if nu.is_finite() && nu < upper[j] {
+                        if nu.abs() < crate::bound::MAX_FIXED_BOUND && nu < upper[j] {
                             upper[j] = nu;
                             rc_moved.push(j);
                         }
                     } else if rj < 0.0 {
                         let reach = room / (-rj);
                         let nl = (upper[j] - reach - 1e-6).ceil();
-                        if nl.is_finite() && nl > lower[j] {
+                        if nl.abs() < crate::bound::MAX_FIXED_BOUND && nl > lower[j] {
                             lower[j] = nl;
                             rc_moved.push(j);
                         }
@@ -692,5 +692,22 @@ impl TreeLp {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounding_in_a_reduced_cost_bounds_nothing() {
+        // min 1e-15 x0 + x1: x0 costs nothing but for rounding.
+        let lp = TreeLp::from_csc(0, 2, 0, vec![1e-15, 1.0], vec![], &[0, 0, 0], &[], &[]);
+        let (mut lower, mut upper) = (vec![0.0; 2], vec![INF; 2]);
+        let (mut r, mut moved) = (vec![0.0; 2], Vec::new());
+        lp.exact_bound_and_rc_fix(
+            &[], &mut lower, &mut upper, &[true; 2], 1e-9, 1e-7, 7.5, &mut r, &mut moved,
+        );
+        assert_eq!((upper, moved), (vec![INF, 7.0], vec![1]));
     }
 }

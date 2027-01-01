@@ -8,7 +8,7 @@
 //! search lock only once per plunge batch instead of 4-5 times per node.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::simplex::dual::{CompactBasis, SimplexSolver, HS_BASIC};
 use crate::simplex::matrix::TreeLp;
@@ -770,11 +770,7 @@ pub fn run_plunge(
     let n = solver.lp.n;
     let m = solver.base_m();
     let n_eq = solver.lp.n_eq;
-    let deadline = if cfg.total_seconds.is_finite() && cfg.total_seconds >= 0.0 {
-        Some(Instant::now() + Duration::from_secs_f64(cfg.total_seconds))
-    } else {
-        None
-    };
+    let deadline = tree::deadline_in(cfg.total_seconds);
 
     let mut out = PlungeOutput {
         nodes: 0,
