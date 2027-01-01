@@ -227,6 +227,9 @@ class _Block:
         h.setOptionValue("output_flag", False)
         h.setOptionValue("threads", 1)
         h.setOptionValue("mip_rel_gap", 0.0)
+        from . import jaddle_mip as jm
+
+        h.setOptionValue("presolve_rule_off", jm._HIGHS_PRESOLVE_RULE_OFF)
         h.passModel(lp)
         self.highs = h
 
@@ -697,6 +700,9 @@ def lagrange_repair(mip, decomposition, x, lower=None, upper=None, seconds=10.0,
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
     h.setOptionValue("time_limit", float(seconds))
+    from . import jaddle_mip as jm
+
+    h.setOptionValue("presolve_rule_off", jm._HIGHS_PRESOLVE_RULE_OFF)
     h.passModel(hh.jaddle_lp_to_highs(mip.lp, is_int))
     n = x.size
     h.changeColsBounds(n, np.arange(n, dtype=np.int32), lo, up)

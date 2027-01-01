@@ -8089,6 +8089,7 @@ def test_highs_rins_and_crossover_in_the_search(make):
     assert result["crossover_finds"] <= result["crossover_calls"]
     off = jm.solve(
         mip, max_seconds=120, batch_size=4, rins_seconds=0, crossover_seconds=0,
+        rens_seconds=0,  # the lane's other user here
         proximity_seconds=0, local_branching_seconds=0, dual_fix_seconds=0,
     )
     assert off["rins_calls"] == off["crossover_calls"] == off["submip_lane_seconds"] == 0
@@ -12945,3 +12946,17 @@ def test_levels_in_the_search_and_its_lean_feed(monkeypatch, search_levels, feed
     assert (feeds[0].level_share is not None) == search_levels
     lane = feeds[0].search.level_lane
     assert lane is None or lane.thread is None or not lane.thread.is_alive()
+
+
+def test_conflict_rows_are_loosened_against_rounding_not_tightened():
+    # A proof with a tiny coefficient on an integer: tightened by 1e-9, the
+    # row read y >= 6e-6, so y >= 1, and cut off the optimum of rococoC10.
+    pool = jm.ConflictPool(2, np.array([True, True]))
+    glb, gub = np.array([0.0, 0.0]), np.array([68000.0, 1.0])
+    r = np.array([-1.6e-4, 1.0])
+    node_upper = np.array([0.0, 1.0])
+    assert pool.add(0.0, r, np.array([0.0, 1.0]), node_upper, glb, gub, "farkas")
+    assert pool.rows[0][0].tolist() == [0, 1]
+    lower, upper, infeasible = pool.propagate(glb.copy(), gub.copy())
+    assert not infeasible
+    assert lower[0] == 0.0

@@ -328,6 +328,13 @@ def _presolve(highs):
     return status
 
 
+# HiGHS 1.16.0's presolve rule of bit 15, left out of every MIP it solves for
+# Jaddle: with it, on unitcal_7 after the native presolve, HiGHS reported
+# 19,738,825 as optimal where a point of 19,636,681 satisfied the model
+# (19,635,558 with presolve off or without the rule).
+_HIGHS_PRESOLVE_RULE_OFF = 1 << 15
+
+
 def _highs_mip(model, highs_options=None):
     """A ``highspy.Highs`` holding ``model`` with its integrality kept."""
     if isinstance(model, MIP):
@@ -336,7 +343,10 @@ def _highs_mip(model, highs_options=None):
         if names is not None:
             # Kept through HiGHS's presolve, for the learned LNS library.
             model.col_names_ = list(names)
-    return jl._highs_model(model, highs_options, relax_integrality=False)
+    highs = jl._highs_model(model, highs_options, relax_integrality=False)
+    if "presolve_rule_off" not in (highs_options or {}):
+        highs.setOptionValue("presolve_rule_off", _HIGHS_PRESOLVE_RULE_OFF)
+    return highs
 
 
 def from_highs(model, presolve=False, highs_options=None):
@@ -1740,7 +1750,7 @@ class ConflictPool:
         rest[idx] = False
         worst = least[rest]
         offset = -constant - worst.sum()
-        offset -= 1e-9 * (1.0 + abs(constant) + np.abs(worst).sum())  # loosen: safe
+        offset += 1e-9 * (1.0 + abs(constant) + np.abs(worst).sum())  # loosen: safe
         self.global_row = (idx, r[idx], float(offset), True)
         return True
 
@@ -1800,7 +1810,7 @@ class ConflictPool:
         rest = ~keep & (r != 0)
         worst = global_least[rest]
         offset = -constant - worst.sum()
-        offset -= 1e-9 * (1.0 + abs(constant) + np.abs(worst).sum())  # loosen: safe
+        offset += 1e-9 * (1.0 + abs(constant) + np.abs(worst).sum())  # loosen: safe
         idx = np.flatnonzero(keep)
         coef = r[idx]
         return self._add_row(
@@ -10771,7 +10781,10 @@ def _block_highs(mip, cols, rows, lower, upper, gap, relax=False):
     if relax:
         options += [("presolve", "off"), ("solver", "simplex")]
     else:
-        options += [("mip_rel_gap", float(gap))]
+        options += [
+            ("mip_rel_gap", float(gap)),
+            ("presolve_rule_off", _HIGHS_PRESOLVE_RULE_OFF),
+        ]
     for option, value in options:
         highs.setOptionValue(option, value)
     highs.passModel(lp)
@@ -12368,6 +12381,7 @@ def _highs_submip(mip, is_int):
             cols.size, cols, np.full(cols.size, highspy.HighsVarType.kInteger)
         )
     highs.setOptionValue("presolve", "on")
+    highs.setOptionValue("presolve_rule_off", _HIGHS_PRESOLVE_RULE_OFF)
     highs.setOptionValue("solver", "choose")
     # One thread, as documented: HiGHS's default sizes its pool to every
     # core, and on bab3 the lane's 24 threads took about 19 of 24 cores
