@@ -8903,6 +8903,10 @@ _SHUTDOWN_WAIT = 30.0
 # there runs to its time limit. On that model ``solve`` took 31 s to return
 # after SIGINT, 10 s of them on ``feed_highs`` and 8 to 20 on the sub-MIP lane.
 _INTERRUPT_WAIT = 1.0
+# The wait for all the outside feeds together once the search has ended. A
+# feed's answer is no longer used, and waiting 10 s for each in turn added
+# 18 s to a 0.7 s solve of cod105.
+_FEED_WAIT = 1.0
 
 
 def _wait_stopped(futures, name, timeout=_SHUTDOWN_WAIT):
@@ -29159,8 +29163,11 @@ class _BranchAndBound:
             ):
                 if lane is not None:
                     lane.stop.set()
+            # One deadline for all the feeds: a solver deaf to its cancel
+            # (HiGHS or SCIP in root work) is left to end on its own.
+            deadline = time.time() + _FEED_WAIT
             for feed in self.feeds:
-                feed.join(_INTERRUPT_WAIT if stopped else 10.0)
+                feed.join(max(0.0, deadline - time.time()))
             if self.gpu_jump_lane is not None:
                 self.gpu_jump_lane.shutdown(wait if stopped else None)
             if self.workers is not None:
