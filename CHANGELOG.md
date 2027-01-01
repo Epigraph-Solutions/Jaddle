@@ -71,6 +71,10 @@
   Other roots still get none, as their rows slowed the feed's tree on
   ns1830653. `feed_lean_options={"root_cuts": ...}` takes `True`, `False` or
   `"flat"`.
+- `park_tree` no longer leaves the tree parked behind a feed that has ended while
+  another one runs on, and a bound is no longer lowered by rounding it to an
+  objective step too fine to matter. On neos-4738912-atrato the two left the
+  search still at a gap of 0.01% until its time limit.
 - The lean tree no longer waits for the node LPs its threads have under way
   once the search is over. On dano3_3, whose root LPs are long, the lean feed's
   bound closed the gap and `solve` went on for 17 s to a minute at a gap of 0%.

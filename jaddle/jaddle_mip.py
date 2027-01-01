@@ -17118,12 +17118,16 @@ class _BranchAndBound:
 
     def round_bound(self, bound):
         """``bound`` rounded up to a multiple of the objective step, less a
-        little against rounding error in the bound itself."""
+        little against rounding error in the bound itself. Once that little is
+        a step or more, rounding cannot raise a bound and it stays as it is:
+        on neos-4738912-atrato (2.8e8, in steps of 1e-4) each call took 0.15
+        off, and the lean feed's bound, rounded twice, missed the cutoff."""
         step = self.objective_step
         if step is None or not np.isfinite(bound):
             return bound
         q = bound / step
-        return step * math.ceil(q - 1e-6 - 1e-9 * abs(q))
+        margin = 1e-6 + 1e-9 * abs(q)
+        return bound if margin >= 1.0 else step * math.ceil(q - margin)
 
     def gap_closed(self, bound):
         """Whether ``bound`` puts the incumbent within the gaps, so the
@@ -17247,8 +17251,9 @@ class _BranchAndBound:
         goes on polling the queues, the heuristic and sub-MIP lanes and
         HiGHS, checkpointing, and checking the bound against the cutoff, so
         HiGHS closing the gap still ends the search. It unparks when
-        ``park_tree`` is turned off (``settings_queue``), HiGHS's search ends
-        without closing it (a time limit or an error), or the tree's bound
+        ``park_tree`` is turned off (``settings_queue``), the search that holds
+        the bound ends without closing it (a time limit or an error, also
+        while another feed runs on), or the tree's bound
         is within the margin again. Checked at most every
         ``_PARK_CHECK_SECONDS``: the frontier bound walks the open nodes."""
         if not self.jaddle_lb_live:
@@ -17274,10 +17279,19 @@ class _BranchAndBound:
         if now - self.park_checked < _PARK_CHECK_SECONDS:
             return self.parked
         self.park_checked = now
-        behind = self.tree_behind_highs()
+        # A finished feed's bound rises no more, so waiting behind it would
+        # end only with the time limit (or another feed's bound passing it).
+        holder = self.floor_holder()
+        ended = holder is not None and holder.done()
+        behind = not ended and self.tree_behind_highs()
         if self.parked:
             if not behind:
-                self.set_parked(False, "the tree's bound is within the margin of HiGHS's")
+                self.set_parked(
+                    False,
+                    f"{getattr(holder, 'name', 'HiGHS')}, which holds the bound, has ended"
+                    f" ({holder.status})" if ended
+                    else "the tree's bound is within the margin of HiGHS's",
+                )
             return self.parked
         if not behind:
             self.park_behind_since = None

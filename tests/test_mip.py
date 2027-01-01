@@ -2,6 +2,7 @@
 
 import collections
 import heapq
+import math
 import threading
 import time
 import types
@@ -10827,6 +10828,45 @@ def test_tree_parks_while_highs_leads():
     search.park_behind_since -= 61.0
     assert check()
     assert search.parked_total() >= 0.0
+
+
+def test_the_tree_does_not_park_behind_a_feed_that_ended():
+    # neos-4738912-atrato: the lean feed ended just short of the cutoff, and
+    # the tree stayed parked behind its bound while HiGHS, far back, ran on.
+    mip = knapsack()
+    search = jm._BranchAndBound(mip, **{**jm_settings(), "park_tree": True, "park_tree_seconds": 0.0})
+    search.objective_step = None
+    search.highs_feed, feed = _FakeFeed(-90.0), _FakeFeed(-5.1)
+    search.lean_feed = feed
+    search.cutoff = lambda box=True: -5.0
+    search.frontier_bound = lambda: -80.0
+    search.incumbent = (-5.0, np.zeros(mip.num_variables))
+
+    def check():
+        search.park_checked = 0.0
+        return search.tree_parked()
+
+    assert check()
+    feed.finished, feed.status = True, "Stopped"
+    assert not check() and "Stopped" in search.park_events[-1][2]
+    assert not check()  # and it stays so
+    search.highs_feed.value = -5.05  # a live feed takes the lead
+    assert check()
+
+
+@pytest.mark.parametrize("step", [1e-4, 0.5, 1.0])
+def test_rounding_a_bound_twice_changes_nothing(step):
+    # A feed's bound is rounded by both searches. With a step far below the
+    # margin against rounding error, each time used to lower it.
+    search = jm._BranchAndBound(knapsack(), **jm_settings())
+    search.objective_step = step
+    for bound in (146601994.7996, -146601994.7996, 251.3, -0.3, 0.0):
+        once = search.round_bound(bound)
+        assert search.round_bound(once) == once
+        assert once >= bound - 1e-6 * step - 1e-9 * abs(bound)
+    assert search.round_bound(251.3) == pytest.approx(math.ceil(251.3 / step - 1e-3) * step)
+    if step == 1e-4:
+        assert search.round_bound(146601994.7996) == 146601994.7996
 
 
 @pytest.mark.parametrize("tree", ["jaddle", "lean"])

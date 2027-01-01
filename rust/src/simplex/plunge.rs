@@ -36,7 +36,9 @@ fn round_bound(bound: f64, step: f64) -> f64 {
         return bound;
     }
     let q = bound / step;
-    step * (q - 1e-6 - 1e-9 * q.abs()).ceil()
+    let margin = 1e-6 + 1e-9 * q.abs();
+    // A margin of a step or more: rounding could only lower the bound.
+    if margin >= 1.0 { bound } else { step * (q - margin).ceil() }
 }
 
 /// Rows `a_i x <= ub_i` (the first `n_eq` are equalities) in both orders:
