@@ -22671,6 +22671,22 @@ class _BranchAndBound:
         print(f"Root phase {name}: {now - last:.1f}s ({now - self.start:.1f}s in)")
         self.root_phase_at = now
 
+    def print_cut_times(self):
+        """A verbose line: where the exact cut rounds' time went."""
+        held = self.exact_cut_stats
+        if not self.verbose or held is None:
+            return
+        parts = {
+            name: held[f"{key}_seconds"]
+            for name, key in (
+                ("LPs", "lp"), ("Gomory cuts", "gomory"),
+                ("separation", "separation"), ("face moves", "moves"),
+            )
+        }
+        parts["the rest"] = max(held["seconds"] - sum(parts.values()), 0.0)
+        split = ", ".join(f"{name} {value:.1f}s" for name, value in parts.items())
+        print(f"Cut rounds ({held['rounds']}): {split}")
+
     def root_exact_terms(self, lower, upper, result):
         """
         The root's Lagrangian terms for reduced-cost fixing of the root box
@@ -29647,6 +29663,7 @@ class _BranchAndBound:
         if cut_loop_due and not self.out_of_time():
             result = self.cut_loop(lower, upper, result)
             self.root_phase("cut rounds")
+            self.print_cut_times()
             if result["stop_reason"] != "interrupted" and self.root_closed():
                 return self.empty_root(self.proven_bound())
             lp =self.node_lp(lower, upper)
