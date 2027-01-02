@@ -46,9 +46,14 @@ def solve(
     lean_threads="auto",
     cuts=True,
     heuristics=True,
+    cutoff=None,
 ):
     """``mip`` (a ``jaddle_mip.MIP``) solved by the native search; the
-    settings are ``jm.solve``'s. Returns its result's main entries."""
+    settings are ``jm.solve``'s, and two more. ``heuristics=False`` leaves out
+    the jumps, dives and sub-MIPs. ``cutoff`` (in the model's own sense) looks
+    only for points better than it; with none there the status is
+    ``"cutoff"`` and the cutoff the bound. Returns ``jm.solve``'s main
+    entries."""
     from jaddle._native import solver
     from jaddle.jaddle_mip import check_mip_start
 
@@ -66,6 +71,8 @@ def solve(
     if start is not None:
         start = np.where(np.isnan(start), np.clip(0.0, mip.lower, mip.upper), start)
     sign = mip.sign
+    if cutoff is not None:
+        cutoff = sign * float(cutoff)
     history = []
 
     def found(x, objective, bound, nodes, seconds, source):
@@ -89,7 +96,7 @@ def solve(
         threads=int(threads), seconds=max_seconds, max_nodes=max_nodes,
         rel_gap=mip_rel_gap, abs_gap=mip_abs_gap, int_tol=integrality_tolerance,
         feas_tol=feasibility_tolerance, presolve=sum(rules) if presolve else 0,
-        cuts=bool(cuts), heuristics=bool(heuristics), verbose=verbose, start=start, line=print, incumbent=found,
+        cuts=bool(cuts), heuristics=bool(heuristics), verbose=verbose, cutoff=cutoff, start=start, line=print, incumbent=found,
     )
     x = out["x"]
     bound = out["bound"]

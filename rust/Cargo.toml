@@ -13,8 +13,16 @@ crate-type = ["cdylib", "rlib"]
 # `python`: the extension module `jaddle._native`. Without it the crate is a
 # plain library, with no Python or numpy in it.
 [features]
+# The `jaddle-mip` command. It cannot link with `python`, which leaves Python's
+# symbols to the interpreter: build it with `--no-default-features`.
+cli = []
 default = ["python"]
 python = ["dep:pyo3", "dep:numpy"]
+
+[[bin]]
+name = "jaddle-mip"
+path = "src/bin/jaddle-mip.rs"
+required-features = ["cli"]
 
 [dependencies]
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"], optional = true }

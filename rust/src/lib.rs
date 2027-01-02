@@ -18,6 +18,7 @@ mod common;
 mod dicut;
 mod jump;
 mod local_search;
+pub mod mps;
 pub mod presolve;
 mod probe;
 mod propagate;

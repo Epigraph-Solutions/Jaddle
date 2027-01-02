@@ -33707,8 +33707,8 @@ def solve(
     ``engine="native"`` runs the whole search in Rust (``rust/src/solver``,
     ``jaddle.native_mip``) in place of the one described here: presolve, root
     LP, cut rounds (``cuts``) and a lean tree on ``lean_threads`` threads with
-    cuts at single nodes, all in one call. It has
-    the settings ``native_mip.SETTINGS`` names; any other that is not at its
+    cuts at single nodes, conflict learning and heuristics, all in one call.
+    It has the settings ``native_mip.SETTINGS`` names; any other that is not at its
     default is refused. Its result holds ``"x"``, ``"objective"``,
     ``"bound"``, ``"gap"``, ``"status"`` (``"unresolved"``: the tree ended
     but for ``"unresolved_nodes"`` whose LPs failed), ``"nodes"``,

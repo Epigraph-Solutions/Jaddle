@@ -475,7 +475,7 @@ fn sub_mip(search: &Search, kind: Kind, turn: &Turn, rng: &mut Rng) -> (Option<f
         return (search.offer(x, kind.letter()), Went::Other);
     }
     let went = match out.status {
-        "infeasible" | "optimal" => Went::Through,
+        "infeasible" | "cutoff" | "optimal" => Went::Through,
         "node_limit" | "time_limit" => Went::Out,
         _ => Went::Other,
     };

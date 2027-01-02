@@ -296,3 +296,39 @@ def test_heuristics_find_a_point_before_the_tree(threads):
     assert result["heuristics"] > 0 and mip.is_feasible(result["x"], 1e-6)
     off = native_mip.solve(mip, lean_threads=threads, max_nodes=50, heuristics=False)
     assert off["heuristics"] == 0 and all(h["source"] == "T" for h in off["history"])
+
+
+@pytest.mark.parametrize("presolve", [True, False])
+def test_cutoff(presolve):
+    from jaddle import native_mip
+
+    mip = mixed(np.random.default_rng(0))
+    best = native_mip.solve(mip, mip_rel_gap=0.0)["objective"]
+    above = native_mip.solve(mip, cutoff=best + 0.5 * mip.sign, mip_rel_gap=0.0, presolve=presolve)
+    assert above["status"] == "optimal"
+    assert above["objective"] == pytest.approx(best, abs=1e-6)
+    none = native_mip.solve(mip, cutoff=best - 0.01 * mip.sign, presolve=presolve)
+    assert none["status"] == "cutoff" and none["x"] is None
+    assert none["bound"] == pytest.approx(best - 0.01 * mip.sign, abs=1e-6)
+
+
+def test_mps_reader_agrees_with_highs(tmp_path):
+    from jaddle._native import solver
+
+    for seed in range(20):
+        mip = [lot_sizing, mixed][seed % 2](np.random.default_rng(seed))
+        highs = jm._highs_rows(mip)
+        path = str(tmp_path / f"{seed}.mps")
+        highs.writeModel(path)
+        got, want = solver.read_mps(path), jm.load(path)
+        A = want.A.tocsr()
+        A.sort_indices()
+        assert got["sign"] == want.sign
+        assert got["offset"] == pytest.approx(want.offset)
+        np.testing.assert_array_equal(got["indptr"], A.indptr)
+        np.testing.assert_array_equal(got["indices"], A.indices)
+        for name, value in [
+            ("data", A.data), ("row_lower", want.row_lower), ("row_upper", want.row_upper),
+            ("lower", want.lower), ("upper", want.upper), ("cost", want.c),
+        ]:
+            np.testing.assert_allclose(got[name], value, rtol=1e-12, err_msg=name)

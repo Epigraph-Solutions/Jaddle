@@ -11,8 +11,11 @@
   threads, with cuts at single nodes, conflict learning, and heuristics: a
   jump beside the root, 1-opt, dives, and sub-MIPs (RENS, RINS and
   neighbourhoods of the best point) that it solves itself. It refuses settings
-  it lacks. Without cuts pk1 runs about
+  it lacks. `jaddle.native_mip.solve` also takes `cutoff` and `heuristics`. Without cuts pk1 runs about
   80,000 nodes/s on 8 threads, where the lean tree runs about 22,000.
+- `jaddle-mip`: the native engine as a command on an MPS file, with no Python.
+  Build it with `cargo build --release --no-default-features --features cli` in
+  `rust/`.
 - `presolve="native"` in `jm.solve`: a presolve of our own, in Rust. It stops
   at a work limit (HiGHS's takes over 10 s on 5 of 63 benchmark models), its
   time counts in `result["seconds"]`, and new incumbents are checked on the

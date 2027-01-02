@@ -24,7 +24,7 @@ use crate::presolve::Arrays;
 #[pyo3(signature = (
     indptr, indices, data, row_lower, row_upper, lower, upper, cost, integer, offset, *,
     threads, seconds, max_nodes, rel_gap, abs_gap, int_tol, feas_tol, presolve, cuts, heuristics, verbose,
-    start=None, line=None, incumbent=None
+    cutoff=None, start=None, line=None, incumbent=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn solve_mip<'py>(
@@ -50,6 +50,7 @@ fn solve_mip<'py>(
     cuts: bool,
     heuristics: bool,
     verbose: bool,
+    cutoff: Option<f64>,
     start: Option<&Bound<'py, PyAny>>,
     line: Option<&Bound<'py, PyAny>>,
     incumbent: Option<&Bound<'py, PyAny>>,
@@ -91,7 +92,7 @@ fn solve_mip<'py>(
         presolve,
         cuts,
         heuristics,
-        cutoff: None,
+        cutoff,
         verbose,
         start: start.map(copy).transpose()?,
     };
@@ -258,9 +259,31 @@ fn conflict_proof<'py>(
     Ok(proof(constant, slice(&r), &at, cutoff, max_nnz).map(|row| (row.idx, row.coef, row.offset)))
 }
 
+/// An MPS file as `mps::read` has it, for the tests: its columns' names, the
+/// objective's sign, and the arrays.
+#[pyfunction]
+fn read_mps<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
+    let held = crate::mps::read(std::fs::File::open(path)?).map_err(PyValueError::new_err)?;
+    let (a, d) = (held.arrays, PyDict::new(py));
+    d.set_item("columns", held.columns)?;
+    d.set_item("sign", held.sign)?;
+    d.set_item("offset", a.offset)?;
+    d.set_item("indptr", out(py, a.ptr.iter().map(|&p| p as i64).collect()))?;
+    d.set_item("indices", out(py, a.idx.iter().map(|&j| j as i64).collect()))?;
+    d.set_item("integer", out(py, a.integer))?;
+    for (name, v) in [
+        ("data", a.val), ("row_lower", a.row_lower), ("row_upper", a.row_upper),
+        ("lower", a.lower), ("upper", a.upper), ("cost", a.cost),
+    ] {
+        d.set_item(name, out(py, v))?;
+    }
+    Ok(d)
+}
+
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_mip, m)?)?;
     m.add_function(wrap_pyfunction!(clique_cuts, m)?)?;
     m.add_function(wrap_pyfunction!(select_cuts, m)?)?;
-    m.add_function(wrap_pyfunction!(conflict_proof, m)?)
+    m.add_function(wrap_pyfunction!(conflict_proof, m)?)?;
+    m.add_function(wrap_pyfunction!(read_mps, m)?)
 }

@@ -112,7 +112,8 @@ pub struct Counters {
 }
 
 pub struct Outcome {
-    /// `"optimal"`, `"infeasible"`, `"unbounded_or_infeasible"`,
+    /// `"optimal"`, `"infeasible"`, `"cutoff"` (nothing is below
+    /// `Options::cutoff`, or the model is infeasible), `"unbounded_or_infeasible"`,
     /// `"time_limit"`, `"node_limit"`, `"interrupted"` or `"unresolved"`: the
     /// tree ended, but for nodes whose LPs failed.
     pub status: &'static str,
@@ -562,7 +563,8 @@ impl<'a> Search<'a> {
 
     /// Offers `x`, its integers rounded and, where that misses a row, its
     /// continuous columns solved for again. Returns the value of the point
-    /// that holds, whether or not it beats the incumbent. Takes the lock.
+    /// that holds, whether or not it beats the incumbent and the cutoff the
+    /// search was given. Takes the lock.
     pub fn offer(&self, x: &[f64], source: char) -> Option<f64> {
         let a = &self.problem.arrays;
         let tol = self.options.feas_tol;
@@ -588,7 +590,7 @@ impl<'a> Search<'a> {
         }
         let value = self.problem.value(&point);
         let worse = |state: &State| {
-            state.incumbent.as_ref().is_some_and(|h| value >= h.0 - 1e-12 * (1.0 + h.0.abs()))
+            value >= state.initial_cutoff || state.incumbent.as_ref().is_some_and(|h| value >= h.0 - 1e-12 * (1.0 + h.0.abs()))
         };
         if worse(&self.lock()) {
             return Some(found);
@@ -754,6 +756,9 @@ impl<'a> Search<'a> {
                 state.lp = done.lp;
                 state.tighten_root(self);
             }
+            let whole: Vec<usize> = (0..a.integer.len()).filter(|&j| a.integer[j]).collect();
+            let fixed = whole.iter().filter(|&&j| state.root.lower[j] >= state.root.upper[j]).count();
+            self.say(format!("Root: {fixed} of {} integers fixed", whole.len()));
             state.counters.root_seconds = self.started.elapsed().as_secs_f64();
             if let Some((bound, proven)) = state.active[0].take() {
                 (node.bound, node.proven) = (bound, proven);
@@ -870,13 +875,19 @@ pub fn solve(
         (out.presolve, out.presolved) = (presolve, presolved);
         out.start_accepted = accepted;
         out.seconds = started.elapsed().as_secs_f64();
+        // The cutoff stands for a point it does not have.
+        if let (Some(cutoff), "infeasible", true) = (options.cutoff, out.status, presolve != "infeasible") {
+            out.status = "cutoff";
+            out.bound = out.bound.min(cutoff);
+            out.search_bound = out.search_bound.min(cutoff);
+        }
         // The start stands where the search found nothing better.
         if let Some(x) = &start {
             let value = objective(&given, x);
             if out.x.is_none() || value < out.objective {
                 out.x = Some(x.clone());
                 out.objective = value;
-                if out.status == "infeasible" {
+                if matches!(out.status, "infeasible" | "cutoff") {
                     out.status = "optimal";
                 }
                 let gap = options.abs_gap.max(options.rel_gap * value.abs());

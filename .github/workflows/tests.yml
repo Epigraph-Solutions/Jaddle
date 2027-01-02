@@ -29,7 +29,7 @@ jobs:
       - name: The native kernels are built
         run: python -c "import jaddle._native"
       - name: The native crate without Python
-        run: cargo test --manifest-path rust/Cargo.toml --no-default-features
+        run: cargo test --manifest-path rust/Cargo.toml --no-default-features --features cli
       - name: Run tests
         run: python -m pytest -v
 
