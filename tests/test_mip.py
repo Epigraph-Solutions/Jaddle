@@ -3,6 +3,7 @@
 import collections
 import heapq
 import math
+import os
 import threading
 import time
 import types
@@ -12761,6 +12762,131 @@ def test_scip_feed_point_with_multi_aggregated_variables():
     assert stats["callback_errors"] == 0, stats
     assert feed.solutions_fed == 1, stats
     assert feed.optimal(), stats
+
+
+@pytest.mark.parametrize("make", [knapsack, facility_location])
+def test_scip_race_matches_reference(make, tmp_path):
+    pytest.importorskip("pyscipopt")
+    mip = make()
+    ref = reference(mip)
+    result = solve(
+        mip, feed_scip=True, feed_scip_threads=3, scip_feed_log=str(tmp_path / "scip.log")
+    )
+    assert_solved(result, mip, ref)
+    feed = result["scip_feed"]
+    assert feed["threads"] == len(feed["racers"]) == 3
+    assert [r["profile"] for r in feed["racers"]] == ["default", "cuts", "no_heuristics"]
+    assert feed["callback_errors"] == 0, feed
+    assert feed["bound"] <= ref + 1e-6 * (1 + abs(ref))
+
+
+def test_scip_race_maximisation_offset():
+    pytest.importorskip("pyscipopt")
+    base = facility_location()
+    mip = jm.MIP(base.lp, base.integrality, offset=3.0, maximise=True)
+    ref = reference(mip)
+    result = solve(mip, feed_scip=True, feed_scip_threads=3, disable_jaddle_lb=True)
+    assert_solved(result, mip, ref)
+    feed = result["scip_feed"]
+    assert feed["status"] == "Optimal", feed
+    assert abs(feed["bound"] - ref) <= 1e-6 * (1 + abs(ref))
+
+
+def test_scip_race_every_profile_and_log(tmp_path):
+    # Each racer alone, to the end: its settings are valid and keep the proof.
+    pytest.importorskip("pyscipopt")
+    mip = facility_location()
+    ref = reference(mip)
+    threads = len(jm._SCIP_PROFILES) + 1
+    race = jm._ScipRace(mip, 1e-9, 0.0, False, log_file=tmp_path / "scip.log", threads=threads)
+    for racer in race.racers:
+        racer.on_end = None
+    race.start()
+    race.join(60.0)
+    for racer in race.racers:
+        assert racer.optimal(), racer.stats()
+        assert mip.sign * (racer.bound() + mip.offset) == pytest.approx(ref, rel=1e-6)
+    assert race.racers[-1].profile == "default" and race.racers[-1].seed == threads - 1
+    for name in ["scip.log", *(f"scip.{k}.log" for k in range(1, threads))]:
+        assert "presolving" in (tmp_path / name).read_text()
+
+
+def test_scip_race_infeasible():
+    pytest.importorskip("pyscipopt")
+    # x + y = 1.5 over binaries.
+    lp = jl.LP(
+        c=np.ones(2), A_eq=sp.csc_matrix(np.ones((1, 2))), b_eq=np.array([1.5]),
+        A_ineq=sp.csc_matrix((0, 2)), b_ineq=np.zeros(0),
+        lower_bounds=np.zeros(2), upper_bounds=np.ones(2),
+    )
+    race = jm._ScipRace(jm.MIP(lp, np.ones(2, bool)), 1e-9, 0.0, False, threads=2)
+    race.start()
+    race.join(30.0)
+    assert race.done() and race.infeasible() and not race.optimal(), race.stats()
+    assert race.status == "Infeasible"
+
+
+def test_scip_race_relays_points_and_stops_the_rest():
+    pytest.importorskip("pyscipopt")
+    mip = knapsack()
+    race = jm._ScipRace(mip, 1e-9, 0.0, False, threads=3)
+    first, second, third = race.racers
+    x = np.zeros(mip.num_variables)
+    first.on_point(x, -1.0)
+    assert first.pending is None  # not echoed
+    assert second.pending[0] == third.pending[0] == -1.0
+    # Worse points are not passed on again.
+    second.on_point(x, -0.5)
+    assert first.pending[0] == -0.5 and third.pending[0] == -1.0
+    first.start()
+    first.join(30.0)
+    assert race.optimal() and race.done(), race.stats()
+    assert second.cancelled and third.cancelled and not first.cancelled
+    second.start()
+    third.start()
+    race.join(30.0)
+    assert race.threads == 0 and race.status == "Optimal"
+
+
+def test_scip_race_goes_on_without_a_failed_racer(monkeypatch):
+    pytest.importorskip("pyscipopt")
+
+    def broken(model):
+        raise RuntimeError("no such setting")
+
+    monkeypatch.setitem(jm._SCIP_PROFILES, "cuts", broken)
+    race = jm._ScipRace(knapsack(), 1e-9, 0.0, False, threads=2)
+    race.start()
+    race.join(30.0)
+    assert race.racers[1].status.startswith("error")
+    assert race.optimal(), race.stats()
+
+
+def test_scip_race_bound_options_and_file():
+    pytest.importorskip("pyscipopt")
+    options = {"randomization/randomseedshift": 7}
+    race = jm._ScipRace(knapsack(), 1e-9, 0.0, False, options=options, threads=2)
+    path = race.racers[1].source.path
+    race.racers[1].build()
+    assert not os.path.exists(path)  # gone with its last reader
+    for racer in race.racers:
+        assert racer.model.getParam("randomization/randomseedshift") == 7
+    race.racers[0].dual_bound, race.racers[1].dual_bound = -50.0, -20.0
+    assert race.bound() == -20.0 and race.stats()["holder"] == 1
+    race.distrust("test")
+    assert race.bound() == -np.inf and race.stats()["holder"] is None
+
+
+def test_feed_scip_threads_option():
+    settings = jm_settings()
+    search = jm._BranchAndBound(knapsack(), **dict(settings, feed_scip_threads=1))
+    assert search.scip_feed_kind is jm._ScipFeed
+    search = jm._BranchAndBound(knapsack(), **dict(settings, feed_scip_threads=2))
+    assert search.scip_feed_kind.func is jm._ScipRace
+    for bad in (0, -1, 1.5, True, "many", None):
+        with pytest.raises(ValueError, match="feed_scip_threads"):
+            jm._scip_feed_threads(bad)
+    assert 1 <= jm._scip_feed_threads("auto") <= 4
 
 
 def test_feed_logs_written(tmp_path):

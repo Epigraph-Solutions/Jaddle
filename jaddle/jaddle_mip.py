@@ -41,6 +41,7 @@ import signal
 import threading
 import time
 import types
+import weakref
 
 import jax
 import jax.numpy as jnp
@@ -9661,31 +9662,40 @@ class _HighsFeed:
         }
 
 
-def _scip_model(mip):
-    """A ``pyscipopt.Model`` of ``mip`` and its variables in column order.
-    Goes through an MPS file written by HiGHS (``to_highs``): building
-    row by row from Python is slow on big models. The objective constant is
-    checked against the MIP's and corrected if the reader disagrees."""
-    import highspy
-    import tempfile
+class _ScipSource:
+    """``mip`` as an MPS file written by HiGHS (``to_highs``), for
+    ``_scip_model``: building row by row from Python is slow on big models.
+    The file goes with the last reference to this object."""
 
+    def __init__(self, mip):
+        import highspy
+        import tempfile
+
+        h = highspy.Highs()
+        h.setOptionValue("output_flag", False)
+        h.passModel(to_highs(mip))
+        fd, self.path = tempfile.mkstemp(suffix=".mps")
+        os.close(fd)
+        weakref.finalize(self, os.unlink, self.path)
+        h.writeModel(self.path)
+        # As HiGHS wrote them: its own names, or ``c<j>`` when it has none.
+        self.names = list(h.getLp().col_names_) or [f"c{j}" for j in range(mip.num_variables)]
+
+
+def _scip_model(mip, source=None):
+    """A ``pyscipopt.Model`` of ``mip`` and its variables in column order,
+    read from ``source`` (a ``_ScipSource``; its own by default). The
+    objective constant is checked against the MIP's and corrected if the
+    reader disagrees."""
     from pyscipopt import Model
 
-    h = highspy.Highs()
-    h.setOptionValue("output_flag", False)
-    h.passModel(to_highs(mip))
-    fd, path = tempfile.mkstemp(suffix=".mps")
-    os.close(fd)
-    try:
-        h.writeModel(path)
-        model = Model()
-        model.hideOutput()
-        model.readProblem(path)
-    finally:
-        os.unlink(path)
-    # ``getVars`` is not in the file's order: match by name, as HiGHS wrote
-    # them (its own names, or ``c<j>`` when the model has none).
-    names = list(h.getLp().col_names_) or [f"c{j}" for j in range(mip.num_variables)]
+    if source is None:
+        source = _ScipSource(mip)
+    model = Model()
+    model.hideOutput()
+    model.readProblem(source.path)
+    # ``getVars`` is not in the file's order: match by name.
+    names = source.names
     by_name = {v.name: v for v in model.getVars()}
     xs = [by_name.get(name) for name in names]
     if any(v is None for v in xs):
@@ -9710,10 +9720,13 @@ def _make_plugins(feed):
         def eventinit(self):
             self.model.catchEvent(SCIP_EVENTTYPE.BESTSOLFOUND, self)
             self.model.catchEvent(SCIP_EVENTTYPE.NODESOLVED, self)
+            # Only to answer ``cancel`` during the root's cut rounds.
+            self.model.catchEvent(SCIP_EVENTTYPE.LPSOLVED, self)
 
         def eventexit(self):
             self.model.dropEvent(SCIP_EVENTTYPE.BESTSOLFOUND, self)
             self.model.dropEvent(SCIP_EVENTTYPE.NODESOLVED, self)
+            self.model.dropEvent(SCIP_EVENTTYPE.LPSOLVED, self)
 
         def eventexec(self, event):
             # An exception here would end SCIP's whole solve: count it instead.
@@ -9726,6 +9739,8 @@ def _make_plugins(feed):
             m = self.model
             if feed.cancelled:
                 m.interruptSolve()
+                return
+            if event.getType() == SCIP_EVENTTYPE.LPSOLVED:
                 return
             bound = m.getDualbound()
             nodes = int(m.getNNodes())
@@ -9742,8 +9757,13 @@ def _make_plugins(feed):
                     return
                 sol = m.getBestSol()
                 x = np.fromiter((m.getSolVal(sol, v) for v in feed.xs), np.float64, len(feed.xs))
+                value = feed.min_form(m.getSolObjVal(sol))
                 with feed.lock:
                     feed.received.append(x)
+                    # No worse point is worth trying from here on.
+                    feed.offered_value = min(feed.offered_value, value)
+                if feed.on_point is not None:
+                    feed.on_point(x, value)
 
     class In(Heur):
         """Search -> SCIP: the pending incumbent, tried at the next node."""
@@ -9794,21 +9814,22 @@ class _ScipFeed:
     incumbents (``solve(feed_scip=True)``). Same contract as ``_HighsFeed``:
     ``offer``/``poll``/``bound`` in min form without the offset."""
 
-    def __init__(self, mip, rel_gap, abs_gap, verbose, time_limit=None, options=None, log_file=None):
+    def __init__(
+        self, mip, rel_gap, abs_gap, verbose, time_limit=None, options=None, log_file=None,
+        profile=None, seed=0, source=None, build=True,
+    ):
+        """The last four are a racer's (``_ScipRace``): its ``_SCIP_PROFILES``
+        name and seed, the MPS file it shares, and whether to build the model
+        here or on the feed's own thread."""
         self.mip = mip
-        self.model, self.xs = _scip_model(mip)
-        if log_file:
-            # SCIP's own log to a file (``scip_feed_log``); the console stays quiet.
-            self.model.setLogfile(str(log_file))
-        settings = {
-            "limits/gap": float(rel_gap),
-            "limits/absgap": float(abs_gap),
-        }
-        if time_limit is not None:
-            settings["limits/time"] = max(float(time_limit), 0.0)
-        settings.update(options or {})
-        for name, value in settings.items():
-            self.model.setParam(name, value)
+        self.gaps = {"limits/gap": float(rel_gap), "limits/absgap": float(abs_gap)}
+        self.deadline = None if time_limit is None else time.time() + float(time_limit)
+        self.options = dict(options or {})
+        self.log_file = log_file
+        self.profile, self.seed, self.source = profile, int(seed), source
+        self.model = self.xs = None
+        self.on_point = None  # called with each point SCIP finds, and its value
+        self.on_end = None  # called on the feed's thread once ``status`` is set
         self.lock = threading.Lock()
         self.pending = None
         self.offered_value = np.inf
@@ -9825,6 +9846,28 @@ class _ScipFeed:
         self.status = None
         self.contradiction = None
         self.thread = None
+        if build:
+            self.build()
+
+    def build(self):
+        """SCIP's model with its settings and callbacks."""
+        source, self.source = self.source, None
+        self.model, self.xs = _scip_model(self.mip, source)
+        if self.log_file:
+            # SCIP's own log to a file (``scip_feed_log``); the console stays quiet.
+            self.model.setLogfile(str(self.log_file))
+        # Before ``includeHeur``: a profile that turns the heuristics off
+        # would take ``In`` with them.
+        if self.profile is not None:
+            _SCIP_PROFILES[self.profile](self.model)
+        settings = dict(self.gaps)
+        if self.seed:
+            settings["randomization/randomseedshift"] = self.seed
+        if self.deadline is not None:
+            settings["limits/time"] = max(self.deadline - time.time(), 0.0)
+        settings.update(self.options)
+        for name, value in settings.items():
+            self.model.setParam(name, value)
         out, heur, timing = _make_plugins(self)
         self.model.includeEventhdlr(out, "jaddle_out", "points and bound to jaddle")
         self.model.includeHeur(
@@ -9864,6 +9907,11 @@ class _ScipFeed:
     def start(self):
         def run():
             try:
+                if self.model is None:
+                    self.build()
+                if self.cancelled:
+                    self.status = "userinterrupt"
+                    return
                 self.model.optimizeNogil()
                 status = self.model.getStatus()
                 # SCIP stops at the gap limit with "gaplimit"; HiGHS calls
@@ -9881,6 +9929,9 @@ class _ScipFeed:
                             self.dual_bound = max(self.dual_bound, value)
             except Exception as error:
                 self.status = f"error: {error}"
+            finally:
+                if self.on_end is not None:
+                    self.on_end()
 
         self.thread = threading.Thread(target=run, name="jaddle-scip-feed", daemon=True)
         self.thread.start()
@@ -9900,7 +9951,7 @@ class _ScipFeed:
             self.dual_bound = -np.inf
 
     def cancel(self):
-        # Answered at SCIP's next event (node solved); no cross-thread call.
+        # Answered at SCIP's next event (LP or node solved); no cross-thread call.
         self.cancelled = True
 
     def join(self, timeout=10.0):
@@ -9919,6 +9970,189 @@ class _ScipFeed:
             "solutions_received": self.solutions_received,
             "contradiction": self.contradiction,
         }
+
+
+def _scip_emphasis(name):
+    def apply(model):
+        from pyscipopt import SCIP_PARAMEMPHASIS
+
+        model.setEmphasis(getattr(SCIP_PARAMEMPHASIS, name), quiet=True)
+
+    return apply
+
+
+def _scip_cuts(model):
+    from pyscipopt import SCIP_PARAMSETTING
+
+    model.setSeparating(SCIP_PARAMSETTING.AGGRESSIVE)
+
+
+def _scip_no_heuristics(model):
+    from pyscipopt import SCIP_PARAMSETTING
+
+    model.setHeuristics(SCIP_PARAMSETTING.OFF)
+
+
+# ``_ScipRace``: the racers' settings, in turn. They favour the bound, as the
+# search has the heuristics. Racers past the last start over with a new seed.
+_SCIP_PROFILES = {
+    "default": lambda model: None,
+    "cuts": _scip_cuts,
+    "no_heuristics": _scip_no_heuristics,
+    "proof": _scip_emphasis("PHASEPROOF"),
+    "easycip": _scip_emphasis("EASYCIP"),
+}
+
+
+def _scip_feed_threads(threads):
+    """``feed_scip_threads`` as a number."""
+    if threads == "auto":
+        return max(1, min(4, (os.cpu_count() or 2) // 2))
+    if isinstance(threads, bool) or not isinstance(threads, (int, np.integer)) or threads < 1:
+        raise ValueError(
+            f"feed_scip_threads must be 'auto' or an integer of at least 1, not {threads!r}"
+        )
+    return int(threads)
+
+
+class _ScipRace:
+    """Several SCIPs on the MIP, a thread each, as one feed
+    (``solve(feed_scip=True, feed_scip_threads=4)``): ``_ScipFeed``s that
+    differ in seed and settings (``_SCIP_PROFILES``).
+
+    SCIP's own concurrent mode would not do: PySCIPOpt's ``solveConcurrent``
+    holds the GIL throughout, and its solvers do not raise our events.
+
+    Each racer passes its points straight to the others. The feed's bound is
+    the best of theirs, as each holds for the whole MIP, and the first to
+    finish the search ends it and cancels the rest."""
+
+    name, source, mark = "SCIP", "m", "s"
+
+    def __init__(
+        self, mip, rel_gap, abs_gap, verbose, time_limit=None, options=None, log_file=None,
+        threads=2,
+    ):
+        self.mip = mip
+        self.contradiction = None
+        self.cancelled = False
+        source = _ScipSource(mip)
+        profiles = list(_SCIP_PROFILES)
+        self.racers = []
+        for k in range(threads):
+            log = log_file
+            if log_file and k:
+                stem, end = os.path.splitext(str(log_file))
+                log = f"{stem}.{k}{end}"
+            # The first is built here, so that a bad option shows at once.
+            # The others read the file on their own threads meanwhile.
+            racer = _ScipFeed(
+                mip, rel_gap, abs_gap, verbose, time_limit, options, log,
+                profile=profiles[k % len(profiles)], seed=k, source=source, build=not k,
+            )
+            racer.on_point = functools.partial(self._relay, racer)
+            racer.on_end = functools.partial(self._ended, racer)
+            self.racers.append(racer)
+
+    def _relay(self, racer, x, value):
+        for other in self.racers:
+            if other is not racer:
+                other.offer(x, value)
+
+    def _ended(self, racer):
+        # ``optimal()`` is only so once the racer's thread has ended.
+        if racer.status in ("Optimal", "Infeasible"):
+            for other in self.racers:
+                if other is not racer:
+                    other.cancel()
+
+    def _winner(self):
+        """The racer that has finished the search, or None."""
+        for racer in self.racers:
+            if racer.optimal() or racer.infeasible():
+                return racer
+        return None
+
+    def offer(self, x, value):
+        for racer in self.racers:
+            racer.offer(x, value)
+
+    def poll(self):
+        return [x for racer in self.racers for x in racer.poll()]
+
+    def bound(self):
+        if self.contradiction:
+            return -np.inf
+        return max(racer.bound() for racer in self.racers)
+
+    @property
+    def nodes(self):
+        return sum(racer.nodes for racer in self.racers)
+
+    @property
+    def threads(self):
+        """Those of the racers still at work."""
+        return sum(not racer.done() for racer in self.racers)
+
+    @property
+    def status(self):
+        winner = self._winner()
+        if winner is not None:
+            return winner.status
+        if not self.done():
+            return None
+        ended = [str(racer.status) for racer in self.racers]
+        return next((s for s in ended if not s.startswith("error")), ended[0])
+
+    def start(self):
+        for racer in self.racers:
+            racer.start()
+
+    def done(self):
+        return self._winner() is not None or all(racer.done() for racer in self.racers)
+
+    def optimal(self):
+        winner = self._winner()
+        return winner is not None and winner.optimal()
+
+    def infeasible(self):
+        winner = self._winner()
+        return winner is not None and winner.infeasible()
+
+    def distrust(self, reason):
+        self.contradiction = reason
+        for racer in self.racers:
+            racer.distrust(reason)
+
+    def cancel(self):
+        self.cancelled = True
+        for racer in self.racers:
+            racer.cancel()
+
+    def join(self, timeout=10.0):
+        until = time.time() + timeout
+        for racer in self.racers:
+            racer.join(max(0.0, until - time.time()))
+
+    def stats(self):
+        each = [dict(racer.stats(), profile=racer.profile) for racer in self.racers]
+        bounds = [racer.bound() for racer in self.racers]
+        out = {
+            "status": self.status,
+            "bound": self.mip.sign * (self.bound() + self.mip.offset),
+            # Which racer's bound that is.
+            "holder": int(np.argmax(bounds)) if np.isfinite(self.bound()) else None,
+            "threads": len(self.racers),
+            "nodes": self.nodes,
+            "last_callback_error": next(
+                (e["last_callback_error"] for e in each if e["last_callback_error"]), None
+            ),
+            "contradiction": self.contradiction,
+            "racers": each,
+        }
+        for key in ("solutions_fed", "solutions_refused", "callback_errors", "solutions_received"):
+            out[key] = sum(e[key] for e in each)
+        return out
 
 
 # ``tree="auto"``: what the lean tree that wins the race hands over
@@ -15272,6 +15506,7 @@ class _BranchAndBound:
         highs_feed_options=None,
         feed_scip=False,
         scip_feed_options=None,
+        feed_scip_threads=1,
         feed_lean=False,
         feed_lean_threads=None,
         feed_lean_cuts=True,
@@ -15334,6 +15569,12 @@ class _BranchAndBound:
         )
         self.highs_feed_options = highs_feed_options
         self.scip_feed_options = scip_feed_options
+        # One SCIP, or several that race.
+        threads = _scip_feed_threads(feed_scip_threads)
+        self.scip_feed_kind = _ScipFeed
+        if threads > 1:
+            self.scip_feed_kind = functools.partial(_ScipRace, threads=threads)
+            self.scip_feed_kind.name = _ScipRace.name  # for ``start_feed``
         self.feed_lean_options = dict(feed_lean_options or {})
         if feed_lean_threads is not None:
             self.feed_lean_options["threads"] = feed_lean_threads
@@ -17210,7 +17451,7 @@ class _BranchAndBound:
             )
         if self.feed_scip:
             self.scip_feed = self.start_feed(
-                _ScipFeed, self.scip_feed_options, self.scip_feed_log
+                self.scip_feed_kind, self.scip_feed_options, self.scip_feed_log
             )
         if self.feed_lean:
             self.lean_feed = self.start_feed(
@@ -17299,7 +17540,7 @@ class _BranchAndBound:
         elif name == "feed_scip":
             attr, kind, opts, log_file = (
                 "scip_feed",
-                _ScipFeed,
+                self.scip_feed_kind,
                 self.scip_feed_options,
                 self.scip_feed_log,
             )
@@ -17901,11 +18142,16 @@ class _BranchAndBound:
 
     def lean_threads_taken(self):
         """The threads of the lean trees beside the search (``feed_lean``,
-        ``feed_twin``) that are at work."""
-        return sum(
+        ``feed_twin``) that are at work, and a SCIP race's."""
+        return self.scip_race_threads() + sum(
             feed.threads for feed in (self.lean_feed, self.twin_feed)
             if feed is not None and not feed.done()
         )
+
+    def scip_race_threads(self):
+        """The threads of ``feed_scip_threads`` at work; a lone SCIP's is not
+        counted, as HiGHS's is not."""
+        return self.scip_feed.threads if isinstance(self.scip_feed, _ScipRace) else 0
 
     def park_lean_feed(self):
         """The other way round from ``tree_parked``, for ``tree="lean"`` with
@@ -30786,7 +31032,7 @@ class _BranchAndBound:
         parallel += sum(now - since for since in list(self.lean_in_native.values()))
         python = max(seconds - parallel, 1e-9)
         cpus = os.cpu_count() or 2
-        taken = sum(
+        taken = self.scip_race_threads() + sum(
             feed.threads for feed in (self.lean_feed, self.twin_feed)
             if feed is not None and not feed.done() and not feed.parked
         )
@@ -32864,6 +33110,7 @@ def solve(
     highs_feed_options=None,
     feed_scip=False,
     scip_feed_options=None,
+    feed_scip_threads=1,
     feed_lean=False,
     feed_lean_threads=None,
     feed_lean_cuts=True,
@@ -34328,7 +34575,16 @@ def solve(
     the search's incumbents go in through a heuristic run at every node,
     SCIP's improving points come back marked ``m``, and its dual bound
     raises the search's. ``scip_feed_options`` is a dict of SCIP parameters
-    (``{"limits/nodes": 1000}``). It can run with ``feed_highs``: each feed
+    (``{"limits/nodes": 1000}``). ``feed_scip_threads`` (default 1;
+    ``"auto"``: half the CPUs, at most 4) runs that many SCIPs, a thread
+    each, that race on the whole MIP with different seeds and settings (more
+    cuts, no heuristics, SCIP's proof and easy-CIP emphases). They share
+    points, the best of their bounds counts, and the first to finish ends the
+    feed. ``scip_feed_options`` goes to each, over its own settings, and its
+    limits are per SCIP, as is the memory the model takes.
+    ``result["scip_feed"]["racers"]`` has each one's counts and ``"holder"``
+    the one with the bound; the logs after the first are ``scip.1.log`` and
+    so on for ``scip_feed_log="scip.log"``. It can run with ``feed_highs``: each feed
     then gets the other's points too, the bound is the better of theirs, and
     either one closing the search ends it. ``park_tree`` and
     ``disable_jaddle_lb`` work with either or both. Results go in
@@ -34878,6 +35134,7 @@ def solve(
         highs_feed_options=highs_feed_options,
         feed_scip=feed_scip,
         scip_feed_options=scip_feed_options,
+        feed_scip_threads=feed_scip_threads,
         feed_lean=feed_lean,
         feed_lean_threads=feed_lean_threads,
         feed_lean_cuts=feed_lean_cuts,

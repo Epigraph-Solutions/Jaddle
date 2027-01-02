@@ -24,6 +24,10 @@
   better of their bounds counts, and either finishing ends the solve.
   `feed_twin_threads`, `feed_twin_options`, `twin_feed_log`; counts in
   `result["twin_feed"]`.
+- `feed_scip_threads` in `jm.solve` (default 1): with `feed_scip`, that many
+  SCIPs race on the MIP, a thread each, with different seeds and settings. They
+  pass points to each other, the best of their bounds counts, and the first to
+  finish ends the feed. Counts for each in `result["scip_feed"]["racers"]`.
 - `submip_solver="native"` in `jm.solve` (default still `"highs"`): the sub-MIPs
   (RINS, RENS, crossover, proximity, local branching, products, the LNS
   library, the lean feed's) and the objective's levels run on the native
