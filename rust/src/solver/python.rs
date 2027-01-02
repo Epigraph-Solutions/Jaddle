@@ -139,12 +139,13 @@ impl PyCliques {
 /// `incumbent(x, objective, bound, nodes, seconds, source)` each better point;
 /// both are called on this thread, which also sees Ctrl-C. With a `link` it
 /// also calls `cuts_found([(idx, coef, rhs), ...])`, cuts that hold for every
-/// point, and `progress(bound, nodes, open, leaves)`.
+/// point, and `progress(bound, nodes, open, leaves)`. `stopped()` is asked at
+/// least every 50 ms, and ends the search once true.
 #[pyfunction]
 #[pyo3(signature = (
     indptr, indices, data, row_lower, row_upper, lower, upper, cost, integer, offset, *,
     threads, seconds, max_nodes, rel_gap, abs_gap, int_tol, feas_tol, presolve, cuts, heuristics, verbose,
-    cutoff=None, start=None, line=None, incumbent=None, cuts_found=None, progress=None, link=None
+    cutoff=None, start=None, line=None, incumbent=None, cuts_found=None, progress=None, link=None, stopped=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn solve_mip<'py>(
@@ -177,6 +178,7 @@ fn solve_mip<'py>(
     cuts_found: Option<&Bound<'py, PyAny>>,
     progress: Option<&Bound<'py, PyAny>>,
     link: Option<&Bound<'py, PyLink>>,
+    stopped: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (ptr, idx) = (ixs(indptr)?, ixs(indices)?);
     let (ptr, idx) = (ptr.view(), idx.view());
@@ -258,7 +260,11 @@ fn solve_mip<'py>(
                 Err(RecvTimeoutError::Timeout) => Ok(None),
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            if let Err(error) = told.map(|_| ()).and_then(|()| py.check_signals()) {
+            let told = told.and_then(|_| match stopped {
+                Some(f) if f.call0()?.is_truthy()? => Ok(stop.store(true, Ordering::Relaxed)),
+                _ => Ok(()),
+            });
+            if let Err(error) = told.and_then(|()| py.check_signals()) {
                 // Ctrl-C ends the search with what it has; any other error is
                 // the callback's, and is raised once the threads are done.
                 if !error.is_instance_of::<pyo3::exceptions::PyKeyboardInterrupt>(py) {

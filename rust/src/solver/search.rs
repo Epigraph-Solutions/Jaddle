@@ -874,18 +874,18 @@ impl<'a> Search<'a> {
         self.service();
         let over = AtomicBool::new(false);
         let jumps = if self.options.heuristics { (self.threads() - 1).min(2) } else { 0 };
-        if self.options.heuristics && jumps == 0 {
-            heuristics::jump_root(self, 0, &over);
-        }
         let tree = std::thread::scope(|scope| {
             for seed in 0..jumps {
                 let over = &over;
-                scope.spawn(move || heuristics::jump_root(self, seed as u64, over));
+                scope.spawn(move || heuristics::jump_root(self, seed as u64, INF, over));
             }
             let tree = self.root();
             over.store(true, Ordering::Relaxed);
             tree
         });
+        if tree && self.options.heuristics && jumps == 0 {
+            heuristics::jump_after_root(self);
+        }
         if tree && !self.out_of_time() {
             tree::run(self);
         } else if tree {

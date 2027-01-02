@@ -24,7 +24,7 @@ const INF: f64 = f64::INFINITY;
 const SHARE_WITHOUT: f64 = 0.25;
 const SHARE: f64 = 0.1;
 const LEAST_SHARE: f64 = 0.03;
-/// A jump's seconds: before the root on one thread, and in the tree.
+/// A jump's most seconds: after the root on one thread, and in the tree.
 const JUMP_SECONDS: f64 = 0.5;
 const JUMP_GAIN: f64 = 1e-3;
 const SUB_NODES: usize = 500;
@@ -282,14 +282,13 @@ fn jump_from(search: &Search, model: &JumpModel, x: &[f64], seed: u64, seconds: 
 
 /// The jump before the tree, until `over`: from the bound nearest to zero,
 /// then from the cheapest, then from random points.
-pub fn jump_root(search: &Search, seed: u64, over: &AtomicBool) {
+pub fn jump_root(search: &Search, seed: u64, seconds: f64, over: &AtomicBool) {
     let a = &search.problem.arrays;
     let model = JumpModel::of(search.problem, search.options.feas_tol);
     let began = Instant::now();
     let mut rng = Rng::new(seed);
     for turn in seed.. {
-        let left = JUMP_SECONDS * if search.threads() > 1 { INF } else { 1.0 }
-            - began.elapsed().as_secs_f64();
+        let left = seconds - began.elapsed().as_secs_f64();
         if over.load(Ordering::Relaxed) || left <= 0.0 || search.stopped() {
             return;
         }
@@ -312,6 +311,19 @@ pub fn jump_root(search: &Search, seed: u64, over: &AtomicBool) {
             return;
         }
     }
+}
+
+/// On one thread the jump would hold up the root, so it has its turn after
+/// it, for as long as the root took, when there is no point yet.
+pub fn jump_after_root(search: &Search) {
+    let root_seconds = {
+        let state = search.lock();
+        if state.done || state.incumbent.is_some() {
+            return;
+        }
+        state.counters.root_seconds
+    };
+    jump_root(search, 0, root_seconds.clamp(0.02, JUMP_SECONDS), &AtomicBool::new(false));
 }
 
 /// A turn for a heuristic, if their share of the time allows one.

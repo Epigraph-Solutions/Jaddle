@@ -9994,7 +9994,7 @@ class _VertexLane:
 
         search, stats = self.search, self.stats
         mip = search.base
-        highs = _stop_on(_highs_submip(mip, search.is_int), self.stop)
+        highs = _submip_engine(mip, search.is_int, self.stop, search.native_submips)
         c = np.asarray(mip.c, np.float64)
         _, least, most, step = _VERTEX_RATES
         idle, turn = 0, 0
@@ -10024,7 +10024,10 @@ class _VertexLane:
                 self.found.append(x)
                 continue
             idle += 1
-            late = highs.getModelStatus() == highspy.HighsModelStatus.kTimeLimit
+            if search.native_submips:
+                late = highs.status == "time_limit"
+            else:
+                late = highs.getModelStatus() == highspy.HighsModelStatus.kTimeLimit
             stats["infeasible"] += not late
             rate = self.rates[kind] + (step if late else -step)
             self.rates[kind] = min(most, max(least, rate))
@@ -12781,12 +12784,89 @@ def _highs_submip(mip, is_int):
     return highs
 
 
+class _NativeSubMip:
+    """``mip`` over the integers ``is_int`` on the native engine
+    (``rust/src/solver``), for the sub-MIP jobs in place of
+    ``_highs_submip``'s HiGHS (``submip_solver="native"``): one thread, its
+    presolve, cuts and heuristics. ``stop`` (a ``threading.Event``) ends a
+    running ``solve`` within about 50 ms. ``status`` is the last one's."""
+
+    def __init__(self, mip, is_int, stop):
+        from jaddle import native_mip
+
+        self.A = sp.csr_matrix(mip.A, dtype=np.float64)
+        self.row_lower = np.asarray(mip.row_lower, np.float64)
+        self.row_upper = np.asarray(mip.row_upper, np.float64)
+        self.c = np.asarray(mip.c, np.float64)
+        self.is_int = np.array(is_int, bool)
+        self.stop = stop
+        self.presolve = sum(native_mip.native_presolve.RULES.values())
+        self.status = None
+
+    def solve(
+        self, lower, upper, seconds, cutoff=np.inf, start=None, cost=None, row=None,
+        first=False,
+    ):
+        """The best point of the box ``[lower, upper]`` found in ``seconds``,
+        or ``None``. Only points whose cost is below ``cutoff`` count;
+        ``start`` is a point to begin from, ``cost`` replaces the
+        objective, ``row`` is one more row ``(idx, coef, rhs)``, ``coef ·
+        x[idx] <= rhs``, and ``first`` stops at the first point."""
+        from jaddle._native import solver
+
+        self.status = "interrupted"
+        if self.stop.is_set() or seconds <= 0:
+            return None
+        A, row_lower, row_upper = self.A, self.row_lower, self.row_upper
+        if row is not None:
+            idx, coef, rhs = row
+            order = np.argsort(idx)
+            A = sp.csr_matrix(
+                (
+                    np.r_[A.data, np.asarray(coef, np.float64)[order]],
+                    np.r_[A.indices, np.asarray(idx)[order]],
+                    np.r_[A.indptr, A.nnz + order.size],
+                ),
+                shape=(A.shape[0] + 1, A.shape[1]),
+            )
+            row_lower, row_upper = np.r_[row_lower, -np.inf], np.r_[row_upper, float(rhs)]
+        found = []
+        out = solver.solve_mip(
+            A.indptr, A.indices, A.data, row_lower, row_upper,
+            np.asarray(lower, np.float64), np.asarray(upper, np.float64),
+            self.c if cost is None else np.asarray(cost, np.float64), self.is_int, 0.0,
+            threads=1, seconds=float(seconds), max_nodes=None, rel_gap=1e-4, abs_gap=1e-6,
+            int_tol=1e-6, feas_tol=1e-6, presolve=self.presolve, cuts=True, heuristics=True,
+            verbose=False, cutoff=float(cutoff) if np.isfinite(cutoff) else None, start=start,
+            incumbent=(lambda *_: found.append(True)) if first else None,
+            stopped=lambda: self.stop.is_set() or bool(found),
+        )
+        self.status = out["status"]
+        return None if out["x"] is None else np.array(out["x"], np.float64)
+
+    def empty(self):
+        """Whether the last ``solve`` showed that nothing is under its
+        cutoff in its box."""
+        return self.status in ("infeasible", "cutoff")
+
+
+def _submip_engine(mip, is_int, stop, native):
+    """What the sub-MIP jobs search ``mip`` with: a ``_NativeSubMip``, or
+    HiGHS (``_highs_submip``). Either ends once ``stop`` is set."""
+    if native:
+        return _NativeSubMip(mip, is_int, stop)
+    return _stop_on(_highs_submip(mip, is_int), stop)
+
+
 def _submip_job(highs, mip, lower, upper, cutoff, seconds):
     """Search the MIP in ``highs`` (``_highs_submip``) over the box
     ``[lower, upper]`` for up to ``seconds``, pruned at ``cutoff``
     (HiGHS's ``objective_bound``, in ``mip.c``'s units, offset excluded), so
     only points better than the cutoff come back. Returns HiGHS's best
     point, or ``None`` when it found none."""
+    if isinstance(highs, _NativeSubMip):
+        x = highs.solve(lower, upper, seconds, cutoff)
+        return None if x is None or float(highs.c @ x) >= cutoff else x
     n = lower.size
     highs.changeColsBounds(n, np.arange(n, dtype=np.int32), lower, upper)
     highs.setOptionValue("objective_bound", float(cutoff))
@@ -12833,6 +12913,22 @@ def _proximity_job(highs, mip, is_int, center, lower, upper, cutoff, seconds):
     """
     import highspy
 
+    if isinstance(highs, _NativeSubMip):
+        c = highs.c
+        cols = np.flatnonzero(c)
+        deadline = time.time() + float(seconds)
+        x = highs.solve(
+            lower, upper, seconds, cost=_proximity_distance(center, lower, upper, is_int),
+            row=(cols, c[cols], float(cutoff)), first=True,
+        )
+        if x is None:
+            return None, highs.empty()
+        fixed_lower, fixed_upper = lower.copy(), upper.copy()
+        fixed_lower[is_int] = fixed_upper[is_int] = np.round(x[is_int])
+        polished = highs.solve(fixed_lower, fixed_upper, max(deadline - time.time(), 1.0))
+        if polished is not None and float(c @ polished) <= float(c @ x):
+            x = polished
+        return (None, False) if float(c @ x) >= cutoff else (x, False)
     n = lower.size
     cols = np.arange(n, dtype=np.int32)
     row = highs.getNumRow() - 1
@@ -12867,6 +12963,19 @@ def _proximity_job(highs, mip, is_int, center, lower, upper, cutoff, seconds):
     return x, False
 
 
+def _local_branching_columns(mip, is_int, dependent=None):
+    """The binaries local branching's distance counts
+    (``_highs_local_branching``)."""
+    mask = (
+        np.asarray(is_int, bool)
+        & (np.asarray(mip.lower, np.float64) == 0.0)
+        & (np.asarray(mip.upper, np.float64) == 1.0)
+    )
+    if dependent is not None:
+        mask &= ~np.asarray(dependent, bool)
+    return np.flatnonzero(mask).astype(np.int32)
+
+
 def _highs_local_branching(mip, is_int, dependent=None):
     """``_highs_submip``'s MIP with one more row over the binaries
     (``_local_branching_job`` sets its coefficients), the local branching
@@ -12877,14 +12986,7 @@ def _highs_local_branching(mip, is_int, dependent=None):
     ``signs`` are the row's current coefficients (all ``+1``: no centre
     yet)."""
     highs = _highs_submip(mip, is_int)
-    mask = (
-        np.asarray(is_int, bool)
-        & (np.asarray(mip.lower, np.float64) == 0.0)
-        & (np.asarray(mip.upper, np.float64) == 1.0)
-    )
-    if dependent is not None:
-        mask &= ~np.asarray(dependent, bool)
-    binaries = np.flatnonzero(mask).astype(np.int32)
+    binaries = _local_branching_columns(mip, is_int, dependent)
     signs = np.ones(binaries.size)
     highs.addRow(-np.inf, np.inf, binaries.size, binaries, signs)
     return highs, binaries, signs
@@ -12905,9 +13007,16 @@ def _local_branching_job(held, mip, center, lower, upper, k, cutoff, seconds):
 
     highs, binaries, signs = held
     n = lower.size
-    row = highs.getNumRow() - 1
     ones = np.asarray(center, np.float64)[binaries] >= 0.5
     want = np.where(ones, -1.0, 1.0)
+    if isinstance(highs, _NativeSubMip):
+        x = highs.solve(
+            lower, upper, seconds, cutoff, row=(binaries, want, float(k) - float(ones.sum()))
+        )
+        if x is None:
+            return None, highs.empty()
+        return (None, False) if float(highs.c @ x) >= cutoff else (x, False)
+    row = highs.getNumRow() - 1
     for j in np.flatnonzero(want != signs).tolist():
         highs.changeCoeff(row, int(binaries[j]), float(want[j]))
     signs[:] = want
@@ -13098,6 +13207,13 @@ def _product_job(highs, mip, center, lower, upper, seconds):
 
     n = lower.size
     c = np.asarray(mip.c, np.float64)
+    if isinstance(highs, _NativeSubMip):
+        center = np.asarray(center, np.float64)
+        x = highs.solve(lower, upper, seconds, start=np.clip(center, lower, upper))
+        value = float(c @ center)
+        if x is not None and float(c @ x) < value - 1e-9 * (1.0 + abs(value)):
+            return x, False
+        return None, x is not None and highs.status == "optimal"
     highs.changeColsBounds(n, np.arange(n, dtype=np.int32), lower, upper)
     highs.setOptionValue("objective_bound", np.inf)
     highs.setOptionValue("time_limit", highs.getRunTime() + float(seconds))
@@ -13127,12 +13243,14 @@ class _SubMipLane:
     job at a time; the thread keeps one HiGHS instance for the rows it last
     searched (``self.base`` changes after cut rounds and restarts). HiGHS
     releases the GIL while it solves. Jobs are functions of NumPy and SciPy
-    arrays only.
+    arrays only. With ``native`` the jobs run on the native engine
+    (``_NativeSubMip``, ``submip_solver="native"``) instead.
     """
 
-    def __init__(self):
+    def __init__(self, native=False):
         from concurrent.futures import ThreadPoolExecutor
 
+        self.native = bool(native)  # the native engine in place of HiGHS
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="jaddle-submip")
         self.held = None  # (mip, Highs), used on the lane's thread only
         # Proximity search's own copy, with the objective row added.
@@ -13161,8 +13279,11 @@ class _SubMipLane:
         def job():
             started = time.time()
             if self.held is None or self.held[0] is not mip:
-                self.held = (mip, _stop_on(_highs_submip(mip, is_int), self.stop))
+                self.held = (mip, _submip_engine(mip, is_int, self.stop, self.native))
             highs = self.held[1]
+            if self.native:  # the options are HiGHS's
+                x = _submip_job(highs, mip, lower, upper, cutoff, seconds)
+                return x, False, time.time() - started
             saved = {key: highs.getOptionValue(key)[1] for key in options}
             try:
                 for key, value in options.items():
@@ -13185,7 +13306,9 @@ class _SubMipLane:
             started = time.time()
             if self.held_proximity is None or self.held_proximity[0] is not mip:
                 self.held_proximity = (
-                    mip, _stop_on(_highs_proximity(mip, is_int), self.stop)
+                    mip,
+                    _NativeSubMip(mip, is_int, self.stop) if self.native
+                    else _stop_on(_highs_proximity(mip, is_int), self.stop),
                 )
             x, empty = _proximity_job(
                 self.held_proximity[1], mip, is_int, center, lower, upper, cutoff, seconds
@@ -13204,7 +13327,7 @@ class _SubMipLane:
         def job():
             started = time.time()
             if self.held_product is None or self.held_product[0] is not mip:
-                self.held_product = (mip, _stop_on(_highs_submip(mip, is_int), self.stop))
+                self.held_product = (mip, _submip_engine(mip, is_int, self.stop, self.native))
             x, proven = _product_job(
                 self.held_product[1], mip, center, lower, upper, seconds
             )
@@ -13225,10 +13348,12 @@ class _SubMipLane:
         def job():
             started = time.time()
             if self.held_local is None or self.held_local[0] is not mip:
-                self.held_local = (
-                    mip,
-                    _stop_on(_highs_local_branching(mip, is_int, dependent), self.stop),
-                )
+                if self.native:
+                    binaries = _local_branching_columns(mip, is_int, dependent)
+                    local = _NativeSubMip(mip, is_int, self.stop), binaries, None
+                else:
+                    local = _stop_on(_highs_local_branching(mip, is_int, dependent), self.stop)
+                self.held_local = (mip, local)
             x, empty = _local_branching_job(
                 self.held_local[1], mip, center, lower, upper, k, cutoff, seconds
             )
@@ -13269,10 +13394,11 @@ class _LibraryLane:
     ``threads`` jobs run at once; ``finished`` hands back every one done.
     """
 
-    def __init__(self, threads):
+    def __init__(self, threads, native=False):
         from concurrent.futures import ThreadPoolExecutor
 
         self.threads = int(threads)
+        self.native = bool(native)  # as ``_SubMipLane``'s
         self.pool = ThreadPoolExecutor(self.threads, thread_name_prefix="jaddle-library")
         self.local = threading.local()  # .held = (mip, Highs) per thread
         self.jobs = []  # (future, info)
@@ -13290,7 +13416,7 @@ class _LibraryLane:
             started = time.time()
             held = getattr(self.local, "held", None)
             if held is None or held[0] is not mip:
-                held = (mip, _stop_on(_highs_submip(mip, is_int), self.stop))
+                held = (mip, _submip_engine(mip, is_int, self.stop, self.native))
                 self.local.held = held
             x, proven = _product_job(held[1], mip, center, lower, upper, seconds)
             return x, proven, time.time() - started
@@ -13419,7 +13545,8 @@ class _LevelLane:
     the same objective.
     """
 
-    def __init__(self, columns, values, levels, seconds, share=None):
+    def __init__(self, columns, values, levels, seconds, share=None, native=False):
+        self.native = bool(native)  # the native engine in place of HiGHS
         self.columns, self.values, self.levels = columns, values, levels
         self.share = _LevelShare() if share is None else share
         self.keys = [tuple(row) for row in values.tolist()]
@@ -13510,13 +13637,16 @@ class _LevelLane:
             started = time.time()
             try:
                 if held is None or held[0] is not mip:
-                    held = (mip, _stop_on(_highs_submip(mip, is_int), self.stop))
-                    self.highs = held[1]
+                    held = (mip, _submip_engine(mip, is_int, self.stop, self.native))
+                    self.highs = None if self.native else held[1]
                 lo = np.array(lower, np.float64)
                 up = np.array(upper, np.float64)
                 lo[self.columns] = up[self.columns] = self.values[i]
                 x = _submip_job(held[1], mip, lo, up, np.inf, seconds)
-                status = held[1].getModelStatus()
+                if self.native:
+                    status = infeasible if held[1].status == "infeasible" else None
+                else:
+                    status = held[1].getModelStatus()
             except Exception:
                 x, status = None, None
             finally:
@@ -16122,12 +16252,16 @@ class _BranchAndBound:
         self.submip_calls = 0
         self.rins_seconds, self.rins_every = rins_seconds, rins_every
         self.rins_pending = False  # a new incumbent asks for a RINS call
-        # HiGHS sub-MIPs on a CPU thread (``submip_solver="highs"``) for
-        # RINS and crossover; ``"jaddle"``: RINS by Jaddle's sub-search.
-        if submip_solver not in ("highs", "jaddle"):
+        # Sub-MIPs on a CPU thread, by HiGHS or the native engine, for RINS
+        # and crossover; ``"jaddle"``: RINS by Jaddle's sub-search.
+        if submip_solver not in ("highs", "native", "jaddle"):
             raise ValueError(
-                f"submip_solver must be 'highs' or 'jaddle', not {submip_solver!r}"
+                "submip_solver must be 'highs', 'native' or 'jaddle', "
+                f"not {submip_solver!r}"
             )
+        self.native_submips = submip_solver == "native"
+        if self.native_submips and _native("solver") is None:
+            raise ImportError("submip_solver='native' needs jaddle's native module")
         if not 0.0 <= float(crossover_min_fixed) <= 1.0:
             raise ValueError(
                 f"crossover_min_fixed must be in [0, 1], not {crossover_min_fixed!r}"
@@ -16157,7 +16291,7 @@ class _BranchAndBound:
         # finds, boxes shown to hold nothing better, and seconds.
         self.product_seconds = float(product_lns_seconds or 0.0)
         self.product = None
-        if self.product_seconds and submip_solver == "highs":
+        if self.product_seconds and submip_solver != "jaddle":
             self.product = product_structure(mip)
         if self.product is None:
             self.product_seconds = 0.0
@@ -16182,7 +16316,7 @@ class _BranchAndBound:
         self.library_replay = None
         self.library_previous = None
         self.library_center = None
-        if lns_library is not None and self.library_seconds and submip_solver == "highs":
+        if lns_library is not None and self.library_seconds and submip_solver != "jaddle":
             from jaddle import jaddle_lns
 
             self.library = (
@@ -16254,7 +16388,7 @@ class _BranchAndBound:
                 self.node_policy = None
         # Its own lane (``library_threads``; 0: turns on the sub-MIP lane).
         self.library_lane = (
-            _LibraryLane(library_threads)
+            _LibraryLane(library_threads, self.native_submips)
             if self.library_seconds and library_threads and int(library_threads) > 0
             else None
         )
@@ -16293,8 +16427,8 @@ class _BranchAndBound:
         self.projected_pdhg_finds = 0
         self.projected_last = None  # its last best near miss, for a jump
         self.submip_lane = (
-            _SubMipLane()
-            if submip_solver == "highs"
+            _SubMipLane(self.native_submips)
+            if submip_solver != "jaddle"
             and (
                 rins_seconds
                 or self.crossover_seconds
@@ -16314,7 +16448,9 @@ class _BranchAndBound:
         if objective_levels:
             table = objective_level_table(mip.c, mip.integrality, mip.lower, mip.upper)
             if table is not None:
-                self.level_lane = _LevelLane(*table, objective_level_seconds)
+                self.level_lane = _LevelLane(
+                    *table, objective_level_seconds, native=self.native_submips
+                )
         self.level_finds = 0
         self.level_floor_cache = (None, -np.inf)
         self.submip_last = None  # the kind of the lane's last job
@@ -29852,7 +29988,8 @@ class _BranchAndBound:
                 lane = self.level_lane
                 print(
                     f"Objective levels: {lane.columns.size} integer columns, "
-                    f"{lane.levels.size} levels, searched by HiGHS on a thread"
+                    f"{lane.levels.size} levels, searched by "
+                    f"{'the native engine' if lane.native else 'HiGHS'} on a thread"
                 )
         return lower, upper
 
@@ -33651,6 +33788,9 @@ def solve(
       50–2000), and those calls stop while they have taken more than
       ``heuristic_effort`` (0.3) of the elapsed time
       (``heuristic_effort=0``: no RINS).
+      ``submip_solver="native"`` runs the sub-MIPs on the native engine
+      instead of HiGHS, on the same threads: RINS's, every other one below
+      that needs ``"highs"``, the objective's levels and the lean feed's.
     * **Crossover** (``crossover_seconds``, default 10 s a call; ``0``:
       off; needs ``submip_solver="highs"``). Every feasible point the
       search checks, improving or not, joins a pool of the 10 best with

@@ -569,3 +569,117 @@ def test_clique_table_follows_the_graph():
                     graph.extra.setdefault(b, set()).add(a)
                     graph.num_edges += 1
     assert found > 100
+
+
+def _jobs(mip, native):
+    """What each sub-MIP job finds on ``mip``, by either engine."""
+    import threading
+
+    stop, is_int = threading.Event(), np.asarray(mip.integrality, bool)
+    lower, upper = mip.lower.copy(), mip.upper.copy()
+    engine = jm._submip_engine(mip, is_int, stop, native)
+    best = jm._submip_job(engine, mip, lower, upper, np.inf, 10.0)
+    out = {"best": best}
+    if best is None:
+        return out
+    value = float(mip.c @ best)
+    out["none_below"] = jm._submip_job(engine, mip, lower, upper, value - 1e-3, 10.0)
+    start = jm._submip_job(engine, mip, lower, upper, np.inf, 10.0)
+    out["product"] = jm._product_job(engine, mip, start, lower, upper, 10.0)
+    near = engine if native else jm._highs_proximity(mip, is_int)
+    zero = np.zeros(lower.size)
+    out["proximity"] = jm._proximity_job(near, mip, is_int, zero, lower, upper, value + 1.0, 10.0)
+    out["proximity_empty"] = jm._proximity_job(
+        near, mip, is_int, zero, lower, upper, value - 1e-3, 10.0
+    )
+    ball = (
+        (engine, jm._local_branching_columns(mip, is_int), None) if native
+        else jm._highs_local_branching(mip, is_int)
+    )
+    for k in (2, 5):
+        out[f"local{k}"] = jm._local_branching_job(
+            ball, mip, zero, lower, upper, k, np.inf, 10.0
+        )
+    return out
+
+
+def test_native_submip_jobs_give_highs_answers():
+    balls = 0
+    for seed in range(25):
+        rng = np.random.default_rng(seed)
+        mip = (hard_knapsack(seed, n=14, m=4) if seed % 2 else lot_sizing(rng))
+        ours, highs = _jobs(mip, True), _jobs(mip, False)
+        assert (ours["best"] is None) == (highs["best"] is None), seed
+        if ours["best"] is None:
+            continue
+        value = mip.c @ highs["best"]
+        tol = 2e-4 * (1 + abs(value))
+        assert mip.is_feasible(ours["best"], 1e-5)
+        assert mip.c @ ours["best"] == pytest.approx(value, abs=tol)
+        assert ours["none_below"] is None
+        assert ours["product"] == (None, True), seed
+        x, empty = ours["proximity"]
+        assert not empty and mip.is_feasible(x, 1e-5) and mip.c @ x < value + 1.0 + 1e-6
+        assert ours["proximity_empty"][0] is None and ours["proximity_empty"][1]
+        for k in (2, 5):
+            (x, empty), (y, _) = ours[f"local{k}"], highs[f"local{k}"]
+            assert (x is None) == (y is None), seed
+            if x is None:
+                assert empty
+                continue
+            balls += 1
+            binary = jm._local_branching_columns(mip, mip.integrality)
+            assert np.round(x[binary]).sum() <= k
+            assert mip.c @ x == pytest.approx(mip.c @ y, abs=2e-4 * (1 + abs(mip.c @ y)))
+    assert balls > 20
+
+
+def test_native_submip_stops_and_times_out():
+    import threading
+
+    mip, stop = hard_knapsack(seed=3, n=200, m=20), threading.Event()
+    engine = jm._NativeSubMip(mip, mip.integrality, stop)
+    started = time.time()
+    x = engine.solve(mip.lower, mip.upper, 0.5)
+    assert engine.status == "time_limit" and not engine.empty() and time.time() - started < 3
+    assert x is not None and mip.is_feasible(x)
+    threading.Timer(0.3, stop.set).start()
+    started = time.time()
+    engine.solve(mip.lower, mip.upper, 30.0)
+    assert engine.status == "interrupted" and not engine.empty() and time.time() - started < 3
+    assert engine.solve(mip.lower, mip.upper, 30.0) is None
+
+
+@pytest.mark.parametrize("tree", ["lean", "jaddle"])
+def test_a_search_with_native_submips(tree):
+    mip = hard_knapsack(n=30, m=5)
+    best = jm.solve(mip, engine="native", mip_rel_gap=0.0)["objective"]
+    result = jm.solve(
+        mip, device="cpu", tree=tree, feed_highs=False, submip_solver="native",
+        mip_rel_gap=0.0, max_seconds=60.0, verbose=False,
+    )
+    assert result["status"] == "optimal" and result["objective"] == pytest.approx(best)
+    with pytest.raises(ValueError, match="submip_solver must be"):
+        jm.solve(mip, submip_solver="scip")
+
+
+def test_native_objective_levels():
+    # min 5 a + 3 b with a + b covering x's odd needs: a bound by levels.
+    rng = np.random.default_rng(1)
+    n = 12
+    w = rng.integers(3, 20, n).astype(float)
+    A = np.zeros((3, n + 2))
+    A[0, :n], A[0, n] = w, -30.0
+    A[1, :n], A[1, n + 1] = -w, -17.0
+    A[1, n + 1] = -17.0
+    A[2, :n] = -w
+    b = np.array([0.0, -w.sum() * 0.6, -w.sum() * 0.4])
+    mip = make(np.r_[np.zeros(n), 5.0, 3.0], A, b, np.zeros(n + 2),
+               np.r_[np.ones(n), 9.0, 9.0], np.ones(n + 2))
+    want = reference(mip)
+    result = jm.solve(
+        mip, device="cpu", tree="lean", feed_highs=False, submip_solver="native",
+        objective_levels=True, max_seconds=60.0, verbose=False,
+    )
+    assert_solved(result, mip, want)
+    assert result["objective_levels"] is not None

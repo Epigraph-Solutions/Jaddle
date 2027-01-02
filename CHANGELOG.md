@@ -24,6 +24,13 @@
   better of their bounds counts, and either finishing ends the solve.
   `feed_twin_threads`, `feed_twin_options`, `twin_feed_log`; counts in
   `result["twin_feed"]`.
+- `submip_solver="native"` in `jm.solve` (default still `"highs"`): the sub-MIPs
+  (RINS, RENS, crossover, proximity, local branching, products, the LNS
+  library, the lean feed's) and the objective's levels run on the native
+  engine. The ten levels of 30n20b8 up to its optimum took 1.3 s; HiGHS took
+  49 s and left three unsolved at 12 s each. On RINS boxes neither is always faster.
+- The native engine on one thread jumps after the root, not before it, and for
+  no longer than the root took.
 - Clique cuts are separated in Rust without the GIL, in every search: the same
   cuts, 35 times faster on 30n20b8 and 55 times on eil33-2.
 - `jaddle-mip`: the native engine as a command on an MPS file, with no Python.

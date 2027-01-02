@@ -228,7 +228,7 @@ SOLVE_GROUP_PINS = {
 }
 # Settings whose boolean default hides further values: shown as a list of these.
 # presolve has no True: HiGHS's cannot serve the seed's queues.
-SOLVE_CHOICES = {"lean_cuts": [False, True, "node"], "feed_lean_cuts": [False, True, "node"],
+SOLVE_CHOICES = {"submip_solver": ["highs", "native", "jaddle"], "lean_cuts": [False, True, "node"], "feed_lean_cuts": [False, True, "node"],
                  "presolve": [False, "native"]}
 # Settings the seed script owns: the switchboard shows them locked.
 SEED_OWNED = {
