@@ -2185,7 +2185,7 @@ def test_lean_thread_target_counts_running_plunges():
     outside the GIL, though no node has been counted yet."""
     search = types.SimpleNamespace(
         lean_stats={"native_seconds": 0.0}, lean_node_lp_seconds=0.0, lean_in_native={},
-        lean_feed=None, twin_feed=None,
+        lean_feed=None, twin_feed=None, scip_race_threads=lambda: 0,
     )
     target = jm._BranchAndBound.lean_thread_target
     assert target(search, 2.0) == 1
@@ -2720,6 +2720,7 @@ def test_flat_root_rounds_keep_the_optimum(seed, cuts):
 def _vertex_search(mip, incumbent=None, cutoff=np.inf):
     """What a ``_VertexLane`` reads of a search."""
     return types.SimpleNamespace(
+        native_submips=False,
         base=mip, is_int=mip.integrality, int_tol=1e-6, objective_step=1.0, incumbent=incumbent,
         root_lower=mip.lower.copy(), root_upper=mip.upper.copy(), cutoff=lambda: cutoff,
     )
