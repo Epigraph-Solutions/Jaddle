@@ -141,7 +141,7 @@ pub struct Rounds {
     pub lp: Arc<TreeLp>,
     pub vertex: Vertex,
     pub rounds: usize,
-    pub cuts: usize,
+    pub cuts: Vec<Cut>,
     /// Seconds of the LPs, Gomory cuts, separation and face moves.
     pub seconds: [f64; 4],
 }
@@ -309,12 +309,12 @@ pub fn network_rows(
         return None;
     }
     let (lp, vertex, kept) = tight_only(base, &cuts, vertex);
-    Some((lp, vertex, kept))
+    Some((lp, vertex, kept.len()))
 }
 
 /// `base` with the `cuts` tight at `vertex`. A cut whose slack is basic is
 /// not: the vertex, its duals and its basis are the same without it.
-fn tight_only(base: &Arc<TreeLp>, cuts: &[Cut], mut vertex: Vertex) -> (Arc<TreeLp>, Vertex, usize) {
+fn tight_only(base: &Arc<TreeLp>, cuts: &[Cut], mut vertex: Vertex) -> (Arc<TreeLp>, Vertex, Vec<Cut>) {
     let tight: Vec<usize> =
         (0..cuts.len()).filter(|&k| vertex.basis.row_status[base.m + k] != HS_BASIC).collect();
     let rows: Vec<Row> = tight.iter().map(|&k| Row { cut: cuts[k].clone(), idle: 0 }).collect();
@@ -326,7 +326,7 @@ fn tight_only(base: &Arc<TreeLp>, cuts: &[Cut], mut vertex: Vertex) -> (Arc<Tree
     vertex.y.truncate(base.m);
     vertex.y.extend(duals);
     let lp = if rows.is_empty() { Arc::clone(base) } else { Arc::new(with_cuts(base, &rows)) };
-    (lp, vertex, rows.len())
+    (lp, vertex, rows.into_iter().map(|row| row.cut).collect())
 }
 
 /// Cut rounds from the `first` vertex of `base` over the box, which every cut
@@ -344,7 +344,7 @@ pub fn rounds(
     let (pool_nnz, gomory_nnz) = max_nnz(n);
     let mut seconds = [0.0; 4];
     let mut run = Loop { search, solver, lower, upper, pivots: 0, lps: 0 };
-    let separators = Separators::new(base, is_int, lower, upper, search.options.threads);
+    let separators = Separators::new(base, is_int, lower, upper, search.threads());
     let mut structure = Structure::new(&separators);
     seconds[2] += clock();
 
@@ -363,6 +363,7 @@ pub fn rounds(
         if search.stopped() || clock() > most_seconds || counts.last() == Some(&0) {
             break;
         }
+        search.service();
         let x = last.1.x.clone();
         let at = clock();
         let gomory = run.solver.gomory_cuts(lower, upper, is_int, GOMORY, gomory_nnz, MIN_EFFICACY);
@@ -490,6 +491,7 @@ pub fn rounds(
             let mut state = search.lock();
             search.raise_root(&mut state, bound, rigorous);
             search.log(&mut state, ' ', false);
+            search.report(&state);
             state.gap_closed(search)
         };
         if closed {

@@ -40,6 +40,7 @@ import os
 import signal
 import threading
 import time
+import types
 
 import jax
 import jax.numpy as jnp
@@ -10125,7 +10126,13 @@ class _LeanFeed:
                 return
             self.offered_value = float(value)
             self.solutions_fed += 1
-        self.inc_in.put(np.array(x, np.float64))
+        self._send_point(np.array(x, np.float64))
+
+    def _send_point(self, x):
+        self.inc_in.put(x)
+
+    def _send_cut(self, idx, coef, rhs):
+        self.cut_in.put(idx, coef, upper=rhs)
 
     def offer_cuts(self, cuts):
         """Forward globally valid ``(family, idx, coef, rhs)`` cuts from the
@@ -10143,7 +10150,7 @@ class _LeanFeed:
                 if key in self._sent_cut_keys:
                     continue
                 self._sent_cut_keys.add(key)
-                self.cut_in.put(idx, coef, upper=float(rhs))
+                self._send_cut(idx, coef, float(rhs))
                 added += 1
                 if len(self._sent_cut_keys) > 4096:
                     break
@@ -10570,6 +10577,10 @@ class _LeanFeed:
         )
         self.thread.start()
 
+    def parkable(self):
+        """Whether there is a search to park."""
+        return self.search is not None
+
     def park(self, parked):
         """Stop its tree from taking nodes, or let it go on; the rest (its
         lanes, incumbents both ways) runs on."""
@@ -10629,6 +10640,162 @@ class _LeanFeed:
             "objective_levels": None if self.search is None else self.search.level_stats(),
             "lean_tree": dict(self.lean_stats) if self.lean_stats else None,
         }
+
+
+class _NativeLeanFeed(_LeanFeed):
+    """``_LeanFeed`` with the native engine (``rust/src/solver``) in place of
+    the lean tree that Python runs (``feed_lean_engine="native"``): the same
+    contract, its tree without the GIL.
+
+    It searches the MIP it is given, without a presolve of its own, so points
+    and cuts need no mapping. Cuts come out only while no cutoff has tightened
+    its root's box: they hold for every point. ``lean_cuts`` (``True`` and
+    ``"node"`` are the same here) has its root rounds and cuts at single
+    nodes. Its heuristics are off, as the main search has its own, unless
+    ``options`` has ``"heuristics"``."""
+
+    OPTIONS = ("threads", "lean_cuts", "heuristics")
+
+    @classmethod
+    def check(cls, options, share_points):
+        """Raises for settings it does not have."""
+        from jaddle import native_mip
+
+        if not native_mip.available():
+            raise ImportError("feed_lean_engine='native' needs jaddle's native module")
+        other = sorted(set(options) - set(cls.OPTIONS))
+        if other:
+            raise ValueError(
+                f"feed_lean_engine='native' does not have feed_lean_options {', '.join(other)}"
+            )
+        if share_points:
+            raise ValueError("feed_lean_engine='native' does not have share_lean_tree")
+
+    def __init__(self, mip, rel_gap, abs_gap, verbose, time_limit=None, options=None, log_file=None):
+        from jaddle._native import solver
+
+        options = dict(options or {})
+        self.heuristics = bool(options.pop("heuristics", False))
+        super().__init__(mip, rel_gap, abs_gap, verbose, time_limit, options, log_file)
+        self.most_threads = max(self.threads, min(_LEAN_MAX_THREADS, (os.cpu_count() or 2) // 2))
+        self.link = solver.Link(self.threads)
+
+    def _send_point(self, x):
+        self.link.offer(x)
+
+    def _send_cut(self, idx, coef, rhs):
+        self.link.offer_cut(np.asarray(idx).tolist(), np.asarray(coef, np.float64).tolist(), rhs)
+
+    def _on_progress(self, bound, nodes, open_nodes, leaves):
+        with self.lock:
+            if np.isfinite(bound) and bound > self.dual_bound and not self.contradiction:
+                self.dual_bound = float(bound)
+            self.nodes, self.leaves = int(nodes), int(leaves)
+
+    def _wait_for_root(self, deadline, log):
+        """Waits for the main search's root, and starts from its crossover."""
+        mip, started = self.mip, time.time()
+        log("Waiting for the shared root LP.")
+        self.root_ready.wait(None if deadline is None else max(deadline - started, 0.0))
+        self.root_stats["wait_seconds"] = time.time() - started
+        if self.cancelled or deadline is not None and time.time() >= deadline:
+            return
+        # What ``_cross_root`` takes from a search.
+        box = types.SimpleNamespace(
+            lp_lower=lambda lower: lower, lp_upper=lambda upper: upper, deadline=deadline,
+            A_T=mip.A.T.tocsr(), is_int=mip.integrality,
+            reduced_cost_tol=1e-6 * (1.0 + np.linalg.norm(mip.c)),
+        )
+        lower, upper = np.array(mip.lower, np.float64), np.array(mip.upper, np.float64)
+        basis, bound = self._cross_root(box, lower, upper)
+        basis = _to_native_basis(basis)
+        if basis is not None:
+            self.link.start_from(basis)
+        self._on_root_bound(bound)
+        log(
+            f"Shared root after {self.root_stats['wait_seconds']:.2f}s: "
+            + ("from its basis" if basis is not None else f"cold ({self.root_stats['reason']})")
+        )
+
+    def _run(self, log):
+        from jaddle import native_mip
+
+        deadline = None if self.time_limit is None else time.time() + self.time_limit
+        if self.shared_root:
+            self._wait_for_root(deadline, log)
+        if self.cancelled:
+            self.status = "Interrupted"
+            return
+        base = self.base_settings
+        out = native_mip.run_linked(
+            self.mip, self.link, threads=self.most_threads,
+            seconds=None if deadline is None else max(deadline - time.time(), 0.0),
+            rel_gap=self.rel_gap, abs_gap=self.abs_gap,
+            int_tol=base.get("integrality_tolerance", 1e-5),
+            feas_tol=base.get("feasibility_tolerance", 1e-6),
+            cuts=bool(self.lean_cuts), heuristics=self.heuristics,
+            verbose=self.log_file is not None, line=log,
+            incumbent=lambda x, *_: self._on_incumbent(x, None),
+            cuts_found=lambda cuts: self._on_cuts([("lean", *cut) for cut in cuts]),
+            progress=self._on_progress,
+        )
+        self._on_progress(out["bound"], out["nodes"], out["open_nodes"], out["leaves"])
+        self.root_cut_stats = {
+            "rounds": out["cut_rounds"], "cuts": out["root_cuts"], "seconds": out["root_seconds"],
+        }
+        self.lean_stats = {
+            key: out[key] for key in (
+                "lps", "pivots", "leaves", "lp_failures", "cut_rounds", "root_cuts", "node_cuts",
+                "conflicts", "conflict_pruned", "heuristics", "seconds",
+            )
+        }
+        self.lean_stats["cuts"] = out["root_cuts"] + out["node_cuts"]
+        self.status = {
+            "optimal": "Optimal", "infeasible": "Infeasible", "interrupted": "Interrupted",
+            "time_limit": "TimeLimit",
+        }.get(out["status"], out["status"])
+        log(f"Lean feed ended: {self.status}, {self.nodes} nodes")
+
+    def start(self):
+        def run():
+            stream = None
+            try:
+                if self.log_file:
+                    parent = os.path.dirname(os.path.abspath(str(self.log_file)))
+                    os.makedirs(parent, exist_ok=True)
+                    stream = open(str(self.log_file), "w", encoding="utf-8", buffering=1)
+                    stream.write(f"Lean tree feed (native engine, {self.threads} thread(s))\n")
+                self._run((lambda text: None) if stream is None
+                          else lambda text: stream.write(text + "\n"))
+            except Exception as error:
+                self.status = f"error: {error}"
+            finally:
+                if stream is not None:
+                    stream.close()
+
+        self.thread = threading.Thread(target=run, name="jaddle-lean-feed", daemon=True)
+        self.thread.start()
+
+    def parkable(self):
+        return True
+
+    def park(self, parked):
+        self.parked = bool(parked)
+        self.link.park(self.parked)
+
+    def grow_to(self, threads):
+        threads = min(int(threads), self.most_threads)
+        if threads > self.threads:
+            self.threads = threads
+            self.link.run_on(threads)
+
+    def cancel(self):
+        self.cancelled = True
+        self.root_ready.set()
+        self.link.stop()
+
+    def stats(self):
+        return dict(super().stats(), engine="native")
 
 
 # ``gpu_jump``: the share of the device's free memory the chains may take,
@@ -14769,6 +14936,7 @@ class _BranchAndBound:
         feed_lean_threads=None,
         feed_lean_cuts=True,
         feed_lean_options=None,
+        feed_lean_engine="python",
         shared_root=False,
         share_lean_tree=False,
         highs_feed_log=None,
@@ -14824,6 +14992,14 @@ class _BranchAndBound:
             self.feed_lean_options["threads"] = feed_lean_threads
         self.feed_lean_options.setdefault("lean_cuts", feed_lean_cuts)
         _lean_cuts_option("feed_lean_cuts", self.feed_lean_options["lean_cuts"])
+        if feed_lean_engine not in ("python", "native"):
+            raise ValueError(
+                f"feed_lean_engine must be 'python' or 'native', not {feed_lean_engine!r}"
+            )
+        self.lean_feed_kind = _LeanFeed
+        if feed_lean_engine == "native":
+            _NativeLeanFeed.check(self.feed_lean_options, share_lean_tree)
+            self.lean_feed_kind = _NativeLeanFeed
         # The lean feed waits for the first root LP and starts from its
         # crossover (``shared_root``, ``publish_root``). ``settled``: the
         # point is in, or none will come. The lock covers handing it over.
@@ -16676,7 +16852,7 @@ class _BranchAndBound:
             )
         if self.feed_lean:
             self.lean_feed = self.start_feed(
-                _LeanFeed, self.lean_feed_settings(), self.lean_feed_log
+                self.lean_feed_kind, self.lean_feed_settings(), self.lean_feed_log
             )
             self.hand_over_root()
 
@@ -16760,7 +16936,7 @@ class _BranchAndBound:
         elif name == "feed_lean":
             attr, kind, opts, log_file = (
                 "lean_feed",
-                _LeanFeed,
+                self.lean_feed_kind,
                 self.lean_feed_settings(),
                 self.lean_feed_log,
             )
@@ -17347,8 +17523,7 @@ class _BranchAndBound:
         When this tree is the one parked, and the feed holds the bound, the
         feed gets threads in its place."""
         feed = self.lean_feed
-        other = None if feed is None or feed.done() else feed.search
-        if other is None or self.race is not None:
+        if feed is None or feed.done() or not feed.parkable() or self.race is not None:
             return
         now = time.time()
         if now - self.feed_park_checked < _PARK_CHECK_SECONDS:
@@ -32290,6 +32465,7 @@ def solve(
     feed_lean_threads=None,
     feed_lean_cuts=True,
     feed_lean_options=None,
+    feed_lean_engine="python",
     shared_root=False,
     share_lean_tree=False,
     highs_feed_log=None,
@@ -33782,6 +33958,13 @@ def solve(
     The feed leaves proximity search, local branching and crossover to the
     search; ``feed_lean_options={"proximity_seconds": 20}`` (and the like)
     turns one on in the feed.
+    ``feed_lean_engine="native"`` runs the feed on the native engine
+    (``engine="native"``'s, without a presolve of its own) in place of the
+    lean tree that Python runs. Its tree does not hold the GIL, and it learns
+    conflicts of its own. It takes ``feed_lean_threads``, ``feed_lean_cuts``
+    (``"node"`` and ``True`` are the same), ``shared_root``, ``park_tree`` and
+    ``feed_lean_options={"heuristics": True}``; other ``feed_lean_options``
+    and ``share_lean_tree`` raise.
     ``share_lean_tree=True`` gives the search the LP points of the feed's root
     and nodes, as if they were its own: RINS centres on them, and RENS while
     there is no incumbent. With ``disable_jaddle_lb`` the search solves no LP,
@@ -34275,6 +34458,7 @@ def solve(
         feed_lean_threads=feed_lean_threads,
         feed_lean_cuts=feed_lean_cuts,
         feed_lean_options=feed_lean_options,
+        feed_lean_engine=feed_lean_engine,
         shared_root=shared_root,
         share_lean_tree=share_lean_tree,
         highs_feed_log=highs_feed_log,

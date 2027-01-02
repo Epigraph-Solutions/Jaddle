@@ -13,6 +13,11 @@
   neighbourhoods of the best point) that it solves itself. It refuses settings
   it lacks. `jaddle.native_mip.solve` also takes `cutoff` and `heuristics`. Without cuts pk1 runs about
   80,000 nodes/s on 8 threads, where the lean tree runs about 22,000.
+- `feed_lean_engine="native"` in `jm.solve` (default `"python"`): the lean feed
+  runs on the native engine, whose tree does not hold the GIL. It shares
+  points and cuts both ways and can be parked; `feed_lean_options` it lacks
+  and `share_lean_tree` raise. Beside a lean tree on 4 threads each it visited
+  2 to 7 times the nodes in 12 s on pk1, mas76, neos5 and timtab1.
 - `jaddle-mip`: the native engine as a command on an MPS file, with no Python.
   Build it with `cargo build --release --no-default-features --features cli` in
   `rust/`.

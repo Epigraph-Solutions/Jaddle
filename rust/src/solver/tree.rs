@@ -46,6 +46,8 @@ const RELIABLE: usize = 8;
 /// Strong branching's pivots: a share of the node LPs', and free ones.
 const STRONG_SHARE: f64 = 0.5;
 const STRONG_FREE: f64 = 100_000.0;
+/// Between a linked caller's reports of the bound, which scan the open nodes.
+const REPORT_EVERY: Duration = Duration::from_millis(250);
 const CONFLICT_DECAY: f64 = 0.95;
 /// Bases of queued nodes, in bytes.
 const BASIS_BYTES: usize = 2_000_000_000;
@@ -179,7 +181,9 @@ pub fn run(search: &Search<'_>) {
             });
         }
         // This thread watches the clock and the gap, and writes the log.
+        let mut reported = Instant::now();
         loop {
+            search.service();
             let state = search.lock();
             if state.done || search.halt.load(Ordering::Relaxed) {
                 break;
@@ -197,6 +201,10 @@ pub fn run(search: &Search<'_>) {
                 search.halt.store(true, Ordering::Relaxed);
             }
             search.log(&mut state, ' ', false);
+            if reported.elapsed() >= REPORT_EVERY {
+                search.report(&state);
+                reported = Instant::now();
+            }
         }
         search.wake.notify_all();
     });
@@ -222,7 +230,13 @@ impl<'a> Worker<'a> {
     fn run(&mut self) {
         let mut held = None;
         loop {
-            if held.is_none() {
+            if self.resting() {
+                if let Some(Held { node, .. }) = held.take() {
+                    let mut state = self.search.lock();
+                    state.active[self.index] = None;
+                    state.queue.push(node);
+                }
+            } else if held.is_none() {
                 self.heuristic();
             }
             let next = held.take().map_or_else(|| self.take(), Next::Node);
@@ -232,6 +246,11 @@ impl<'a> Worker<'a> {
                 Next::End => return,
             };
         }
+    }
+
+    /// Whether this worker is to take no nodes for now.
+    fn resting(&self) -> bool {
+        self.search.parked() || self.index >= self.search.threads()
     }
 
     /// Runs a heuristic if it is time for one. This worker holds no node.
@@ -274,7 +293,8 @@ impl<'a> Worker<'a> {
             } else {
                 Order::Bound
             };
-            if let Some(node) = state.queue.take(order) {
+            let node = if self.resting() { None } else { state.queue.take(order) };
+            if let Some(node) = node {
                 if node.bound >= state.cutoff {
                     state.close(node.bound, node.proven);
                     continue;
@@ -283,7 +303,7 @@ impl<'a> Worker<'a> {
                 let left = if state.diving() { DIVE_NODES } else { PLUNGE_NODES };
                 return Next::Node(Held { node, left, hot: false });
             }
-            if state.active.iter().all(Option::is_none) {
+            if state.queue.len() == 0 && state.active.iter().all(Option::is_none) {
                 state.done = true;
                 search.halt.store(true, Ordering::Relaxed); // heuristics still at work
                 search.wake.notify_all();
@@ -304,7 +324,7 @@ impl<'a> Worker<'a> {
         let problem = search.problem;
         let options = &search.options;
         let Held { mut node, left, hot } = job;
-        let (root, cutoff, cutoff_bound, steps, node_pivots, strong_pivots, lps, root_basis, best, budget);
+        let (root, whole, cutoff, cutoff_bound, steps, node_pivots, strong_pivots, lps, root_basis, best, budget);
         {
             let mut state = search.lock();
             if search.halt.load(Ordering::Relaxed) {
@@ -313,10 +333,12 @@ impl<'a> Worker<'a> {
                 return None;
             }
             root = Arc::clone(&state.root);
+            whole = !state.root_cut_off;
             (cutoff, cutoff_bound) = (state.cutoff, state.cutoff_bound);
             let mut most = (left + 1).min(BATCH_NODES);
             // Its siblings reach the queue only when the call returns.
-            if options.threads > 1 && state.queue.len() < options.threads {
+            let threads = search.threads();
+            if threads > 1 && state.queue.len() < threads {
                 most = most.min(2);
             }
             steps = most.min(options.max_nodes.saturating_sub(state.nodes).max(1));
@@ -343,7 +365,7 @@ impl<'a> Worker<'a> {
         let hot = hot && self.solver.has_basis;
         // A node without a basis starts from the root's.
         let basis = if hot { None } else { node.basis.take().or(root_basis) };
-        let several = options.threads > 1;
+        let several = search.threads() > 1;
         // Cuts for single nodes, once there is a cutoff to reach.
         let cuts = options.cuts && best.is_some();
         let pool = if cuts { search.pool.lock().unwrap().rows() } else { None };
@@ -420,12 +442,18 @@ impl<'a> Worker<'a> {
         search.history.lock().unwrap().learn(&out);
         if let (false, Some(best)) = (out.gmi_cuts.is_empty(), &best) {
             let mut pool = search.pool.lock().unwrap();
+            let mut shared = Vec::new();
             for (idx, coef, rhs, _) in out.gmi_cuts.drain(..).flat_map(|(_, cuts)| cuts) {
                 let cut = Cut { idx, coef, rhs };
                 if cut.dot(best) <= rhs + 1e-6 * (1.0 + rhs.abs()) {
                     pool.add(&cut, pool_nnz);
+                    if whole {
+                        shared.push(cut);
+                    }
                 }
             }
+            drop(pool);
+            search.share(shared);
         }
         let learnt = self.learn(&root, rows.as_deref(), &mut out);
         out.conflict_seconds += learnt;

@@ -10,6 +10,6 @@ pub mod plunge;
 pub mod tree;
 
 #[cfg(feature = "python")]
-mod python;
+pub(crate) mod python;
 #[cfg(feature = "python")]
 pub use python::init;

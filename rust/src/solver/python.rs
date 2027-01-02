@@ -1,7 +1,7 @@
 //! `jaddle._native.solver`: the native search for `jaddle.native_mip`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
@@ -9,22 +9,79 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use super::conflicts::{proof, Within};
 use super::cliques::{ConflictGraph, RowsOf, binaries};
+use super::conflicts::{Within, proof};
+use super::link::Link;
 use super::search::{Event, Options, solve};
 use super::separators::{Cut, select};
 use crate::common::*;
 use crate::presolve::Arrays;
+use crate::simplex::python::PyBasis;
+
+/// A line into a running `solve_mip` (`solver::link`), from any thread.
+#[pyclass(name = "Link", frozen)]
+struct PyLink {
+    inner: Arc<Link>,
+}
+
+#[pymethods]
+impl PyLink {
+    #[new]
+    #[pyo3(signature = (threads=0))]
+    fn new(threads: usize) -> Self {
+        let inner = Arc::new(Link::default());
+        inner.threads.store(threads, Ordering::Relaxed);
+        PyLink { inner }
+    }
+
+    fn offer(&self, x: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.inner.offer(slice(&f64s(x)?).to_vec());
+        Ok(())
+    }
+
+    /// `coef · x[idx] <= rhs`, which must hold for every point of the model.
+    fn offer_cut(&self, idx: Vec<i64>, coef: Vec<f64>, rhs: f64) -> PyResult<()> {
+        if idx.len() != coef.len() {
+            return Err(PyValueError::new_err("a cut's columns and coefficients must be as many"));
+        }
+        let mut entries: Vec<(i64, f64)> = idx.into_iter().zip(coef).collect();
+        entries.sort_by_key(|entry| entry.0);
+        let (idx, coef) = entries.into_iter().unzip();
+        self.inner.offer_cuts(vec![Cut { idx, coef, rhs }]);
+        Ok(())
+    }
+
+    /// A basis of the root LP to start from.
+    fn start_from(&self, basis: &Bound<'_, PyBasis>) -> PyResult<()> {
+        self.inner.start_from(basis.try_borrow()?.inner.clone());
+        Ok(())
+    }
+
+    fn park(&self, parked: bool) {
+        self.inner.parked.store(parked, Ordering::Relaxed);
+    }
+
+    /// The workers to run on, up to the search's `threads`.
+    fn run_on(&self, threads: usize) {
+        self.inner.threads.store(threads, Ordering::Relaxed);
+    }
+
+    fn stop(&self) {
+        self.inner.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Solves `min cost·x + offset, row_lower <= A x <= row_upper, lower <= x <=
 /// upper` (`A` in CSR, its columns sorted). `line(text)` takes the log, and
 /// `incumbent(x, objective, bound, nodes, seconds, source)` each better point;
-/// both are called on this thread, which also sees Ctrl-C.
+/// both are called on this thread, which also sees Ctrl-C. With a `link` it
+/// also calls `cuts_found([(idx, coef, rhs), ...])`, cuts that hold for every
+/// point, and `progress(bound, nodes, open, leaves)`.
 #[pyfunction]
 #[pyo3(signature = (
     indptr, indices, data, row_lower, row_upper, lower, upper, cost, integer, offset, *,
     threads, seconds, max_nodes, rel_gap, abs_gap, int_tol, feas_tol, presolve, cuts, heuristics, verbose,
-    cutoff=None, start=None, line=None, incumbent=None
+    cutoff=None, start=None, line=None, incumbent=None, cuts_found=None, progress=None, link=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn solve_mip<'py>(
@@ -54,6 +111,9 @@ fn solve_mip<'py>(
     start: Option<&Bound<'py, PyAny>>,
     line: Option<&Bound<'py, PyAny>>,
     incumbent: Option<&Bound<'py, PyAny>>,
+    cuts_found: Option<&Bound<'py, PyAny>>,
+    progress: Option<&Bound<'py, PyAny>>,
+    link: Option<&Bound<'py, PyLink>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let (ptr, idx) = (ixs(indptr)?, ixs(indices)?);
     let (ptr, idx) = (ptr.view(), idx.view());
@@ -96,12 +156,13 @@ fn solve_mip<'py>(
         verbose,
         start: start.map(copy).transpose()?,
     };
-    let stop = Arc::new(AtomicBool::new(false));
+    let link = link.map(|link| Arc::clone(&link.get().inner));
+    let stop = link.as_ref().map_or_else(Default::default, |link| Arc::clone(&link.stop));
     let (sender, events) = channel();
     let mut failed: Option<PyErr> = None;
     let outcome = std::thread::scope(|scope| {
-        let (stop, options) = (&stop, &options);
-        let search = scope.spawn(move || solve(given, options, stop, Some(&sender)));
+        let (stop, options, link) = (&stop, &options, link.as_deref());
+        let search = scope.spawn(move || solve(given, options, stop, Some(&sender), link));
         // The channel closes when the search ends.
         loop {
             let event = match events.recv_timeout(Duration::ZERO) {
@@ -122,6 +183,15 @@ fn solve_mip<'py>(
                 Ok(Event::Incumbent { x, objective, bound, nodes, seconds, source }) => incumbent
                     .map(|f| f.call1((out(py, x), objective, bound, nodes, seconds, source)))
                     .transpose(),
+                Ok(Event::Cuts(cuts)) => cuts_found
+                    .map(|f| {
+                        let rows = cuts.into_iter().map(|cut| (out(py, cut.idx), out(py, cut.coef), cut.rhs));
+                        f.call1((rows.collect::<Vec<_>>(),))
+                    })
+                    .transpose(),
+                Ok(Event::Progress { bound, nodes, open, leaves }) => {
+                    progress.map(|f| f.call1((bound, nodes, open, leaves))).transpose()
+                }
                 Err(RecvTimeoutError::Timeout) => Ok(None),
                 Err(RecvTimeoutError::Disconnected) => break,
             };
@@ -281,6 +351,7 @@ fn read_mps<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
 }
 
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyLink>()?;
     m.add_function(wrap_pyfunction!(solve_mip, m)?)?;
     m.add_function(wrap_pyfunction!(clique_cuts, m)?)?;
     m.add_function(wrap_pyfunction!(select_cuts, m)?)?;

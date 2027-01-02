@@ -1,5 +1,7 @@
 """``engine="native"``: the whole search in Rust gives HiGHS's optima."""
 
+import time
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -332,3 +334,113 @@ def test_mps_reader_agrees_with_highs(tmp_path):
             ("lower", want.lower), ("upper", want.upper), ("cost", want.c),
         ]:
             np.testing.assert_allclose(got[name], value, rtol=1e-12, err_msg=name)
+
+
+def hard_knapsack(seed=5, n=60, m=8):
+    rng = np.random.default_rng(seed)
+    A = rng.integers(5, 60, (m, n)).astype(float)
+    return jm.MIP(
+        jl.LP(
+            c=-rng.integers(20, 60, n).astype(float), A_eq=np.zeros((0, n)), b_eq=np.zeros(0),
+            A_ineq=A, b_ineq=np.floor(A.sum(1) / 2), lower_bounds=np.zeros(n),
+            upper_bounds=np.ones(n),
+        ),
+        np.ones(n, bool),
+    )
+
+
+def native_feed(mip, **options):
+    return jm._NativeLeanFeed(mip, 1e-6, 1e-6, False, time_limit=60.0, options=options)
+
+
+def wait_until(ready, seconds=20.0):
+    until = time.time() + seconds
+    while not ready() and time.time() < until:
+        time.sleep(0.01)
+    assert ready()
+
+
+def test_native_feed_parks_grows_and_stops():
+    feed = native_feed(hard_knapsack(n=150, m=20), threads=1)
+    feed.start()
+    try:
+        wait_until(lambda: feed.nodes > 100 and feed.bound() > -np.inf)
+        feed.park(True)
+        time.sleep(0.6)  # a report in the meantime
+        held = feed.nodes
+        time.sleep(0.6)
+        assert feed.nodes == held and not feed.done()
+        feed.grow_to(4)
+        feed.park(False)
+        wait_until(lambda: feed.nodes > held)
+        assert feed.stats()["threads"] == min(4, feed.most_threads)
+    finally:
+        feed.cancel()
+        feed.join(10.0)
+    assert feed.done() and feed.status == "Interrupted"
+
+
+def test_native_feed_checks_what_it_is_offered():
+    mip = hard_knapsack(n=25, m=4)
+    best = jm.solve(mip, engine="native", mip_rel_gap=0.0)
+    feed = native_feed(mip, threads=1)
+    feed.offer(np.ones(25), -1e9)  # breaks the rows
+    feed.offered_value = np.inf
+    feed.offer(best["x"], best["objective"])
+    # Shapes that do not fit are left out.
+    feed.link.offer(np.zeros(3))
+    feed.link.offer_cut([99], [1.0], 1.0)
+    feed.start()
+    feed.join(60.0)
+    assert feed.optimal(), feed.status
+    assert feed.bound() == pytest.approx(best["objective"], abs=1e-3)
+    assert feed.bound() <= best["objective"] + 1e-6
+
+
+def test_native_feed_refuses_settings_it_lacks():
+    mip = hard_knapsack()
+    for settings in (
+        dict(feed_lean_options={"root_cuts": False}), dict(share_lean_tree=True),
+    ):
+        with pytest.raises(ValueError, match="feed_lean_engine='native' does not have"):
+            jm.solve(mip, feed_lean=True, feed_lean_engine="native", **settings)
+    with pytest.raises(ValueError, match="feed_lean_engine must be"):
+        jm.solve(mip, feed_lean=True, feed_lean_engine="rust")
+
+
+@pytest.mark.parametrize("shared_root", [False, True])
+def test_native_feed_beside_the_lean_tree(shared_root):
+    mip = hard_knapsack(n=30, m=5)
+    best = jm.solve(mip, engine="native", mip_rel_gap=0.0)["objective"]
+    result = jm.solve(
+        mip, device="cpu", tree="lean", lean_threads=1, feed_highs=False, feed_lean=True,
+        feed_lean_threads=1, feed_lean_engine="native", shared_root=shared_root,
+        mip_rel_gap=0.0, max_seconds=60.0, verbose=False,
+    )
+    assert result["objective"] == pytest.approx(best)
+    feed = result["lean_feed"]
+    assert feed["engine"] == "native" and feed["contradiction"] is None
+    assert not str(feed["status"]).startswith("error")
+
+
+def test_linked_cuts_hold_for_every_point():
+    from jaddle._native import solver
+
+    from jaddle import native_mip
+
+    sent = 0
+    for seed in range(40):
+        rng = np.random.default_rng(seed)
+        mip = hard_knapsack(seed, n=12, m=3)
+        every = (np.arange(2**12)[:, None] >> np.arange(12)) & 1
+        every = every[np.all(every @ mip.A.toarray().T <= mip.row_upper + 1e-9, axis=1)]
+        link, cuts = solver.Link(), []
+        link.offer(every[rng.integers(len(every))].astype(float))
+        native_mip.run_linked(
+            mip, link, threads=1, seconds=10.0, rel_gap=0.0, abs_gap=1e-6, int_tol=1e-5,
+            feas_tol=1e-6, cuts=True, heuristics=False, verbose=False, cuts_found=cuts.extend,
+        )
+        for idx, coef, rhs in cuts:
+            assert np.all(every[:, idx] @ coef <= rhs + 1e-6 * (1 + abs(rhs))), seed
+        sent += len(cuts)
+    assert sent > 20

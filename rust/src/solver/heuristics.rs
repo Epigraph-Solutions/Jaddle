@@ -271,7 +271,7 @@ fn jump_from(search: &Search, model: &JumpModel, x: &[f64], seed: u64, seconds: 
     let halt = || over.load(Ordering::Relaxed) || search.stop.load(Ordering::Relaxed) || Instant::now() >= until;
     let step = if search.problem.step > 0.0 { search.problem.step } else { 1e-6 };
     // Beside the root it costs nothing; alone it holds the root up.
-    let moves = if search.options.threads > 1 { 20_000 } else { 4_000 } + 20 * x.len() as i64;
+    let moves = if search.threads() > 1 { 20_000 } else { 4_000 } + 20 * x.len() as i64;
     let out = jump::run_k(
         md, &mut x, &mut weights, &mut upper, moves, seed, m as i64 - 1, step * model.scale,
         JUMP_GAIN, &mut best, halt,
@@ -288,7 +288,7 @@ pub fn jump_root(search: &Search, seed: u64, over: &AtomicBool) {
     let began = Instant::now();
     let mut rng = Rng::new(seed);
     for turn in seed.. {
-        let left = JUMP_SECONDS * if search.options.threads > 1 { INF } else { 1.0 }
+        let left = JUMP_SECONDS * if search.threads() > 1 { INF } else { 1.0 }
             - began.elapsed().as_secs_f64();
         if over.load(Ordering::Relaxed) || left <= 0.0 || search.stopped() {
             return;
@@ -308,7 +308,7 @@ pub fn jump_root(search: &Search, seed: u64, over: &AtomicBool) {
             })
             .collect();
         let found = jump_from(search, &model, &x, turn, left.min(1e6), over).is_some();
-        if search.options.threads == 1 && (found || turn >= 1) || turn >= seed + 20 {
+        if search.threads() == 1 && (found || turn >= 1) || turn >= seed + 20 {
             return;
         }
     }
@@ -317,7 +317,7 @@ pub fn jump_root(search: &Search, seed: u64, over: &AtomicBool) {
 /// A turn for a heuristic, if their share of the time allows one.
 pub fn turn(search: &Search, root_seconds: f64, with_point: bool) -> Option<Turn> {
     let mut ledger = search.ledger.lock().unwrap();
-    let threads = search.options.threads;
+    let threads = search.threads();
     if !search.options.heuristics || ledger.running >= (threads / 2).max(1) {
         return None;
     }
@@ -470,7 +470,7 @@ fn sub_mip(search: &Search, kind: Kind, turn: &Turn, rng: &mut Rng) -> (Option<f
         start: None,
         ..own.clone()
     };
-    let Ok(out) = solve(arrays, &options, &search.halt, None) else { return (None, Went::Other) };
+    let Ok(out) = solve(arrays, &options, &search.halt, None, None) else { return (None, Went::Other) };
     if let Some(x) = &out.x {
         return (search.offer(x, kind.letter()), Went::Other);
     }

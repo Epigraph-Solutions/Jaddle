@@ -30,6 +30,29 @@ def available():
     return True
 
 
+def _arrays(mip):
+    A = sp.csr_matrix(mip.A, dtype=np.float64)
+    if not A.has_canonical_format:
+        A = A.copy()
+        A.sum_duplicates()
+    return (
+        A.indptr, A.indices, A.data, mip.row_lower, mip.row_upper,
+        mip.lower, mip.upper, mip.c, mip.integrality,
+    )
+
+
+def run_linked(mip, link, **settings):
+    """The native search on ``mip`` as it is, in min form and without the
+    offset, with ``link`` (a ``solver.Link``) into it while it runs: the lean
+    feed's (``jaddle_mip._NativeLeanFeed``). ``settings`` are
+    ``solver.solve_mip``'s. Returns what that does."""
+    from jaddle._native import solver
+
+    return solver.solve_mip(
+        *_arrays(mip), 0.0, max_nodes=None, presolve=0, link=link, **settings
+    )
+
+
 def solve(
     mip,
     mip_rel_gap=1e-4,
@@ -86,13 +109,8 @@ def solve(
             except Exception as error:  # the user's code must not stop the search
                 print(f"incumbent_callback: {error!r}, ignored")
 
-    A = sp.csr_matrix(mip.A, dtype=np.float64)
-    if not A.has_canonical_format:
-        A = A.copy()
-        A.sum_duplicates()
     out = solver.solve_mip(
-        A.indptr, A.indices, A.data, mip.row_lower, mip.row_upper,
-        mip.lower, mip.upper, mip.c, mip.integrality, mip.offset,
+        *_arrays(mip), mip.offset,
         threads=int(threads), seconds=max_seconds, max_nodes=max_nodes,
         rel_gap=mip_rel_gap, abs_gap=mip_abs_gap, int_tol=integrality_tolerance,
         feas_tol=feasibility_tolerance, presolve=sum(rules) if presolve else 0,

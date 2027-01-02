@@ -97,11 +97,11 @@ fn run(asked: Asked) -> Result<(), String> {
     let (sender, events) = channel();
     let out = std::thread::scope(|scope| {
         let (stop, options) = (&stop, &options);
-        let search = scope.spawn(move || solve(arrays, options, stop, Some(&sender)));
+        let search = scope.spawn(move || solve(arrays, options, stop, Some(&sender), None));
         loop {
             match events.recv_timeout(Duration::from_millis(50)) {
                 Ok(Event::Line(line)) => println!("{line}"),
-                Ok(Event::Incumbent { .. }) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             if INTERRUPTED.load(Ordering::Relaxed) {

@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::conflicts::ConflictPool;
+use super::link::Link;
 use super::heuristics::{self, Columns, JumpModel, Ledger, one_opt};
 use super::cuts::{self, Pool, Vertex};
 use super::model::{Problem, cleaned, is_feasible, objective};
@@ -77,6 +78,11 @@ impl Default for Options {
 /// What the search tells its caller while it runs.
 pub enum Event {
     Line(String),
+    /// Cuts that hold for every point of the model. Only with a `Link`, as are
+    /// these two.
+    Cuts(Vec<Cut>),
+    /// The bound proved so far.
+    Progress { bound: f64, nodes: usize, open: usize, leaves: usize },
     /// A better point, in the given columns.
     Incumbent { x: Vec<f64>, objective: f64, bound: f64, nodes: usize, seconds: f64, source: char },
 }
@@ -164,6 +170,9 @@ pub struct State {
     /// A cutoff from elsewhere than this search's points.
     initial_cutoff: f64,
     pub root: Arc<RootBox>,
+    /// The cutoff has tightened the root's box: what is derived from it holds
+    /// only for better points.
+    pub root_cut_off: bool,
     pub root_basis: Option<CompactBasis>,
     /// The root LP's point.
     pub root_x: Option<Vec<f64>>,
@@ -193,6 +202,7 @@ pub struct Search<'a> {
     pub crashed: AtomicBool,
     started: Instant,
     events: Option<&'a Sender<Event>>,
+    link: Option<&'a Link>,
     pub live: LiveCutoff,
     pub history: Mutex<History>,
     /// Cuts for the nodes' own rounds.
@@ -394,6 +404,7 @@ impl State {
             }
         } else if !moved.is_empty() {
             self.root = Arc::new(RootBox { lower, upper });
+            self.root_cut_off = true;
         }
     }
 }
@@ -406,6 +417,7 @@ impl<'a> Search<'a> {
         stop: &Arc<AtomicBool>,
         started: Instant,
         events: Option<&'a Sender<Event>>,
+        link: Option<&'a Link>,
     ) -> Self {
         let a = &problem.arrays;
         // No point costs more than this: an infeasible LP ends at it.
@@ -425,6 +437,7 @@ impl<'a> Search<'a> {
             crashed: AtomicBool::new(false),
             started,
             events,
+            link,
             live,
             history: Mutex::new(History::new(problem.n())),
             pool: Mutex::new(Pool::default()),
@@ -445,6 +458,7 @@ impl<'a> Search<'a> {
                 cutoff_bound: top,
                 initial_cutoff: INF,
                 root: Arc::new(RootBox { lower: a.lower.clone(), upper: a.upper.clone() }),
+                root_cut_off: false,
                 root_basis: None,
                 root_x: None,
                 root_duals: None,
@@ -461,6 +475,66 @@ impl<'a> Search<'a> {
                 logged: None,
             }),
             wake: Condvar::new(),
+        }
+    }
+
+    /// The workers at work.
+    pub fn threads(&self) -> usize {
+        match self.link.map_or(0, |link| link.threads.load(Ordering::Relaxed)) {
+            0 => self.options.threads,
+            threads => threads.min(self.options.threads),
+        }
+    }
+
+    pub fn parked(&self) -> bool {
+        self.link.is_some_and(|link| link.parked.load(Ordering::Relaxed))
+    }
+
+    /// Takes the points and cuts that have come by the link.
+    pub fn service(&self) {
+        let Some((points, cuts)) = self.link.and_then(Link::take) else { return };
+        let n = self.problem.n();
+        for x in points.iter().filter(|x| x.len() == n) {
+            self.offer(x, 'A');
+        }
+        if !self.options.cuts {
+            return;
+        }
+        let best = self.lock().incumbent.as_ref().map(|held| held.1.clone());
+        let (most, _) = cuts::max_nnz(n);
+        let mut pool = self.pool.lock().unwrap();
+        for cut in cuts {
+            let sound = cut.idx.len() == cut.coef.len()
+                && cut.idx.windows(2).all(|w| w[0] < w[1])
+                && cut.idx.first().is_some_and(|&j| j >= 0)
+                && cut.idx.last().is_some_and(|&j| (j as usize) < n)
+                && cut.coef.iter().all(|v| v.is_finite())
+                && cut.rhs.is_finite()
+                && best.as_ref().is_none_or(|x| cut.dot(x) <= cut.rhs + 1e-6 * (1.0 + cut.rhs.abs()));
+            if sound {
+                pool.add(&cut, most);
+            }
+        }
+    }
+
+    /// Tells a linked caller the bound so far.
+    pub fn report(&self, state: &State) {
+        let (Some(events), Some(_)) = (self.events, self.link) else { return };
+        // With no region on the books the bound would be the incumbent's.
+        if state.queue.len() > 0 || state.active.iter().any(Option::is_some) {
+            let _ = events.send(Event::Progress {
+                bound: state.proven() + self.problem.arrays.offset,
+                nodes: state.nodes,
+                open: state.queue.len(),
+                leaves: state.counters.leaves,
+            });
+        }
+    }
+
+    /// Sends cuts out, if the caller is linked. They must hold for every point.
+    pub fn share(&self, cuts: Vec<Cut>) {
+        if let (Some(events), Some(_), false) = (self.events, self.link, cuts.is_empty()) {
+            let _ = events.send(Event::Cuts(cuts));
         }
     }
 
@@ -676,7 +750,21 @@ impl<'a> Search<'a> {
         }
         let mut node = Node::root();
         let mut solved = None;
-        for seed in 0..3 {
+        let basis = self.link.and_then(Link::take_basis);
+        if let Some(basis) =
+            basis.filter(|b| b.col_status.len() == lp.n && b.row_status.len() == lp.m)
+        {
+            let mut solver = SimplexSolver::new(Arc::clone(lp));
+            solver.stop = Some(Arc::clone(&self.stop));
+            let held = solve_node(
+                &mut solver, Some(&basis), &lower, &upper, &a.integer, 10_000_000,
+                self.seconds_left(), None,
+            );
+            if held.status == "optimal" {
+                solved = Some((solver, held));
+            }
+        }
+        for seed in 0..if solved.is_some() { 0 } else { 3 } {
             let mut solver = SimplexSolver::new(Arc::clone(lp));
             solver.stop = Some(Arc::clone(&self.stop));
             solver.reseed(seed + 0x51A9);
@@ -718,7 +806,8 @@ impl<'a> Search<'a> {
                 self.started.elapsed().as_secs_f64(),
             ));
             if self.options.cuts && !state.gap_closed(self) && !self.stopped() {
-                let root = Arc::clone(&state.root);
+                let (root, whole) = (Arc::clone(&state.root), !state.root_cut_off);
+                self.report(&state);
                 let before = state.root_bound;
                 drop(state);
                 let (mut base, mut solver) = (Arc::clone(lp), solver);
@@ -738,9 +827,12 @@ impl<'a> Search<'a> {
                     );
                 }
                 let done = cuts::rounds(self, &base, solver, vertex, &root.lower, &root.upper);
+                if whole {
+                    self.share(done.cuts.clone());
+                }
                 state = self.lock();
                 state.counters.cut_rounds = done.rounds;
-                state.counters.root_cuts = done.cuts;
+                state.counters.root_cuts = done.cuts.len();
                 let [lps, gomory, separation, moves] = done.seconds;
                 self.say(format!(
                     "Cut rounds ({}): bound {:.8} -> {:.8}, {} cuts kept, LPs {lps:.2}s, Gomory \
@@ -748,7 +840,7 @@ impl<'a> Search<'a> {
                     done.rounds,
                     before + a.offset,
                     state.root_bound + a.offset,
-                    done.cuts,
+                    done.cuts.len(),
                     self.started.elapsed().as_secs_f64(),
                 ));
                 vertex = done.vertex;
@@ -776,8 +868,9 @@ impl<'a> Search<'a> {
     /// Searches, and puts what it found into an `Outcome`.
     fn run(&self) -> Outcome {
         // The jump has the threads that the root does not use.
+        self.service();
         let over = AtomicBool::new(false);
-        let jumps = if self.options.heuristics { (self.options.threads - 1).min(2) } else { 0 };
+        let jumps = if self.options.heuristics { (self.threads() - 1).min(2) } else { 0 };
         if self.options.heuristics && jumps == 0 {
             heuristics::jump_root(self, 0, &over);
         }
@@ -842,13 +935,17 @@ impl<'a> Search<'a> {
 }
 
 /// Solves `min cost·x + offset` over `given`. `stop`, once set, ends it as an
-/// interrupt does. An error says what is wrong with the arrays.
+/// interrupt does; `link` speaks to it while it runs. An error says what is wrong with the arrays.
 pub fn solve(
     given: Arrays,
     options: &Options,
     stop: &Arc<AtomicBool>,
     events: Option<&Sender<Event>>,
+    link: Option<&Link>,
 ) -> Result<Outcome, &'static str> {
+    if link.is_some() && options.presolve != 0 {
+        return Err("a linked search has no presolve"); // its columns are the caller's
+    }
     let started = Instant::now();
     let given = cleaned(given);
     let shape = (given.row_lower.len(), given.cost.len(), given.val.len(), 0.0);
@@ -903,14 +1000,14 @@ pub fn solve(
     let search_given = |presolved: Option<Presolved>, arrays: Arrays, from: Option<&Vec<f64>>| {
         let problem = Problem::new(arrays);
         let held = Given { arrays: given.clone(), presolved, lp: OnceLock::new() };
-        let search = Search::new(&problem, &held, options, stop, started, events);
+        let search = Search::new(&problem, &held, options, stop, started, events, link);
         search.say(format!(
             "MIP: {} variables ({} integer), {} rows, {} nonzeros, {} threads",
             problem.n(),
             problem.arrays.integer.iter().filter(|&&int| int).count(),
             problem.arrays.row_lower.len(),
             problem.arrays.val.len(),
-            options.threads,
+            search.threads(),
         ));
         search.say(format!(
             " {:>11} {:>9}  {:>18}  {:>22}  {:>8}  {:>8}",
@@ -1010,7 +1107,7 @@ mod tests {
             offset: 0.0,
         };
         let options = Options { threads, rel_gap: 0.0, ..Options::default() };
-        solve(given, &options, &Arc::new(AtomicBool::new(false)), None).unwrap()
+        solve(given, &options, &Arc::new(AtomicBool::new(false)), None, None).unwrap()
     }
 
     #[test]
