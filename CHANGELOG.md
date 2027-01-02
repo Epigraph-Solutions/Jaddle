@@ -28,6 +28,10 @@
   SCIPs race on the MIP, a thread each, with different seeds and settings. They
   pass points to each other, the best of their bounds counts, and the first to
   finish ends the feed. Counts for each in `result["scip_feed"]["racers"]`.
+- `presolve="native"` takes out wide integer columns that an equation defines by
+  other integers and keeps within their bounds (rule `integer_flows`, also with
+  `presolve_free_columns=False`). rococoC10-001000's 122 flows go: 740 rows and
+  10,137 nonzeros become 578 and 7,258, all columns binary.
 - `submip_solver="native"` in `jm.solve` (default still `"highs"`): the sub-MIPs
   (RINS, RENS, crossover, proximity, local branching, products, the LNS
   library, the lean feed's) and the objective's levels run on the native
@@ -224,6 +228,23 @@
 
 ### Fixed
 
+- The lean tree and the native engine no longer stop strong branching once its
+  pivots are spent: a column then needs one probe a side, not
+  `reliability_threshold`, before its pseudocost is trusted. Half of
+  rococoC10-001000's branchings fell to columns never tried; with probes its
+  bound after 90 s on 9 threads went from 10652 to 10971. Before a first point
+  probing still stops there. Strong gains count from the node LP's value.
+- Integer columns with a finite range over 1,000 count as continuous to the cut
+  separators, in Python and in `engine="native"`, so networks whose flows are
+  declared integer get flow cover, variable bound and network cuts.
+  rococoC10-001000's root bound: 9,194 before, 10,126 after.
+- The lean tree no longer takes the objective's bound as a row of its LPs
+  (`objective_cuts`); it still joins the rows zero-half cuts combine. With a feed's
+  bound in it every node LP was worth that bound, whatever was branched on:
+  rococoC10-001000's tree stayed at 10,224 for 43,000 nodes.
+- The native dual simplex gave up on a vertex within its tolerance scaled but not
+  unscaled (columns of a large scale), and the node was solved again from cold:
+  half the node LPs of rococoC10-001000 with cuts. It now pivots on.
 - Reduced-cost fixing could lose the optimum of a model with unbounded integers:
   a reduced cost that was only rounding gave one a bound of about 1e16, and the
   next dual bound was then off by several units. No such bound is set past 1e9.

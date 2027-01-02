@@ -3087,7 +3087,7 @@ def _efficacy(cut, x):
     return (coef @ x[idx] - rhs) / np.linalg.norm(coef)
 
 
-def variable_bounds(mip):
+def variable_bounds(mip, integrality=None):
     """
     The variable bounds in ``mip``'s rows: each row with exactly two
     nonzeros, on a continuous ``y`` and an integer ``z``, reads
@@ -3096,10 +3096,11 @@ def variable_bounds(mip):
     ``a_y > 0`` (a VUB, such as ``y <= u·z``), from below when ``a_y < 0``,
     and both ways on an equality row. Returns
     ``{y: {"ub": [(z, c, d), ...], "lb": [...]}}``. These are rows of the
-    MIP, so cuts that use them are valid everywhere.
+    MIP, so cuts that use them are valid everywhere. ``integrality``: the
+    columns counted as integers (default the MIP's own).
     """
     A = sp.csr_matrix(mip.A)
-    integer = mip.integrality
+    integer = mip.integrality if integrality is None else integrality
     out = {}
     two = np.flatnonzero(np.diff(A.indptr) == 2)
     for r in two:
@@ -5546,6 +5547,14 @@ def _nogood_filter(prop, incremental, root_lower, root_upper, lower, upper, fixe
     return kept
 
 
+# An integer with more values than this, but finitely many, is continuous to the
+# separators (``counted_integers``). The flows of a network are often declared
+# integer (rococoC10-001000), and flow covers, variable bounds and summed rows
+# need them continuous. A relaxation, so every cut still holds. Without a bound
+# it stays an integer: it may be the multiple in a parity row (enlight).
+_WIDE_INTEGER = 1000.0
+
+
 class CutSeparator:
     """Cover and c-MIR separation from the rows of a ``MIP`` over bounds that
     hold for every feasible point (the root's, after propagation)."""
@@ -5630,7 +5639,7 @@ class CutSeparator:
         )
         # Variable bounds for c-MIR (``None`` without any, as on a pure
         # integer MIP): the rows' own, then probing's.
-        bounds = variable_bounds(mip)
+        bounds = variable_bounds(mip, mip.integrality & self.is_int)
         if implied_bounds is not None and implied_variable_bounds:
             for j, implied in implied_bounds.variable_bounds().items():
                 if self.is_int[j]:
@@ -14920,11 +14929,13 @@ _LEAN_MAX_THREADS = 8
 # earliest after this long once it has its first nodes.
 _LEAN_RESIZE_SECONDS = 2.0
 _LEAN_PROBE_MIN_SECONDS = 0.5
-# Strong branching's budget in the lean tree, in pivots (SCIP's rule):
-# ``share`` times the node LPs' plus ``free``. Up to half of it every
-# candidate is tried, then fewer, and past it pseudocosts decide. A free
-# 10,000 was too little: 50v-10's bound after 40 s fell from 3,177 to 3,163.
-_LEAN_STRONG_SHARE = 0.5
+# Strong branching's budget in the lean tree, in pivots: ``share`` times the
+# node LPs' plus ``free``. Up to half of it a side needs the whole
+# ``reliability_threshold`` of observations to go unprobed, then fewer, and
+# past it one: with no probes there, half of rococoC10's branchings fell to
+# columns no one had tried. A free 10,000 was too little under that rule:
+# 50v-10's bound after 40 s fell from 3,177 to 3,163.
+_LEAN_STRONG_SHARE = 1.0
 _LEAN_STRONG_FREE_PIVOTS = 100_000
 # The lean tree's conflict pool (``lean_conflict_budget``): the share of the
 # LP time it may take whatever it finds, and the seconds it starts with.
@@ -15859,6 +15870,8 @@ class _BranchAndBound:
         self.given = None
         self.lifted = None
         self.points_refused = 0
+        self.best_refused = math.inf  # their least value (min form, with offset)
+        self.refused_log = []  # the first ``_REFUSED_LOGGED`` of them
         self.device = _search_device(device, mip.A.nnz)
         # The MIP searched: the original, or it with tightened coefficients;
         # cuts extend ``self.mip``.
@@ -16013,8 +16026,8 @@ class _BranchAndBound:
         # Coefficient tightening and integral rounding of every candidate
         # cut (``postprocess_cut``).
         self.use_cut_postprocess = bool(cut_postprocess)
-        # The rounded objective bound as a row for zero-half cuts and as a
-        # cut itself (``objective_bound_row``).
+        # The rounded objective bound as a row for zero-half cuts and, in the
+        # device tree, as a cut itself (``objective_bound_row``).
         self.use_objective_cuts = bool(objective_cuts)
         # Implied-bound cuts (``implied_bound_cuts``) from what probing learnt.
         self.use_implied_bound_cuts = bool(implied_bound_cuts)
@@ -20185,6 +20198,41 @@ class _BranchAndBound:
         self.lifted = full
         return True
 
+    def note_refused(self, value, source):
+        """Record a point that ``lift`` refused: ``value`` in the presolved
+        MIP (min form, without the offset) and where it came from."""
+        self.points_refused += 1
+        self.best_refused = min(self.best_refused, value + self.original.offset)
+        if len(self.refused_log) >= _REFUSED_LOGGED:
+            return
+        seconds = time.time() - self.start
+        objective = float(self.model_value(value))
+        self.refused_log.append(dict(seconds=seconds, source=source, objective=objective))
+        if self.verbose:
+            print(
+                f"Presolve: a point of {objective:.10g} (source {source}) failed on the "
+                f"model as given, refused ({seconds:.1f}s)",
+                flush=True,
+            )
+
+    def refusals_harmless(self):
+        """Whether the search's proof stands although points were refused.
+        This search never prunes on a refused point, but a feed that found
+        one keeps it as its own cutoff, and drops nodes that are no better
+        (to the gaps) than that point. So the proof holds when the
+        incumbent, by its value in the presolved MIP and in the given one,
+        is no worse than any refused point."""
+        if not self.points_refused:
+            return True
+        if self.incumbent is None or self.lifted is None:
+            return False
+        given = self.given.mip
+        value = max(
+            float(self.incumbent[0]) + self.original.offset,
+            float(given.c @ self.lifted) + given.offset,
+        )
+        return value <= self.best_refused + 1e-9 * (1.0 + abs(value))
+
     def try_incumbent(self, x, source, warm):
         """Round ``x``'s integers and make it the incumbent if it is feasible
         and better. With continuous variables, a rounded point that is not
@@ -20226,7 +20274,7 @@ class _BranchAndBound:
         ):
             return True
         if self.given is not None and not self.lift(candidate):
-            self.points_refused += 1
+            self.note_refused(value, source)
             self.failed_roundings.add(candidate[self.is_int].tobytes())
             return False
         switch = self.incumbent is None
@@ -24710,14 +24758,21 @@ class _BranchAndBound:
             lower, upper, (warm, result["opt_state"]), self.root_max_epochs
         )
 
+    def counted_integers(self, lower, upper):
+        """The columns the separators count as integers over the box: those of
+        ``cut_int`` without a wide finite range (``_WIDE_INTEGER``)."""
+        width = np.asarray(upper, np.float64) - np.asarray(lower, np.float64)
+        return self.cut_int & ~(np.isfinite(width) & (width > _WIDE_INTEGER))
+
     def structure_separators(self, mip, lower, upper):
         """``jaddle_structure_cuts``' separators for ``mip`` over the box."""
+        counted = self.counted_integers(lower, upper)
         return jaddle_structure_cuts.separators(
             mip,
             lower,
             upper,
-            self.cut_int,
-            variable_bounds(mip) or None,
+            counted,
+            variable_bounds(mip, mip.integrality & counted) or None,
             **self.structure_cut_options,
         )
 
@@ -24821,7 +24876,10 @@ class _BranchAndBound:
                 A, b, mip.n_eq, x, lower, upper, self.cut_int,
                 max_cuts=max_cuts - len(cuts),
             )
-        if objective is not None:
+        # Not for the lean tree: with the bound as a row, a feed's above all,
+        # the node LPs are all worth that bound whatever is branched on. On
+        # rococoC10-001000 HiGHS's 10,224 held the tree for 43,000 nodes.
+        if objective is not None and self.tree != "lean" and not self.tree_auto:
             row, rhs = objective
             if float((row @ np.asarray(x, np.float64))[0]) > rhs + 1e-6:
                 cuts.append(("objective", row.indices.copy(), row.data.copy(), rhs))
@@ -24979,7 +25037,7 @@ class _BranchAndBound:
             device=self.separation_device,
             threads=self.separation_threads,
             conflict_graph=graph,
-            integrality=self.cut_int,
+            integrality=self.counted_integers(lower, upper),
             implied_bounds=implied,
             implied_variable_bounds=self.use_implied_variable_bounds,
         )
@@ -31053,17 +31111,16 @@ class _BranchAndBound:
             - stats["conflict_seconds"]
         )
 
-    def lean_strong_candidates(self):
-        """The candidates ``_lean_node`` strong-branches within the budget
-        (the native plunges' rule, ``strong_allowance``)."""
-        stats = self.lean_stats
-        most = int(self.exact_strong_candidates)
+    def lean_strong_reliable(self):
+        """The observations a side that let ``_lean_node`` trust a pseudocost
+        within the budget (the native plunges' rule, ``strong_reliable``)."""
+        stats, most = self.lean_stats, int(self.reliability_threshold)
         quota = _LEAN_STRONG_SHARE * stats["pivots"] + _LEAN_STRONG_FREE_PIVOTS
-        fill = stats["strong_pivots"] / quota if quota > 0 else np.inf
-        if fill >= 1.0:
+        past = stats["strong_pivots"] >= quota
+        if most <= 0 or not quota > 0 or (past and self.incumbent is None):
             return 0
-        low = min(most, 2)
-        return int(round(most - max(0.0, 2.0 * fill - 1.0) * (most - low)))
+        cut = min(max(2.0 * stats["strong_pivots"] / quota - 1.0, 0.0), 1.0)
+        return int(round(most - cut * (most - 1)))
 
     def lean_mip(self):
         """The searched MIP for the lean tree: the base rows and the cut
@@ -31105,9 +31162,10 @@ class _BranchAndBound:
         fallbacks). A node is bounded by its duals (rigorous) and branched by
         reliability branching (``exact_strong_candidates`` candidates with
         fewer than ``reliability_threshold`` observations a side, each side
-        for ``lean_iteration_cap`` pivots) while its pivots stay within
-        ``_LEAN_STRONG_SHARE`` of the node LPs', and by pseudocosts past
-        that; a strong side whose bound reaches the cutoff fixes its variable
+        for ``lean_iteration_cap`` pivots), with fewer observations, down to
+        one, once its pivots pass ``_LEAN_STRONG_SHARE`` of the node LPs' (and
+        by pseudocosts alone past that before there is an incumbent); a
+        strong side whose bound reaches the cutoff fixes its variable
         for both children. Boxes are propagated over the rows, and over the
         conflict pool within ``lean_conflict_budget``, which also gates
         learning. There are no device LPs or restarts, and tree cuts only
@@ -31812,6 +31870,7 @@ class _BranchAndBound:
                 if self.incumbent is not None:
                     incumbent_x = np.ascontiguousarray(self.incumbent[1], np.float64)
             strong_used, node_pivots = stats["strong_pivots"], stats["pivots"]
+            hunting = self.incumbent is None
             # The conflict pool pays its way or rests (``lean_conflict_budget``).
             conflict_budget, conflict_rows, conflict_ids = 0.0, None, []
             conflict_cutoff = float("inf")
@@ -31922,6 +31981,7 @@ class _BranchAndBound:
             batch_seconds=_LEAN_BATCH_SECONDS if several else float("inf"),
             changes=node.changes,
             compact=True,
+            hunting=hunting,
         )
         self.lean_in_native.pop(id(session), None)
         native_seconds = time.perf_counter() - native_started
@@ -32475,8 +32535,8 @@ class _BranchAndBound:
                     self.lean_cut_due.set()
             request = (
                 self.is_int, self.int_tol, pc_sum, pc_count,
-                self.lean_strong_candidates(), self.lean_iteration_cap(),
-                self.reliability_threshold,
+                int(self.exact_strong_candidates), self.lean_iteration_cap(),
+                self.lean_strong_reliable(),
             )
             objective_bound = cutoff if self.exact_strong_cutoff else None
 
@@ -32994,6 +33054,7 @@ def solve(
     conflict_pool_size=5000,
     conflict_max_nnz=None,
     presolve="auto",
+    presolve_free_columns=True,
     engine="python",
     highs_options=None,
     lp_options=None,
@@ -33490,8 +33551,10 @@ def solve(
       ones on continuous columns also join the rows' variable bounds for
       c-MIR and flow cover cuts.
       With integral objective values (``objective_step``) the global bound,
-      rounded up, joins those rows as ``c·x >= ⌈bound⌉`` and is a cut
-      itself (``objective_cuts``, on by default; family ``"objective"``).
+      rounded up, joins those rows as ``c·x >= ⌈bound⌉`` and, but for
+      ``tree="lean"`` and ``"auto"``, is a cut itself (``objective_cuts``,
+      on by default; family ``"objective"``). In the lean tree's LPs it
+      would hide what branching gains.
       Zero-half cuts (``zero_half_cuts``, on by default; family
       ``"zerohalf"``) are {0, ½}-Chvátal–Gomory cuts: half the sum of a set
       of rows with integer coefficients, rounded down
@@ -34535,8 +34598,17 @@ def solve(
     that each value of a binary sets goes. Each new incumbent is checked on the
     model as given at once. ``result["native_presolve"]`` has the sizes
     before and after, the reductions by rule and ``"points_refused"``, the
-    points that failed that check; if the search ends after one did,
-    ``result["presolve"]`` is ``"failed"`` and the model was solved as given.
+    points that failed that check (``"refused"``: the first of them, with
+    their seconds, source and objective). If the search ends with no point as
+    good as the best of those, ``result["presolve"]`` is ``"failed"`` and the
+    model was solved as given.
+    ``presolve_free_columns=False`` leaves out its ``free_columns`` rule
+    (columns and slacks taken out through an equality row; wide integer
+    flows still go, by ``integer_flows``). On h80x6320d the
+    rule leaves a model HiGHS (``feed_highs``) takes about four times as long
+    on. It applies to the presolve before the search, not to
+    ``restart_presolve``'s, and a resume needs the value its checkpoint was
+    written with.
     ``engine="native"`` runs the whole search in Rust (``rust/src/solver``,
     ``jaddle.native_mip``) in place of the one described here: presolve, root
     LP, cut rounds (``cuts``) and a lean tree on ``lean_threads`` threads with
@@ -35167,7 +35239,8 @@ def solve(
     )
     presolve = _resolve_presolve(presolve, model, settings)
     return _solve_model(
-        model, presolve, precision, highs_options, feasibility_tolerance, settings
+        model, presolve, precision, highs_options, feasibility_tolerance, settings,
+        presolve_free_columns,
     )
 
 
@@ -35234,7 +35307,10 @@ def _resolve_presolve(presolve, model, settings):
     return True
 
 
-def _solve_model(model, presolve, precision, highs_options, feasibility_tolerance, settings):
+def _solve_model(
+    model, presolve, precision, highs_options, feasibility_tolerance, settings,
+    presolve_free_columns=True,
+):
     """The search of ``solve``, with or without HiGHS's presolve."""
     if _is_cvxpy_problem(model):
         from jaddle.jaddle_cvxpy import to_mip
@@ -35264,7 +35340,9 @@ def _solve_model(model, presolve, precision, highs_options, feasibility_toleranc
         else:
             mip = from_highs(model, highs_options=highs_options)
         if presolve == "native":
-            return _solve_with_native_presolve(mip, feasibility_tolerance, settings)
+            return _solve_with_native_presolve(
+                mip, feasibility_tolerance, settings, presolve_free_columns
+            )
         return _BranchAndBound(mip, **settings).run()
 
 
@@ -35456,18 +35534,28 @@ def _start_answers(result, original, start_x, cutoff):
 # The native presolve's time limit: a tenth of what is left, at most this.
 _NATIVE_PRESOLVE_SECONDS = 20.0
 
+# Points refused by the given MIP that are logged and kept in the result.
+_REFUSED_LOGGED = 20
 
-def _solve_with_native_presolve(original, feasibility_tolerance, settings):
+
+def _solve_with_native_presolve(
+    original, feasibility_tolerance, settings, free_columns=True
+):
     """``solve(..., presolve="native")``: Jaddle's presolve
     (``jaddle.native_presolve``) and branch and bound on the reduced MIP.
     Every new incumbent is postsolved and checked on the given MIP at once
     (``_BranchAndBound.lift``). If one failed there and the search then
-    ended, its end proves nothing, and the MIP is solved as given in the
-    time left, from the best point found."""
+    ended with no point as good, its end proves nothing, and the MIP is
+    solved as given in the time left, from the best point found
+    (``_BranchAndBound.refusals_harmless``)."""
     seconds = _NATIVE_PRESOLVE_SECONDS
     if settings["deadline"] is not None:
         seconds = min(seconds, 0.1 * max(settings["deadline"] - time.time(), 0.0))
-    held = native_presolve.NativePresolve(original, seconds=seconds)
+    rules = [
+        rule for rule in native_presolve.ALL_RULES
+        if free_columns or rule != "free_columns"
+    ]
+    held = native_presolve.NativePresolve(original, rules, seconds=seconds)
     stats = held.stats
     mip_start = check_mip_start(settings["mip_start"], original)
     if settings["verbose"]:
@@ -35530,15 +35618,19 @@ def _solve_with_native_presolve(original, feasibility_tolerance, settings):
     if mip_start is not None:
         result["mip_start_accepted"] = start_x is not None
     stats["points_refused"] = search.points_refused
+    stats["refused"] = search.refused_log
     if result["x"] is not None:
         x = search.lifted
         result["x"], result["objective"] = x, original.objective(x)
         result["postsolve_feasible"] = original.is_feasible(x, feasibility_tolerance)
     elif start_x is not None:
         _start_answers(result, original, start_x, inner["initial_cutoff"] + reduced.offset)
-    if search.points_refused and result["status"] in ("optimal", "infeasible"):
+    if result["status"] in ("optimal", "infeasible") and not search.refusals_harmless():
         if settings["verbose"]:
-            print("Presolve: a point failed on the model as given; solving that instead")
+            print(
+                "Presolve: a point failed on the model as given, and none as good was "
+                "found; solving that instead"
+            )
         return finish(as_given(result["x"]), "failed")
     return finish(result)
 

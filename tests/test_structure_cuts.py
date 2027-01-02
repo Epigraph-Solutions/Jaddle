@@ -365,3 +365,71 @@ def test_flow_rows_are_dropped_as_by_full_passes():
                 if len(at) == 2 and at[0][0] in sign:
                     (r, s), (q, t) = at
                     assert sign[r] * s == -sign[q] * t
+
+
+def unsplittable(seed, nodes=5, demands=5):
+    """Demands each on one path, the flow of an edge an integer column of a
+    wide range under one capacity module of three (as rococoC10-001000)."""
+    rng = np.random.default_rng(seed)
+    model = Model()
+    size = rng.integers(200, 9000, demands)
+    ends = [rng.choice(nodes, 2, replace=False) for _ in range(demands)]
+    balance = [[{} for _ in range(nodes)] for _ in range(demands)]
+    for u in range(nodes):
+        for v in range(u + 1, nodes):
+            flow = model.var(upper=30000.0, integer=True)
+            load, room, one = {flow: -1.0}, {flow: 1.0}, {}
+            for capacity in (4000.0, 11000.0, 30000.0):
+                cost = float(np.round(rng.uniform(0.5, 1.5) * capacity**0.7))
+                module = model.var(cost, 1.0, True)
+                room[module], one[module] = -capacity, 1.0
+            for k in range(demands):
+                for a, b in ((u, v), (v, u)):
+                    arc = model.var(0.0, 1.0, True)
+                    load[arc] = float(size[k])
+                    balance[k][a][arc], balance[k][b][arc] = 1.0, -1.0
+            model.row(load, 0.0, 0.0)
+            model.row(room, upper=0.0)
+            model.row(one, upper=1.0)
+    for k, (start, end) in enumerate(ends):
+        for v in range(nodes):
+            net = float(v == start) - float(v == end)
+            model.row(balance[k][v], net, net)
+    return model
+
+
+def test_wide_integer_flows_are_separated_as_continuous(monkeypatch):
+    """The cuts hold, both searches end at HiGHS's optimum, and the root's
+    bound is better than with the flows counted as integers."""
+    gains = []
+    for seed in range(4):
+        model = unsplittable(seed)
+        optimum = model.highs(model.c).getObjectiveValue()
+        mip = loaded(model)
+        bounds = []
+        for wide in (1000.0, np.inf):
+            monkeypatch.setattr(jm, "_WIDE_INTEGER", wide)
+            result = jm.solve(
+                mip, tree="lean", root_lp="lean", cut_round_lp="lean", presolve=False,
+                gpu_jump=False, verbose=False, max_seconds=60,
+            )
+            assert result["status"] == "optimal"
+            assert result["objective"] == pytest.approx(optimum)
+            rounds = result["exact_cut_rounds"] or {}  # none: closed before them
+            bounds.append(rounds.get("lp_bound") or optimum)
+        gains.append(bounds[0] - bounds[1])
+        native = jm.solve(mip, engine="native", lean_threads=2, max_seconds=60)
+        assert native["status"] == "optimal"
+        assert native["objective"] == pytest.approx(optimum)
+    assert np.mean(gains) > 0
+
+
+def test_an_integer_without_a_bound_stays_one():
+    model = Model()
+    for upper in (1.0, 1000.0, 1001.0, INF):
+        model.var(1.0, upper, True)
+    model.row({0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0}, lower=1.0)
+    search = jm._BranchAndBound.__new__(jm._BranchAndBound)
+    search.cut_int = np.ones(4, bool)
+    counted = search.counted_integers(np.zeros(4), np.array([1.0, 1000.0, 1001.0, np.inf]))
+    assert counted.tolist() == [True, True, False, True]

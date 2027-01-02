@@ -804,6 +804,7 @@ impl PySimplexSession {
         node_pivots, strong_pivots, strong_share, strong_free,
         node_cuts=false, cut_pool=None, incumbent=None,
         live_cutoff=None, batch_seconds=f64::INFINITY, changes=None, compact=false,
+        hunting=false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn run_plunge<'py>(
@@ -870,6 +871,7 @@ impl PySimplexSession {
         batch_seconds: f64,
         changes: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)>,
         compact: bool,
+        hunting: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         // `changes`: the node's box is `lower` and `upper` with these
         // (`boxes::expand`). `compact`: the boxes of the siblings and the
@@ -999,6 +1001,7 @@ impl PySimplexSession {
                 strong_pivots,
                 strong_share,
                 strong_free,
+                hunting,
                 node_cuts,
                 cut_pool: pool.as_deref(),
                 incumbent: best_s,

@@ -27,6 +27,11 @@ pub const HS_ZERO: u8 = 3;
 
 // Simplex tolerances.
 const PRIMAL_TOL: f64 = 1e-7;
+/// The violation `check_unscaled_solution_ok` allows, unscaled, and the share
+/// of it the pivots aim for once a vertex has failed there (`primal_tol`).
+const UNSCALED_TOL: f64 = 1e-5;
+const UNSCALED_SHARE: f64 = 0.5;
+const MIN_PRIMAL_TOL: f64 = 1e-9;
 const DUAL_TOL: f64 = 1e-7;
 const MIN_PIVOT_TOL: f64 = 1e-9;
 const MIN_DSE: f64 = 1e-4;
@@ -387,6 +392,9 @@ pub struct SimplexSolver {
     pub stats: SolveStats,
     pub has_basis: bool,
     primal_verified: bool,
+    /// Whether `primal_tol` heeds the scaling: set for good by the first vertex
+    /// within `PRIMAL_TOL` scaled, but too far off its bounds unscaled.
+    unscaled_tol: bool,
     phase1_zero_rhs: bool,
     rng: Rng,
 
@@ -453,6 +461,7 @@ impl SimplexSolver {
             stats: SolveStats::default(),
             has_basis: false,
             primal_verified: false,
+            unscaled_tol: false,
             phase1_zero_rhs: false,
             rng: Rng::new(0x51A9_1E05_CAFE_BABE),
             rho: SparseVec::new(m),
@@ -1216,13 +1225,24 @@ impl SimplexSolver {
         self.obj += self.rc[col] * dx;
     }
 
+    /// How far scaled variable `v` may be past a bound.
+    #[inline(always)]
+    fn primal_tol(&self, v: usize) -> f64 {
+        if !self.unscaled_tol {
+            return PRIMAL_TOL;
+        }
+        let n = self.lp.n;
+        let scale = if v < n { self.lp.inv_col_scale[v] } else { self.lp.row_scale[v - n] };
+        (UNSCALED_SHARE * UNSCALED_TOL * scale).clamp(MIN_PRIMAL_TOL, PRIMAL_TOL)
+    }
+
     /// Maintain the sparse primal-infeasible row list in O(1) when row `p`
     /// changes its value, basic variable, or bounds.
     #[inline(always)]
     fn update_infeas(&mut self, p: usize) {
         let x = self.xb[p];
         let viol = (self.basic_lo[p] - x).max(x - self.basic_up[p]);
-        let bad = viol > PRIMAL_TOL;
+        let bad = viol > self.primal_tol(self.basic_var[p]);
         self.infeas_sq[p] = viol * viol;
         let pos = self.infeas_pos[p];
         if bad {
@@ -2158,13 +2178,13 @@ impl SimplexSolver {
             } else {
                 self.basic_up[i] - self.xb[i]
             };
-            (a.abs() > tol && gap >= -PRIMAL_TOL).then(|| gap.max(0.0))
+            (a.abs() > tol && gap >= -self.primal_tol(self.basic_var[i])).then(|| gap.max(0.0))
         };
         let mut t_max = INF;
         for &i in &self.alpha_q.indices {
             let a = dir * self.alpha_q.values[i];
             if let Some(gap) = room(i, a) {
-                t_max = t_max.min((gap + PRIMAL_TOL) / a.abs());
+                t_max = t_max.min((gap + self.primal_tol(self.basic_var[i])) / a.abs());
             }
         }
         let (mut p, mut t, mut best) = (NONE, INF, 0.0_f64);
@@ -2409,6 +2429,15 @@ impl SimplexSolver {
                 // (or recompute primal/dual if accumulated sparse bound updates drifted).
                 if opts.strict_optimal && !(self.primal_verified && pivots == 0) {
                     if !self.check_unscaled_solution_ok() {
+                        if !self.unscaled_tol {
+                            // A large column scale hides a violation from
+                            // the pivots: they go on with it in view.
+                            self.unscaled_tol = true;
+                            self.rebuild_infeas();
+                            if !self.infeas_rows.is_empty() {
+                                continue;
+                            }
+                        }
                         if opts.allow_refactor && self.lu.eta_count() > 0 && consecutive_refactors < 3 {
                             consecutive_refactors += 1;
                             if self.refactorize_and_recompute().is_ok() {
@@ -2896,7 +2925,7 @@ impl SimplexSolver {
             for &i in &self.alpha_q.indices {
                 let a = dir * self.alpha_q.values[i];
                 if a.abs() > pivot_tol {
-                    t_max = t_max.min((gap(self, i, a).max(0.0) + PRIMAL_TOL) / a.abs());
+                    t_max = t_max.min((gap(self, i, a).max(0.0) + self.primal_tol(self.basic_var[i])) / a.abs());
                 }
             }
             let mut p = NONE;
@@ -3151,7 +3180,7 @@ impl SimplexSolver {
                 return false;
             }
             if st == VarStatus::Basic {
-                let tol = 1e-5 * (1.0 + xj.abs());
+                let tol = UNSCALED_TOL * (1.0 + xj.abs());
                 if xj < self.orig_lo[j] - tol || xj > self.orig_up[j] + tol {
                     return false;
                 }
@@ -3174,7 +3203,7 @@ impl SimplexSolver {
                 ax += self.lp.csr_val[k] * self.x_buf[self.lp.csr_idx[k] as usize];
             }
             let bi = self.lp.b[i];
-            let tol = 1e-5 * (1.0 + bi.abs() + ax.abs());
+            let tol = UNSCALED_TOL * (1.0 + bi.abs() + ax.abs());
             if i < n_eq {
                 if (ax - bi).abs() > tol {
                     return false;

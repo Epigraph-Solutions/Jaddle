@@ -322,6 +322,32 @@ def test_a_point_that_fails_on_the_given_model_is_not_the_answer(monkeypatch):
     assert result["objective"] == pytest.approx(highs(mip)[1])
 
 
+@pytest.mark.parametrize("worse", [True, False])
+def test_a_refused_point_matters_only_if_it_beats_the_answer(monkeypatch, worse):
+    """One refusal, recorded as worse or better than the optimum: only the
+    better one has the MIP solved again as given."""
+    mip = knapsack()
+    optimum = highs(mip)[1]
+    lift, calls = jm._BranchAndBound.lift, []
+
+    def noted(self, x):
+        if not calls:
+            calls.append(1)
+            reduced = optimum + (1 if worse else -1) - self.original.offset
+            self.note_refused(reduced, "M")
+        return lift(self, x)
+
+    monkeypatch.setattr(jm._BranchAndBound, "lift", noted)
+    result = solve(mip)
+    assert calls
+    assert result["status"] == "optimal"
+    assert result["objective"] == pytest.approx(optimum)
+    assert (result["presolve"] == "failed") is not worse
+    (refused,) = result["native_presolve"]["refused"]
+    assert refused["source"] == "M"
+    assert refused["objective"] == pytest.approx(optimum + (1 if worse else -1))
+
+
 def test_interchangeable_items_become_one():
     model = Rows()
     trucks = [[model.col(c) for c in (3, 5, -4)] for _ in range(6)]
@@ -334,6 +360,45 @@ def test_interchangeable_items_become_one():
 
 
 # ---------------------------------------------------------------- probing
+def flow_model(seed, tight=False):
+    """Demands routed over arcs, each arc's flow an integer column that an
+    equation defines and a capacity bounds. ``tight``: one flow's own bound
+    says more than its demands do."""
+    rng, model = np.random.default_rng(seed), Rows()
+    demands = [int(d) for d in rng.integers(150, 900, 5)]
+    use = [[model.col(rng.integers(1, 9)) for _ in range(3)] for _ in demands]
+    for columns in use:
+        model.row({j: 1 for j in columns}, 1, 1)
+    for arc in range(3):
+        most = sum(demands)
+        upper = 1100 if tight and arc == 0 else most
+        flow = model.col(rng.integers(0, 2), 0, upper)
+        model.row({flow: 1, **{u[arc]: -d for u, d in zip(use, demands)}}, 0, 0)
+        sizes = [model.col(c) for c in (20, 35)]
+        model.row({flow: 1, sizes[0]: -most // 2, sizes[1]: -most}, upper=0)
+    return model.mip()
+
+
+@pytest.mark.parametrize("tight", [False, True])
+def test_integer_flows_go_where_an_equation_defines_them(tight):
+    for seed in range(12):
+        mip = flow_model(seed, tight)
+        held = check(mip, rules=("integer_flows",))
+        assert held.stats["reductions"]["integer_flows"] == (2 if tight else 3)
+        wide = held.reduced.upper - held.reduced.lower > 1000
+        assert wide.sum() == int(tight)
+        check(mip)
+
+
+def test_a_fractional_definition_keeps_its_flow():
+    model = Rows()
+    flow, a, b = model.col(1, 0, 3000), model.col(1), model.col(1)
+    model.row({flow: 2, a: -1001, b: -2000}, 0, 0)
+    model.row({a: 1, b: 1}, lower=1)
+    held = check(model.mip(), rules=("integer_flows",))
+    assert held.status == "not reduced"
+
+
 def test_probing_takes_out_a_column_that_a_binary_sets():
     """``y = 2 + 3 x``, by two rows for each value, none an equation."""
     model = Rows()

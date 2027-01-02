@@ -530,16 +530,19 @@ impl ConflictRun<'_> {
     }
 }
 
-/// The candidates to strong-branch once `used` of `quota` pivots are spent:
-/// all of them up to half of it, then falling to 2, and none past it.
-pub fn strong_allowance(candidates: usize, used: f64, quota: f64) -> usize {
-    let fill = if quota > 0.0 { used / quota } else { INF };
-    if fill >= 1.0 {
+/// The observations a side a pseudocost needs to go unprobed, once `used` of
+/// `quota` strong-branching pivots are spent: `reliable` up to half of them,
+/// then falling to one, and one past them. So a column is probed once before
+/// it is trusted, however dear the probes: with none past the quota, half of
+/// rococoC10's branchings fell to columns no one had tried, and its bound
+/// stood still. None without a quota, nor past it while `hunting` for a first
+/// point, which wants depth, not a bound.
+pub fn strong_reliable(reliable: usize, used: f64, quota: f64, hunting: bool) -> usize {
+    if reliable == 0 || quota.is_nan() || quota <= 0.0 || (hunting && used >= quota) {
         return 0;
     }
-    let low = candidates.min(2) as f64;
-    let cut = ((fill - 0.5) * 2.0).max(0.0);
-    (candidates as f64 - cut * (candidates as f64 - low)).round() as usize
+    let cut = ((used / quota - 0.5) * 2.0).clamp(0.0, 1.0);
+    (reliable as f64 - cut * (reliable as f64 - 1.0)).round() as usize
 }
 
 pub type BranchInfo = (usize, bool, f64, f64); // (var, down, distance, parent_value)
@@ -688,13 +691,15 @@ pub struct PlungeConfig<'a> {
     pub conflicts: Option<&'a ConflictRows>,
     pub conflict_cutoff: f64,
     pub conflict_budget: f64,
-    /// Strong branching's budget (`strong_allowance`): the search's pivots
+    /// Strong branching's budget (`strong_reliable`): the search's pivots
     /// so far in node LPs and in strong branching, and the quota
     /// `strong_share * node pivots + strong_free`.
     pub node_pivots: f64,
     pub strong_pivots: f64,
     pub strong_share: f64,
     pub strong_free: f64,
+    /// The search has no point yet.
+    pub hunting: bool,
 
     /// Whether nodes are given cuts of their own (`node_cuts`), the pool to
     /// take them from, and the incumbent, which every cut must keep.
@@ -1209,6 +1214,13 @@ pub fn run_plunge(
             )
         };
 
+        let reliable = strong_reliable(
+            cfg.reliable,
+            cfg.strong_pivots + out.strong_pivots as f64,
+            cfg.strong_share * (cfg.node_pivots + out.pivots as f64) + cfg.strong_free,
+            cfg.hunting,
+        );
+        out.strong_skipped += (cfg.strong_candidates > 0 && reliable < cfg.reliable.min(1)) as usize;
         let nf = frac_vars.len();
         let mut gains_down = Vec::with_capacity(nf);
         let mut gains_up = Vec::with_capacity(nf);
@@ -1221,7 +1233,7 @@ pub fn run_plunge(
             let gu = ((1.0 - f) * pu).max(0.0);
             gains_down.push(gd);
             gains_up.push(gu);
-            if pc_cnt_d[j].min(pc_cnt_u[j]) < cfg.reliable as f64 {
+            if pc_cnt_d[j].min(pc_cnt_u[j]) < reliable as f64 {
                 let prod = gd.max(1e-6) * gu.max(1e-6);
                 unreliable.push((prod, j));
             }
@@ -1235,19 +1247,11 @@ pub fn run_plunge(
         let mut sb_up: Vec<Option<(f64, Option<(f64, bool)>, Option<CompactBasis>, Option<Vec<f64>>, Option<Vec<f64>>)>> =
             vec![None; nf];
 
-        let strong_candidates = strong_allowance(
-            cfg.strong_candidates,
-            cfg.strong_pivots + out.strong_pivots as f64,
-            cfg.strong_share * (cfg.node_pivots + out.pivots as f64) + cfg.strong_free,
-        );
-        if cfg.strong_candidates > 0 && strong_candidates == 0 && !unreliable.is_empty() {
-            out.strong_skipped += 1;
-        }
-        if strong_candidates > 0 && !unreliable.is_empty() {
+        if cfg.strong_candidates > 0 && !unreliable.is_empty() {
             unreliable.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             let chosen: Vec<usize> = unreliable
                 .iter()
-                .take(strong_candidates)
+                .take(cfg.strong_candidates)
                 .map(|&(_, j)| j)
                 .collect();
 
@@ -1502,8 +1506,10 @@ pub fn run_plunge(
                 continue;
             }
             if let (Some((ed, ebd, _, _, _)), Some((eu, ebu, _, _, _))) = (&sb_down[fi], &sb_up[fi]) {
-                let gd = ebd.map(|b| b.0).unwrap_or(*ed) - bound;
-                let gu = ebu.map(|b| b.0).unwrap_or(*eu) - bound;
+                // From the LP's value, as the pseudocosts are: the bound may
+                // be a lifted one.
+                let gd = ebd.map(|b| b.0).unwrap_or(*ed) - value;
+                let gu = ebu.map(|b| b.0).unwrap_or(*eu) - value;
                 gains_down[fi] = gd.max(0.0);
                 gains_up[fi] = gu.max(0.0);
             }
@@ -1738,7 +1744,7 @@ pub fn run_plunge(
 
 #[cfg(test)]
 mod tests {
-    use super::{strong_allowance, PropEngine, RowsView, INF};
+    use super::{strong_reliable, PropEngine, RowsView, INF};
 
     /// Random boxes over rows with equalities, continuous columns and
     /// infinite bounds: skipping rows with room (`span`) leaves no row that
@@ -1831,14 +1837,16 @@ mod tests {
     }
 
     #[test]
-    fn strong_allowance_falls_to_two_then_stops() {
-        assert_eq!(strong_allowance(8, 0.0, 100.0), 8);
-        assert_eq!(strong_allowance(8, 50.0, 100.0), 8);
-        assert_eq!(strong_allowance(8, 75.0, 100.0), 5);
-        assert_eq!(strong_allowance(8, 99.9, 100.0), 2);
-        assert_eq!(strong_allowance(8, 100.0, 100.0), 0);
-        assert_eq!(strong_allowance(1, 99.0, 100.0), 1);
-        assert_eq!(strong_allowance(8, 0.0, 0.0), 0);
-        assert_eq!(strong_allowance(8, 1e9, f64::INFINITY), 8);
+    fn strong_reliable_falls_to_one_and_stays() {
+        assert_eq!(strong_reliable(8, 0.0, 100.0, false), 8);
+        assert_eq!(strong_reliable(8, 50.0, 100.0, false), 8);
+        assert_eq!(strong_reliable(4, 75.0, 100.0, false), 3);
+        assert_eq!(strong_reliable(4, 100.0, 100.0, false), 1);
+        assert_eq!(strong_reliable(4, 1e9, 100.0, false), 1);
+        assert_eq!(strong_reliable(0, 0.0, 100.0, false), 0);
+        assert_eq!(strong_reliable(4, 0.0, 0.0, false), 0);
+        assert_eq!(strong_reliable(4, 1e9, f64::INFINITY, false), 4);
+        assert_eq!(strong_reliable(4, 75.0, 100.0, true), 3);
+        assert_eq!(strong_reliable(4, 100.0, 100.0, true), 0);
     }
 }

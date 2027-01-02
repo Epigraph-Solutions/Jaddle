@@ -29,9 +29,25 @@ const MAX_PARALLELISM: f64 = 0.99;
 /// The score's weights beside the efficacy: along the objective, integer
 /// support, and the distance towards the incumbent.
 const WEIGHTS: (f64, f64, f64) = (0.1, 0.1, 0.5);
+/// An integer with more values than this is a flow to the separators.
+const WIDE: f64 = 1000.0;
 /// Chunks of rows a thread, and the entries below which one thread will do.
 const CHUNKS: usize = 8;
 const MIN_WORK: usize = 2000;
+
+/// The columns separation counts as integers: not those of a wide finite range.
+/// The flows of a network are often declared integer (rococoC10), and flow
+/// covers, variable bounds and summed rows need them continuous. A relaxation,
+/// so every cut still holds. An integer without a bound stays one: it may be
+/// the multiple in a parity row (enlight).
+pub fn counted_integers(is_int: &[bool], lower: &[f64], upper: &[f64]) -> Vec<bool> {
+    (0..is_int.len())
+        .map(|j| {
+            let range = upper[j] - lower[j];
+            is_int[j] && !(range.is_finite() && range > WIDE)
+        })
+        .collect()
+}
 
 /// `coef · x[idx] <= rhs`.
 #[derive(Clone, Debug, PartialEq)]
@@ -424,6 +440,15 @@ fn parallel(u: &[f64], cut: &Cut) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_integers_count_as_flows() {
+        let inf = f64::INFINITY;
+        let counted = counted_integers(
+            &[true, true, true, true, false], &[0.0, 0.0, 0.0, -inf, 0.0], &[1.0, 1000.0, 1001.0, inf, 1.0],
+        );
+        assert_eq!(counted, [true, true, false, true, false]);
+    }
 
     #[test]
     fn select_drops_parallel_and_kept_cuts() {

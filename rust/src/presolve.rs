@@ -41,6 +41,10 @@ const FREE: u32 = 128;
 const CONTAINED: u32 = 256;
 const GROUPS: u32 = 512;
 const PROBE: u32 = 1024;
+const FLOWS: u32 = 2048;
+
+/// An integer column with more values than this is a flow to `FLOWS`.
+const WIDE: f64 = 1000.0;
 
 /// Entries probing may read in all, over its rounds: one to two seconds.
 const PROBE_WORK: u64 = 200_000_000;
@@ -1149,7 +1153,12 @@ impl Model {
             self.spend(self.rows[i].len())?;
             match self.rows[i].len() {
                 2 if self.has(DOUBLETONS) => self.doubleton(i)?,
-                len if len > 2 && self.has(FREE) => self.free_column(i)?,
+                3..=1000 => {
+                    let gone = self.has(FLOWS) && self.integer_flow(i)?;
+                    if !gone && self.has(FREE) {
+                        self.free_column(i)?;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1207,10 +1216,33 @@ impl Model {
             })
     }
 
-    fn free_column(&mut self, i: usize) -> Go {
-        if self.rows[i].len() > 1000 {
-            return Ok(());
+    /// An integer column of many values that equation `i` defines by other
+    /// integers and keeps within its bounds: the flow on an arc as the sum of
+    /// the demands sent over it (rococoC10). Without it the demands' binaries
+    /// are in the capacity row themselves. Its coefficient may be far smaller
+    /// than the others, as it divides them exactly (`can_leave`).
+    fn integer_flow(&mut self, i: usize) -> Go<bool> {
+        let wide = |p: &Self, j: usize| {
+            p.int[j] && p.ub[j] - p.lb[j] > WIDE && p.col_len[j] <= 4
+        };
+        let flows: Vec<Entry> =
+            self.rows[i].iter().copied().filter(|e| wide(self, e.0 as usize)).take(10).collect();
+        for (j, a) in flows {
+            let j = j as usize;
+            self.spend(self.rows[i].len())?;
+            if !self.can_leave(i, j, a) {
+                continue;
+            }
+            let own = self.implied_by(i, j);
+            if self.is_free(j, own) && self.substitute(i, j)? {
+                self.count("integer_flows", 1);
+                return Ok(true);
+            }
         }
+        Ok(false)
+    }
+
+    fn free_column(&mut self, i: usize) -> Go {
         let top = self.rows[i].iter().fold(0.0f64, |t, e| t.max(e.1.abs()));
         let mut choice: Vec<(usize, usize, f64)> = self.rows[i]
             .iter()
@@ -1749,7 +1781,7 @@ impl Model {
                 self.group_rows()?;
                 self.row_sweeps_if_on()?;
             }
-            if self.has(DOUBLETONS) || self.has(FREE) {
+            if self.has(DOUBLETONS) || self.has(FREE) || self.has(FLOWS) {
                 self.substitutions()?;
             }
             if self.has(DUAL) {

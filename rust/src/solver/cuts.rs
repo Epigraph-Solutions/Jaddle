@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::search::Search;
-use super::separators::{Cut, MIN_EFFICACY, Separators, Side, select, unique};
+use super::separators::{Cut, MIN_EFFICACY, Separators, Side, counted_integers, select, unique};
 use super::structure::{Dicut, Structure};
 use super::tree::{RC_TOL, ROUNDOFF};
 use crate::simplex::dual::{CompactBasis, HS_BASIC, SimplexSolver};
@@ -344,7 +344,8 @@ pub fn rounds(
     let (pool_nnz, gomory_nnz) = max_nnz(n);
     let mut seconds = [0.0; 4];
     let mut run = Loop { search, solver, lower, upper, pivots: 0, lps: 0 };
-    let separators = Separators::new(base, is_int, lower, upper, search.threads());
+    let counted = counted_integers(is_int, lower, upper);
+    let separators = Separators::new(base, &counted, lower, upper, search.threads());
     let mut structure = Structure::new(&separators);
     seconds[2] += clock();
 

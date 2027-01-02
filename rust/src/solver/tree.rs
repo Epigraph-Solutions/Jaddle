@@ -42,9 +42,10 @@ const DIVE_NODES: usize = 10_000;
 const ESTIMATE_EVERY: usize = 2;
 const STRONG_CANDIDATES: usize = 8;
 const STRONG_LOOKAHEAD: usize = 4;
-const RELIABLE: usize = 8;
-/// Strong branching's pivots: a share of the node LPs', and free ones.
-const STRONG_SHARE: f64 = 0.5;
+const RELIABLE: usize = 4;
+/// Strong branching's pivots before a column needs fewer probes: a share of
+/// the node LPs', and free ones.
+const STRONG_SHARE: f64 = 1.0;
 const STRONG_FREE: f64 = 100_000.0;
 /// Between a linked caller's reports of the bound, which scan the open nodes.
 const REPORT_EVERY: Duration = Duration::from_millis(250);
@@ -324,6 +325,7 @@ impl<'a> Worker<'a> {
         let problem = search.problem;
         let options = &search.options;
         let Held { mut node, left, hot } = job;
+        let hunting;
         let (root, whole, cutoff, cutoff_bound, steps, node_pivots, strong_pivots, lps, root_basis, best, budget);
         {
             let mut state = search.lock();
@@ -335,6 +337,7 @@ impl<'a> Worker<'a> {
             root = Arc::clone(&state.root);
             whole = !state.root_cut_off;
             (cutoff, cutoff_bound) = (state.cutoff, state.cutoff_bound);
+            hunting = state.diving();
             let mut most = (left + 1).min(BATCH_NODES);
             // Its siblings reach the queue only when the call returns.
             let threads = search.threads();
@@ -432,6 +435,7 @@ impl<'a> Worker<'a> {
                 strong_pivots: strong_pivots as f64,
                 strong_share: STRONG_SHARE,
                 strong_free: STRONG_FREE,
+                hunting,
                 node_cuts: cuts,
                 cut_pool: pool.as_deref(),
                 incumbent: best.as_deref(),

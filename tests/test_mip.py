@@ -11623,6 +11623,19 @@ def test_objective_cuts_keep_the_optimum(make):
     assert off["cuts"]["objective"] == 0
 
 
+@pytest.mark.parametrize("tree, held", [("lean", False), ("jaddle", True)])
+def test_the_objective_bound_is_no_row_of_the_lean_tree(tree, held, monkeypatch):
+    # With the bound as a row every node LP is worth it, and the tree branches
+    # blind. The device tree keeps the row.
+    mip = odd_cycle(7)
+    search = search_for(mip, monkeypatch)
+    search.tree = tree
+    monkeypatch.setattr(search, "global_bound", lambda: -3.5)
+    cuts = search.zero_half(np.full(7, 0.5), mip.lower, mip.upper, 10)
+    assert any(family == "objective" for family, *_ in cuts) is held
+    assert any(family == "zerohalf" for family, *_ in cuts)
+
+
 def _reference_x(mip):
     result = milp(
         mip.c,

@@ -22,6 +22,7 @@ RULES = {
     "contained_equations": 256,  # taken off the rows that hold them
     "groups": 512,  # activities with one of each one-of group chosen
     "probing": 1024,  # each binary at 0 and at 1: fixings and equal columns
+    "integer_flows": 2048,  # wide integer columns an equation defines by others
 }
 ALL_RULES = tuple(RULES)
 # Entries the rules may read: this many per nonzero, and at least.
