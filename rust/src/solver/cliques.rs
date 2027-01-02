@@ -15,8 +15,31 @@ const LIFT_CHECKS: i64 = 20_000;
 const ROUND_CHECKS: i64 = 1_000_000;
 /// Bytes of neighbourhoods held in a round.
 const MASK_BYTES: usize = 256 << 20;
-const MAX_CUTS: usize = 200;
-const MIN_VIOLATION: f64 = 1e-6;
+
+/// What `ConflictGraph::cuts` may spend and return in a round.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub starts: usize,
+    pub lift_checks: i64,
+    pub round_checks: i64,
+    pub mask_bytes: usize,
+    pub cuts: usize,
+    pub violation: f64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            starts: MAX_STARTS,
+            lift_checks: LIFT_CHECKS,
+            round_checks: ROUND_CHECKS,
+            mask_bytes: MASK_BYTES,
+            cuts: 200,
+            violation: 1e-6,
+        }
+    }
+}
+
 const ZERO: f64 = 1e-9;
 const KNAPSACK_TOL: f64 = 1e-6;
 
@@ -55,6 +78,16 @@ pub struct ConflictGraph {
 }
 
 impl ConflictGraph {
+    /// The graph with these cliques and conflicts outside them (`extra[l]`:
+    /// literal `l`'s), of literals below `2 n`.
+    pub fn from_parts(n: usize, cliques: Vec<Vec<u32>>, extra: Vec<Vec<u32>>) -> Self {
+        let mut of = vec![Vec::new(); 2 * n];
+        for (k, clique) in cliques.iter().enumerate() {
+            clique.iter().for_each(|&l| of[l as usize].push(k as u32));
+        }
+        ConflictGraph { n, cliques, of, extra }
+    }
+
     /// The conflicts each row shows by itself over the box: raising two of
     /// its literals from its least activity passes its side.
     pub fn new(rows: RowsOf, is_binary: &[bool], lower: &[f64], upper: &[f64], tol: f64) -> Self {
@@ -157,7 +190,7 @@ impl ConflictGraph {
     /// Clique cuts violated by `x`. From each literal with a positive value,
     /// largest first, a clique grows through its neighbours with positive
     /// values; a violated one is lifted with neighbours at zero.
-    pub fn cuts(&self, x: &[f64]) -> Vec<(Vec<i64>, Vec<f64>, f64)> {
+    pub fn cuts(&self, x: &[f64], limits: Limits) -> Vec<(Vec<i64>, Vec<f64>, f64)> {
         let value: Vec<f64> = (0..2 * self.n)
             .map(|l| if l % 2 == 0 { x[l / 2] } else { 1.0 - x[l / 2] })
             .collect();
@@ -167,63 +200,65 @@ impl ConflictGraph {
                 value[l] > ZERO && !(self.of[l].is_empty() && self.extra[l].is_empty())
             })
             .collect();
+        // The positive literals by rank, largest value first: their
+        // neighbours among each other are bits over the ranks.
+        let mut ranked = positive;
+        ranked.sort_by(|a, b| {
+            value[*b as usize].total_cmp(&value[*a as usize]).then(a.cmp(b))
+        });
+        let mut rank = vec![u32::MAX; 2 * self.n];
         let mut in_clique: HashMap<u32, Vec<u32>> = HashMap::new();
-        for &u in &positive {
+        for (r, &u) in ranked.iter().enumerate() {
+            rank[u as usize] = r as u32;
             for &k in &self.of[u as usize] {
-                in_clique.entry(k).or_default().push(u);
+                in_clique.entry(k).or_default().push(r as u32);
             }
         }
-        // `mark[l] == stamp`: `l` is a positive neighbour of the literal
-        // last stamped.
-        let (mut mark, mut stamp) = (vec![0u32; 2 * self.n], 0u32);
-        let mut near_of = |u: u32, near: &mut Vec<u32>| {
-            stamp += 1;
-            near.clear();
-            mark[u as usize] = stamp;
-            let mut take = |l: u32| {
-                if mark[l as usize] != stamp {
-                    mark[l as usize] = stamp;
-                    near.push(l);
-                }
-            };
-            for &l in &self.extra[u as usize] {
-                if value[l as usize] > ZERO {
-                    take(l);
-                }
+        let near_words = ranked.len().div_ceil(64);
+        let near_of = |r: usize| {
+            let mut bits = vec![0u64; near_words];
+            let mut set = |q: u32| bits[q as usize / 64] |= 1 << (q % 64);
+            let u = ranked[r] as usize;
+            self.extra[u].iter().map(|&l| rank[l as usize]).filter(|&q| q != u32::MAX)
+                .for_each(&mut set);
+            for k in &self.of[u] {
+                in_clique[k].iter().for_each(|&q| set(q));
             }
-            for k in &self.of[u as usize] {
-                in_clique[k].iter().for_each(|&l| take(l));
-            }
+            bits[r / 64] &= !(1 << (r % 64));
+            bits
         };
-        let down = |a: &u32, b: &u32| {
-            value[*b as usize].total_cmp(&value[*a as usize]).then(a.cmp(b))
-        };
-        let mut starts = positive.clone();
-        starts.sort_by(down);
-        starts.truncate(MAX_STARTS);
+        let most_near = (limits.mask_bytes / (8 * near_words).max(1)).max(1);
+        let mut near: HashMap<usize, Vec<u64>> = HashMap::new();
         let zero: Vec<u64> = value
             .chunks(64)
             .map(|c| c.iter().enumerate().fold(0, |w, (k, &v)| w | ((v <= ZERO) as u64) << k))
             .collect();
-        let most_masks = (MASK_BYTES / (8 * zero.len()).max(1)).max(1);
+        let most_masks = (limits.mask_bytes / (8 * zero.len()).max(1)).max(1);
         let mut masks: HashMap<u32, Vec<u64>> = HashMap::new();
         let mut seen: HashSet<Vec<u32>> = HashSet::new();
-        let (mut cuts, mut round_checks) = (Vec::new(), ROUND_CHECKS);
-        let (mut common, mut near) = (Vec::new(), Vec::new());
-        for s in starts {
-            near_of(s, &mut common);
-            common.sort_by(down);
+        let (mut cuts, mut round_checks) = (Vec::new(), limits.round_checks);
+        for start in 0..ranked.len().min(limits.starts) {
+            let s = ranked[start];
+            if near.len() >= most_near {
+                near.clear();
+            }
+            let mut common = near.entry(start).or_insert_with(|| near_of(start)).clone();
             let mut clique = vec![s];
-            // The first of those in conflict with every member joins.
-            while !common.is_empty() {
-                let l = common.remove(0);
-                clique.push(l);
-                near_of(l, &mut near);
-                let held: HashSet<u32> = near.iter().copied().collect();
-                common.retain(|l| held.contains(l));
+            // The first of those in conflict with every member joins. The
+            // ones before it are gone, so the search for it only moves on.
+            for w in 0..near_words {
+                while common[w] != 0 {
+                    let r = 64 * w + common[w].trailing_zeros() as usize;
+                    clique.push(ranked[r]);
+                    if near.len() >= most_near {
+                        near.clear();
+                    }
+                    let other = near.entry(r).or_insert_with(|| near_of(r));
+                    common[w..].iter_mut().zip(&other[w..]).for_each(|(a, b)| *a &= b);
+                }
             }
             let total: f64 = clique.iter().map(|&l| value[l as usize]).sum();
-            if total <= 1.0 + MIN_VIOLATION {
+            if total <= 1.0 + limits.violation {
                 continue;
             }
             let mut key = clique.clone();
@@ -231,7 +266,7 @@ impl ConflictGraph {
             if !seen.insert(key) {
                 continue;
             }
-            let budget = LIFT_CHECKS.min(round_checks);
+            let budget = limits.lift_checks.min(round_checks);
             if masks.len() + clique.len() > most_masks {
                 masks.clear();
             }
@@ -271,7 +306,7 @@ impl ConflictGraph {
                 clique.iter().map(|&l| if l % 2 == 0 { 1.0 } else { -1.0 }).collect(),
                 1.0 - flipped as f64,
             ));
-            if cuts.len() >= MAX_CUTS {
+            if cuts.len() >= limits.cuts {
                 break;
             }
         }
@@ -380,8 +415,8 @@ mod tests {
         let rows = RowsOf { ptr: &ptr, idx: &idx, val: &val, b: &b, n_eq: 0 };
         let (lower, upper, binary) = ([0.0; 3], [1.0; 3], [true; 3]);
         let graph = ConflictGraph::new(rows, &binary, &lower, &upper, 1e-6);
-        assert_eq!(graph.cuts(&[0.5; 3]), vec![(vec![0, 1, 2], vec![1.0; 3], 1.0)]);
-        assert!(graph.cuts(&[0.5, 0.5, 0.0]).is_empty());
+        assert_eq!(graph.cuts(&[0.5; 3], Limits::default()), vec![(vec![0, 1, 2], vec![1.0; 3], 1.0)]);
+        assert!(graph.cuts(&[0.5, 0.5, 0.0], Limits::default()).is_empty());
         let gub = gub_partition(rows, &binary, Some(&graph)).unwrap();
         assert_eq!(gub, vec![0, 0, -1]);
     }

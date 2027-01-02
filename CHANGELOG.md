@@ -24,6 +24,8 @@
   better of their bounds counts, and either finishing ends the solve.
   `feed_twin_threads`, `feed_twin_options`, `twin_feed_log`; counts in
   `result["twin_feed"]`.
+- Clique cuts are separated in Rust without the GIL, in every search: the same
+  cuts, 35 times faster on 30n20b8 and 55 times on eil33-2.
 - `jaddle-mip`: the native engine as a command on an MPS file, with no Python.
   Build it with `cargo build --release --no-default-features --features cli` in
   `rust/`.

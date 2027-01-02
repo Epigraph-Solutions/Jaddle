@@ -5447,11 +5447,14 @@ def test_clique_lifting_on_masks_matches_sets(seed, lift_checks, monkeypatch):
         x = np.where(rng.random(mip.num_variables) < 0.5, 0.0, rng.uniform(0, 1, mip.num_variables))
         monkeypatch.setattr(jm, "_CLIQUE_MASK_BYTES", 256 * 1024 * 1024)
         assert graph._masks() is not None
-        on_masks = graph.cuts(x)
+        on_masks = graph._python_cuts(x)
         monkeypatch.setattr(jm, "_CLIQUE_MASK_BYTES", -1)
         assert graph._masks() is None
-        on_sets = graph.cuts(x)
-        assert len(on_masks) == len(on_sets)
+        on_sets = graph._python_cuts(x)
+        native = graph.cuts(x)  # the same, compiled
+        assert len(on_masks) == len(on_sets) == len(native)
+        for (_, ia, ca, ra), (_, ib, cb, rb) in zip(on_masks, native):
+            assert np.array_equal(ia, ib) and np.array_equal(ca, cb) and ra == rb
         for (_, ia, ca, ra), (_, ib, cb, rb) in zip(on_masks, on_sets):
             assert np.array_equal(ia, ib) and np.array_equal(ca, cb) and ra == rb
         found += len(on_sets)

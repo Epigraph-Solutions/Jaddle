@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::cliques::{ConflictGraph, RowsOf, VariableBounds, binaries, gub_partition, variable_bounds};
+use super::cliques::{ConflictGraph, Limits, RowsOf, VariableBounds, binaries, gub_partition, variable_bounds};
 use crate::common::{Ix, argsort};
 use crate::separate::{
     Matrix, Point, Scratch, Settings, Vb, clean_cut, cmir_cut, cover_cuts_k, mod_k_cuts_k, postprocess_cut_k, separate_k,
@@ -258,7 +258,7 @@ impl<'a> Separators<'a> {
         let mut of_chunk: Vec<(usize, Vec<Cut>)> = Vec::new();
         let mut cuts = std::thread::scope(|scope| {
             let others: Vec<_> = (1..threads).map(|_| scope.spawn(worker)).collect();
-            let cliques = self.graph.cuts(x);
+            let cliques = self.graph.cuts(x, Limits::default());
             of_chunk.extend(worker());
             for other in others {
                 of_chunk.extend(other.join().expect("a separation thread"));

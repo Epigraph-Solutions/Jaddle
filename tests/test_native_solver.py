@@ -206,7 +206,7 @@ def test_clique_cuts_are_the_python_ones():
         rng = np.random.default_rng(seed)
         mip = _conflict_rows(rng)
         x = np.round(rng.random(mip.num_variables) * (rng.random(mip.num_variables) < 0.8), 2)
-        want = jm.ConflictGraph([mip], mip.lower, mip.upper).cuts(x)
+        want = jm.ConflictGraph([mip], mip.lower, mip.upper)._python_cuts(x)
         A = sp.csr_matrix(mip.A)
         idx, coef, rhs = solver.clique_cuts(
             A.indptr, A.indices, A.data, mip.b, mip.n_eq, mip.integrality, mip.lower, mip.upper, x
@@ -545,3 +545,27 @@ def test_twin_feed_started_while_the_search_runs():
     )
     feed = result["twin_feed"]
     assert feed is not None and feed["nodes"] > 0 and feed["contradiction"] is None
+
+
+def test_clique_table_follows_the_graph():
+    """The compiled table gives ``_python_cuts``'s cuts, also once probing
+    has added conflicts to the graph."""
+    found = 0
+    for seed in range(100):
+        rng = np.random.default_rng(seed)
+        mip = _conflict_rows(rng)
+        n = mip.num_variables
+        graph = jm.ConflictGraph([mip], mip.lower, mip.upper)
+        for more in range(2):
+            x = np.round(rng.random(n) * (rng.random(n) < 0.8), 2)
+            want, got = graph._python_cuts(x), graph.cuts(x)
+            assert len(want) == len(got), seed
+            for (_, i, c, r), (_, j, d, s) in zip(want, got):
+                assert np.array_equal(i, j) and np.array_equal(c, d) and r == s, seed
+            found += len(got)
+            for a, b in rng.integers(0, 2 * (n - 1), (6, 2)).tolist():
+                if a // 2 != b // 2 and b not in graph.extra.get(a, ()):
+                    graph.extra.setdefault(a, set()).add(b)
+                    graph.extra.setdefault(b, set()).add(a)
+                    graph.num_edges += 1
+    assert found > 100

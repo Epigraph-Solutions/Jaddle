@@ -4678,7 +4678,44 @@ class ConflictGraph:
         then lifted with neighbours at zero (at most
         ``_CLIQUE_LIFT_CHECKS`` adjacency checks, ``_CLIQUE_ROUND_CHECKS``
         over the call), which keeps the cut violated and makes it stronger.
-        A clique grown before from another start is not lifted again."""
+        A clique grown before from another start is not lifted again.
+
+        Compiled (``solver.Cliques``) without the GIL; ``_python_cuts``
+        without the native module gives the same cuts. On 30n20b8 the Python
+        one held the GIL for about 3 s of a 30 s root."""
+        table = self._native_table()
+        if table is None:
+            return self._python_cuts(x, max_cuts, min_violation)
+        found = table.cuts(
+            np.asarray(x, np.float64), int(max_cuts), float(min_violation),
+            _CLIQUE_MAX_STARTS, _CLIQUE_LIFT_CHECKS, _CLIQUE_ROUND_CHECKS,
+            max(_CLIQUE_MASK_BYTES, 0),
+        )
+        return [
+            ("clique", np.array(idx, np.int64), np.array(coef), rhs)
+            for idx, coef, rhs in zip(*found)
+        ]
+
+    def _native_table(self):
+        """The graph as a ``solver.Cliques``, made again once conflicts were
+        added (``add_implications``), or ``None`` without the native module."""
+        solver = _native("solver")
+        if not hasattr(solver, "Cliques"):  # none, or an older build
+            return None
+        size = (len(self.cliques), self.num_edges)
+        held = getattr(self, "_native_held", None)
+        if held is None or held[0] != size:
+            pack = lambda lists: (
+                np.cumsum([0] + [len(each) for each in lists], dtype=np.int64),
+                np.fromiter(itertools.chain.from_iterable(lists), np.int64),
+            )
+            edges = [sorted(self.extra.get(u, ())) for u in range(2 * self.n)]
+            held = (size, solver.Cliques(self.n, *pack(self.cliques), *pack(edges)))
+            self._native_held = held
+        return held[1]
+
+    def _python_cuts(self, x, max_cuts=200, min_violation=1e-6):
+        """``cuts`` in Python."""
         x = np.asarray(x, np.float64)
         value = np.empty(2 * self.n)
         value[0::2] = x

@@ -9,7 +9,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use super::cliques::{ConflictGraph, RowsOf, binaries};
+use super::cliques::{ConflictGraph, Limits, RowsOf, binaries};
 use super::conflicts::{Within, proof};
 use super::link::Link;
 use super::search::{Event, Options, solve};
@@ -73,6 +73,64 @@ impl PyLink {
 
     fn stop(&self) {
         self.inner.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// `jaddle_mip.ConflictGraph`'s cliques and edges, to separate from without
+/// the GIL: clique `k` is `clique_idx[clique_ptr[k]..clique_ptr[k + 1]]`, and
+/// literal `l`'s conflicts outside the cliques likewise.
+#[pyclass(name = "Cliques", frozen)]
+struct PyCliques {
+    graph: ConflictGraph,
+    columns: usize,
+}
+
+#[pymethods]
+impl PyCliques {
+    #[new]
+    fn new(
+        columns: usize, clique_ptr: &Bound<'_, PyAny>, clique_idx: &Bound<'_, PyAny>,
+        edge_ptr: &Bound<'_, PyAny>, edge_idx: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let lists = |ptr: &Bound<'_, PyAny>, idx: &Bound<'_, PyAny>| -> PyResult<Vec<Vec<u32>>> {
+            let (ptr, idx) = (ixs(ptr)?, ixs(idx)?);
+            let (ptr, idx) = (ptr.view(), idx.view());
+            let (ptr, idx) = (ptr.range(0, ptr.len()), idx.range(0, idx.len()));
+            if idx.iter().any(|&l| l < 0 || l as usize >= 2 * columns)
+                || ptr.windows(2).any(|w| w[0] < 0 || w[0] > w[1] || w[1] as usize > idx.len())
+            {
+                return Err(PyValueError::new_err("literals or pointers out of range"));
+            }
+            Ok(ptr
+                .windows(2)
+                .map(|w| idx[w[0] as usize..w[1] as usize].iter().map(|&l| l as u32).collect())
+                .collect())
+        };
+        let edges = lists(edge_ptr, edge_idx)?;
+        if edges.len() != 2 * columns {
+            return Err(PyValueError::new_err("edges for each of the 2n literals are needed"));
+        }
+        let graph = ConflictGraph::from_parts(columns, lists(clique_ptr, clique_idx)?, edges);
+        Ok(PyCliques { graph, columns })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cuts(
+        &self, py: Python<'_>, x: &Bound<'_, PyAny>, cuts: usize, violation: f64, starts: usize,
+        lift_checks: i64, round_checks: i64, mask_bytes: usize,
+    ) -> PyResult<Lists> {
+        let x = slice(&f64s(x)?).to_vec();
+        if x.len() != self.columns {
+            return Err(PyValueError::new_err("x has another number of columns"));
+        }
+        let limits = Limits { starts, lift_checks, round_checks, mask_bytes, cuts, violation };
+        let mut out: Lists = Default::default();
+        for (idx, coef, rhs) in py.detach(|| self.graph.cuts(&x, limits)) {
+            out.0.push(idx);
+            out.1.push(coef);
+            out.2.push(rhs);
+        }
+        Ok(out)
     }
 }
 
@@ -279,7 +337,7 @@ fn clique_cuts<'py>(
     let (lower, upper) = (slice(&lower), slice(&upper));
     let rows = RowsOf { ptr: &ptr, idx: &idx, val: slice(&val), b: slice(&b), n_eq };
     let binary = binaries(slice(&integer), lower, upper);
-    let cuts = ConflictGraph::new(rows, &binary, lower, upper, 1e-6).cuts(slice(&x));
+    let cuts = ConflictGraph::new(rows, &binary, lower, upper, 1e-6).cuts(slice(&x), Limits::default());
     let mut out: Lists = Default::default();
     for (idx, coef, rhs) in cuts {
         out.0.push(idx);
@@ -357,6 +415,7 @@ fn read_mps<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
 
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLink>()?;
+    m.add_class::<PyCliques>()?;
     m.add_function(wrap_pyfunction!(solve_mip, m)?)?;
     m.add_function(wrap_pyfunction!(clique_cuts, m)?)?;
     m.add_function(wrap_pyfunction!(select_cuts, m)?)?;
