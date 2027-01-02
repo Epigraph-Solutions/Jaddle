@@ -1052,6 +1052,15 @@ pub fn run_plunge(
         }
         if frac_vars.is_empty() {
             out.leaves += 1;
+            // The point is the box's best, and the node closes if its value
+            // reaches the bound: one without the widening's slack. Reduced-cost
+            // fixing may have taken points at the cutoff or above off the box.
+            let (mut bound, mut proven) = (bound, proven);
+            if let Some(tight) = solver.lp.box_side_bound(&y_full, &cur_lo, &cur_up, cfg.roundoff) {
+                let tight = tight.min(cfg.cutoff_bound);
+                bound = bound.max(tight);
+                proven = proven.max(tight);
+            }
             out.incumbent_node = Some(PlungeChild {
                 lower: cur_lo,
                 upper: cur_up,

@@ -896,7 +896,9 @@ impl<'a> Search<'a> {
         if self.stop.load(Ordering::Relaxed) && !state.done && state.status == "optimal" {
             state.status = "interrupted";
         }
-        if state.status == "optimal" && state.unresolved_bound < state.cutoff {
+        // No region is open. One that closed below the cutoff is no proof.
+        let low = state.incumbent.is_some() && tree::short(state.bound(), state.cutoff);
+        if state.status == "optimal" && (state.unresolved_bound < state.cutoff || low) {
             state.status = "unresolved";
         }
         if state.status == "optimal" && state.incumbent.is_none() {

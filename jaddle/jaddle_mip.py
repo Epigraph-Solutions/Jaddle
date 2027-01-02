@@ -32204,8 +32204,9 @@ class _BranchAndBound:
             target = self.cutoff()  # ``initial_cutoff`` or none
         free = np.flatnonzero(self.is_int & (lower < upper))
         if bound >= target or free.size == 0:
-            if not feasible:
-                # Every integer fixed, off the rows' tolerance: unproven.
+            if not feasible or bound < target - 1e-6 * (1.0 + abs(target)):
+                # Every integer fixed, and the point is off the rows'
+                # tolerance or its bound short of the cutoff: unproven.
                 self.unresolved_nodes += 1
                 self.unresolved_floor = min(self.unresolved_floor, bound)
             self.close(bound, rigorous, proven)

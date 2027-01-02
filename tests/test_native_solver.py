@@ -683,3 +683,39 @@ def test_native_objective_levels():
     )
     assert_solved(result, mip, want)
     assert result["objective_levels"] is not None
+
+
+def penalised_cover(rows, n):
+    """Covering rows that a cheap continuous column meets in part, and a dear
+    one (1e6, as binkar10_1's penalties) in full: a bound over columns widened
+    by 1e-7 is 0.1 a row too low."""
+    rng = np.random.default_rng(1)
+    A = np.where(rng.random((rows, n)) < 0.5, rng.uniform(1, 10, (rows, n)), 0)
+    A[:, 0] = 1
+    return make(
+        np.r_[rng.uniform(20, 60, n), np.full(rows, 1e6), rng.uniform(5, 9, rows)],
+        np.c_[-A, -np.eye(rows), -np.eye(rows)], -0.4 * A.sum(1), np.zeros(n + 2 * rows),
+        np.r_[np.ones(n), np.full(rows, np.inf), np.ones(rows)],
+        np.r_[np.ones(n), np.zeros(2 * rows)],
+    )
+
+
+@pytest.mark.parametrize("rows, n", [(60, 14), (30, 20)])
+@pytest.mark.parametrize("settings", [
+    dict(engine="native"),
+    dict(tree="lean", feed_highs=False, device="cpu", presolve=False),
+    dict(
+        tree="lean", feed_highs=False, device="cpu", presolve=False,
+        feed_twin=True, feed_twin_threads=2,
+    ),
+])
+def test_large_costs_leave_no_gap_when_the_tree_ends(settings, rows, n):
+    # The leaves closed on a bound widened by 1e-7 of the costs, and the search
+    # was "optimal" with a gap many times the tolerance (binkar10_1: 0.13%).
+    mip = penalised_cover(rows, n)
+    result = jm.solve(mip, verbose=False, max_seconds=60, **settings)
+    ref = reference(mip)
+    assert result["status"] == "optimal"
+    assert result["objective"] == pytest.approx(ref, rel=1e-4)
+    assert result["bound"] <= ref + 1e-6 * abs(ref)
+    assert result["gap"] <= 1.01e-4, (result["bound"], ref)

@@ -487,6 +487,48 @@ impl TreeLp {
         (constant + total, rigorous)
     }
 
+    /// `exact_side_bound` over the box itself: its continuous bounds are not
+    /// widened, and a bound on the rounding error comes off instead. Widening
+    /// costs `1e-7·|r|` a column, which large costs turn into a gap: 9 of 6742
+    /// on binkar10_1 (costs to 1e6). `None` where it says nothing.
+    pub fn box_side_bound(
+        &self,
+        y: &[f64],
+        lower: &[f64],
+        upper: &[f64],
+        roundoff: f64,
+    ) -> Option<f64> {
+        let limit = roundoff * (1.0 + self.c_max_abs);
+        let dual = |i: usize| if i >= self.n_eq && y[i] < 0.0 { 0.0 } else { y[i] };
+        let (mut total, mut size) = (0.0_f64, 0.0_f64);
+        for i in 0..self.m {
+            let t = self.b[i] * dual(i);
+            total -= t;
+            size += t.abs();
+        }
+        for j in 0..self.n {
+            let (mut rj, mut terms) = (self.c[j], self.c[j].abs());
+            for k in self.csc_ptr[j]..self.csc_ptr[j + 1] {
+                let t = self.csc_val[k] * dual(self.csc_idx[k] as usize);
+                rj += t;
+                terms += t.abs();
+            }
+            let end = if rj > 0.0 { lower[j] } else { upper[j] };
+            if rj == 0.0 || !end.is_finite() && rj.abs() <= limit {
+                continue;
+            }
+            if !end.is_finite() {
+                return None;
+            }
+            total += rj * end;
+            size += terms * end.abs();
+        }
+        // Each sum is off by at most its length times 1.1e-16 of its size.
+        let length = (self.n + 2 * self.m + 2) as f64;
+        let bound = total - 2.3e-16 * length * size;
+        bound.is_finite().then_some(bound)
+    }
+
     /// Fused `exact_side_bound` + `lagrangian_terms` + `reduced_cost_tightening`
     /// in a single pass over CSC of `A` (zero extra matvecs, zero temporary
     /// numpy allocations).

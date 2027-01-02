@@ -228,6 +228,12 @@
 
 ### Fixed
 
+- The lean tree and the native engine (`feed_twin` too) could end `"optimal"`
+  with a gap over the tolerance on models with large costs on continuous columns:
+  binkar10_1 (costs to 1e6) at 0.13%. Leaves closed on a bound over columns
+  widened by 1e-7, 9 below their LP's value. A leaf with an integral point now
+  closes on its bound over the box itself, less the rounding error. A tree whose
+  closed regions fall short of the cutoff all the same ends `"unresolved"`.
 - The lean tree and the native engine no longer stop strong branching once its
   pivots are spent: a column then needs one probe a side, not
   `reliability_threshold`, before its pseudocost is trusted. Half of

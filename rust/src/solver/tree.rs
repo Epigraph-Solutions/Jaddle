@@ -520,6 +520,9 @@ impl<'a> Worker<'a> {
             let bound = bound.max(node.bound);
             match self.integral_leaf(x, bound, leaf) {
                 Leaf::Closed => closed.push((bound, rigorous, proven.max(node.proven))),
+                Leaf::Settled(bound, settled) => {
+                    closed.push((bound, settled >= bound, settled.max(proven).max(node.proven)))
+                }
                 Leaf::Split(parts) => {
                     children.extend(parts.into_iter().map(|child| node_of(root, child, epoch)))
                 }
@@ -602,8 +605,14 @@ impl<'a> Worker<'a> {
         let off = |j: usize| (x[j] - x[j].round()).abs();
         let Some(&first) = free.first() else {
             // Every integer is fixed: its LP's point, off the rows by more
-            // than the tolerance or worse than its bound, is all there is.
-            return if value.is_some() || self.settle(&leaf).is_some() { Leaf::Closed } else { Leaf::Unresolved };
+            // than the tolerance or worse than its bound, is all there is. It
+            // closes on the bound of an LP of its own.
+            return match self.settle(&leaf) {
+                Some((settled, _)) if short(settled.max(bound), target) => Leaf::Unresolved,
+                Some((settled, proven)) => Leaf::Settled(settled.max(bound), proven),
+                None if search.halt.load(Ordering::Relaxed) => Leaf::Split(vec![leaf]),
+                None => Leaf::Unresolved,
+            };
         };
         let mut var = free.iter().copied().fold(first, |a, b| if off(b) > off(a) { b } else { a });
         if off(var) <= 1e-12 {
@@ -644,8 +653,13 @@ impl<'a> Worker<'a> {
                 return Some((floor, floor));
             }
             if let Some(vertex) = Vertex::of(solved) {
-                let (bound, rigorous) =
+                let (mut bound, mut rigorous) =
                     lp.exact_side_bound(&vertex.y, &lower, &upper, &a.integer, ROUNDOFF, RC_TOL);
+                if let Some(tight) = lp.box_side_bound(&vertex.y, &lower, &upper, ROUNDOFF) {
+                    if tight > bound {
+                        (bound, rigorous) = (tight, true);
+                    }
+                }
                 // A point off the rows by more than the tolerance settles
                 // nothing, unless the box is past the cutoff.
                 if search.offer(&vertex.x, 'T').is_some() || bound >= search.lock().cutoff {
@@ -750,8 +764,15 @@ impl<'a> Worker<'a> {
     }
 }
 
+/// Whether `bound` falls short of `target` by more than round-off.
+pub fn short(bound: f64, target: f64) -> bool {
+    target.is_finite() && bound < target - 1e-6 * (1.0 + target.abs())
+}
+
 enum Leaf {
     Closed,
+    /// Closed on this bound, and this rigorous one.
+    Settled(f64, f64),
     Split(Vec<PlungeChild>),
     /// Every integer is fixed, and there is no point that holds.
     Unresolved,
