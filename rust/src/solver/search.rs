@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::conflicts::ConflictPool;
+use super::heuristics::{self, Columns, JumpModel, Ledger, one_opt};
 use super::cuts::{self, Pool, Vertex};
 use super::model::{Problem, cleaned, is_feasible, objective};
 use super::queue::{Node, Queue};
@@ -25,6 +26,8 @@ const GAP_ROUNDOFF: f64 = 1e-9;
 const PRESOLVE_WORK: u64 = 400;
 const PRESOLVE_MIN_WORK: u64 = 20_000_000;
 const PRESOLVE_SECONDS: f64 = 20.0;
+/// Nodes the tree looks depth first for a point when a jump has found one.
+const JUMP_DIVE_NODES: usize = 2000;
 /// Seconds for an LP over the continuous columns of a rounded point.
 const COMPLETE_SECONDS: f64 = 5.0;
 
@@ -42,6 +45,10 @@ pub struct Options {
     pub presolve: u32,
     /// Cuts, at the root and at single nodes.
     pub cuts: bool,
+    /// Jumps, dives and sub-MIPs.
+    pub heuristics: bool,
+    /// Only points that cost less than this are looked for.
+    pub cutoff: Option<f64>,
     pub verbose: bool,
     /// A point to start from, in the given columns.
     pub start: Option<Vec<f64>>,
@@ -59,6 +66,8 @@ impl Default for Options {
             feas_tol: 1e-6,
             presolve: (1 << 11) - 1,
             cuts: true,
+            heuristics: true,
+            cutoff: None,
             verbose: false,
             start: None,
         }
@@ -95,6 +104,11 @@ pub struct Counters {
     pub conflict_pruned: usize,
     pub conflict_seconds: f64,
     pub conflicts: usize,
+    /// Heuristics run in the tree, those that found a better point, and their
+    /// seconds.
+    pub heuristics: usize,
+    pub heuristic_wins: usize,
+    pub heuristic_seconds: f64,
 }
 
 pub struct Outcome {
@@ -138,6 +152,8 @@ pub struct State {
     pub closed_proven: f64,
     /// The value (without the offset) and point of the incumbent.
     pub incumbent: Option<(f64, Vec<f64>)>,
+    /// Every point so far came from a jump.
+    only_jumps: bool,
     /// The incumbent in the given columns.
     pub lifted: Option<Vec<f64>>,
     /// Regions whose bound reaches this hold nothing worth finding, and the
@@ -148,6 +164,8 @@ pub struct State {
     initial_cutoff: f64,
     pub root: Arc<RootBox>,
     pub root_basis: Option<CompactBasis>,
+    /// The root LP's point.
+    pub root_x: Option<Vec<f64>>,
     /// Duals of a root LP, for reduced-cost fixing.
     root_duals: Option<(Arc<TreeLp>, Vec<f64>)>,
     pub lp: Arc<TreeLp>,
@@ -179,6 +197,10 @@ pub struct Search<'a> {
     /// Cuts for the nodes' own rounds.
     pub pool: Mutex<Pool>,
     pub conflicts: Mutex<ConflictPool>,
+    pub ledger: Mutex<Ledger>,
+    pub jump_model: OnceLock<JumpModel>,
+    columns: OnceLock<Columns>,
+    locks: OnceLock<Vec<(usize, usize)>>,
     state: Mutex<State>,
     pub wake: Condvar,
 }
@@ -314,9 +336,11 @@ impl State {
         self.closed_proven = self.closed_proven.min(proven.min(bound));
     }
 
-    /// Depth first, for a first point.
+    /// Depth first, for a first point. One from a jump is often poor, and the
+    /// tree looks for its own a while longer.
     pub fn diving(&self) -> bool {
-        self.incumbent.is_none() && self.initial_cutoff == INF
+        self.initial_cutoff == INF
+            && (self.incumbent.is_none() || self.only_jumps && self.nodes < JUMP_DIVE_NODES)
     }
 
     /// The bound of every region there is, capped by the incumbent.
@@ -404,18 +428,24 @@ impl<'a> Search<'a> {
             history: Mutex::new(History::new(problem.n())),
             pool: Mutex::new(Pool::default()),
             conflicts: Mutex::new(ConflictPool::new(&problem.lp.c)),
+            ledger: Mutex::new(Ledger::default()),
+            jump_model: OnceLock::new(),
+            columns: OnceLock::new(),
+            locks: OnceLock::new(),
             state: Mutex::new(State {
                 queue: Queue::default(),
                 active: vec![None; options.threads],
                 closed: INF,
                 closed_proven: INF,
                 incumbent: None,
+                only_jumps: true,
                 lifted: None,
                 cutoff: top,
                 cutoff_bound: top,
                 initial_cutoff: INF,
                 root: Arc::new(RootBox { lower: a.lower.clone(), upper: a.upper.clone() }),
                 root_basis: None,
+                root_x: None,
                 root_duals: None,
                 lp: Arc::clone(&problem.lp),
                 nodes: 0,
@@ -431,6 +461,27 @@ impl<'a> Search<'a> {
             }),
             wake: Condvar::new(),
         }
+    }
+
+    pub fn columns(&self) -> &Columns {
+        self.columns.get_or_init(|| Columns::of(&self.problem.arrays))
+    }
+
+    /// The rows that keep each column from going down, and from going up.
+    pub fn locks(&self) -> &[(usize, usize)] {
+        self.locks.get_or_init(|| {
+            let a = &self.problem.arrays;
+            let mut locks = vec![(0, 0); a.cost.len()];
+            for i in 0..a.row_lower.len() {
+                for k in a.ptr[i]..a.ptr[i + 1] {
+                    let (down, up) = &mut locks[a.idx[k] as usize];
+                    let (falls, rises) = if a.val[k] > 0.0 { (down, up) } else { (up, down) };
+                    *falls += (a.row_lower[i] > -INF) as usize;
+                    *rises += (a.row_upper[i] < INF) as usize;
+                }
+            }
+            locks
+        })
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
@@ -516,8 +567,11 @@ impl<'a> Search<'a> {
         let a = &self.problem.arrays;
         let tol = self.options.feas_tol;
         let mut point = rounded(a, x);
-        if !is_feasible(a, &point, tol) {
-            if a.integer.iter().all(|&int| int) {
+        let pure = a.integer.iter().all(|&int| int);
+        // A jump puts continuous columns anywhere within the tolerance, which
+        // can buy a cost no exact point has.
+        if !is_feasible(a, &point, tol) || source == 'J' && !pure {
+            if pure {
                 return None;
             }
             point = complete(a, &self.problem.lp, &point, self.seconds_left(), &self.stop)?;
@@ -525,12 +579,19 @@ impl<'a> Search<'a> {
                 return None;
             }
         }
+        let found = self.problem.value(&point);
+        if self.lock().incumbent.as_ref().is_none_or(|held| found < held.0) {
+            let mut better = point.clone();
+            if one_opt(a, self.columns(), &mut better) && is_feasible(a, &better, tol) {
+                point = better;
+            }
+        }
         let value = self.problem.value(&point);
         let worse = |state: &State| {
             state.incumbent.as_ref().is_some_and(|h| value >= h.0 - 1e-12 * (1.0 + h.0.abs()))
         };
         if worse(&self.lock()) {
-            return Some(value);
+            return Some(found);
         }
         let lifted = self.given.lift(&point, tol, self.seconds_left().max(1.0), &self.stop);
         let mut state = self.lock();
@@ -539,9 +600,10 @@ impl<'a> Search<'a> {
             return None;
         };
         if worse(&state) {
-            return Some(value);
+            return Some(found);
         }
         state.incumbent = Some((value, point));
+        state.only_jumps &= source == 'J';
         state.lifted = Some(lifted.clone());
         self.lower_cutoff(&mut state, value);
         let cutoff = state.cutoff;
@@ -562,7 +624,7 @@ impl<'a> Search<'a> {
         }
         drop(state);
         self.wake.notify_all();
-        Some(value)
+        Some(found)
     }
 
     pub fn say(&self, line: String) {
@@ -697,6 +759,7 @@ impl<'a> Search<'a> {
                 (node.bound, node.proven) = (bound, proven);
             }
             node.basis = Some(vertex.basis);
+            state.root_x = Some(vertex.x);
             state.root_basis = node.basis.clone();
         } else if self.out_of_time() {
             state.status = "time_limit";
@@ -707,7 +770,21 @@ impl<'a> Search<'a> {
 
     /// Searches, and puts what it found into an `Outcome`.
     fn run(&self) -> Outcome {
-        let tree = self.root();
+        // The jump has the threads that the root does not use.
+        let over = AtomicBool::new(false);
+        let jumps = if self.options.heuristics { (self.options.threads - 1).min(2) } else { 0 };
+        if self.options.heuristics && jumps == 0 {
+            heuristics::jump_root(self, 0, &over);
+        }
+        let tree = std::thread::scope(|scope| {
+            for seed in 0..jumps {
+                let over = &over;
+                scope.spawn(move || heuristics::jump_root(self, seed as u64, over));
+            }
+            let tree = self.root();
+            over.store(true, Ordering::Relaxed);
+            tree
+        });
         if tree && !self.out_of_time() {
             tree::run(self);
         } else if tree {
@@ -727,7 +804,11 @@ impl<'a> Search<'a> {
         if self.crashed.load(Ordering::Relaxed) {
             state.status = "error";
         }
+        if state.status == "unbounded_or_infeasible" {
+            state.lifted = None; // a point says nothing of the best one
+        }
         let offset = self.problem.arrays.offset;
+        let ledger = self.ledger.lock().unwrap();
         let bound = if self.crashed.load(Ordering::Relaxed) { -INF } else { state.proven() };
         Outcome {
             status: state.status,
@@ -739,7 +820,13 @@ impl<'a> Search<'a> {
             open_nodes: state.queue.len(),
             unresolved: state.unresolved,
             root_bound: state.root_bound + offset,
-            counters: Counters { conflicts: self.conflicts.lock().unwrap().len(), ..state.counters.clone() },
+            counters: Counters {
+                conflicts: self.conflicts.lock().unwrap().len(),
+                heuristics: ledger.calls,
+                heuristic_wins: ledger.wins,
+                heuristic_seconds: ledger.seconds,
+                ..state.counters.clone()
+            },
             refused: state.refused,
             start_accepted: false,
             presolved: (0, 0, 0, 0.0),
@@ -818,6 +905,13 @@ pub fn solve(
             " {:>11} {:>9}  {:>18}  {:>22}  {:>8}  {:>8}",
             "Nodes", "Open", "Bound", "Best", "Gap", "Time"
         ));
+        if let Some(cutoff) = options.cutoff {
+            let mut state = search.lock();
+            state.cutoff = state.cutoff.min(cutoff - problem.arrays.offset);
+            state.cutoff_bound = search.round_bound(state.cutoff);
+            state.initial_cutoff = state.cutoff;
+            search.live.lower(state.cutoff, state.cutoff_bound);
+        }
         if let Some(x) = from {
             let crushed = match &held.presolved {
                 None => x.clone(),

@@ -23,7 +23,7 @@ use crate::presolve::Arrays;
 #[pyfunction]
 #[pyo3(signature = (
     indptr, indices, data, row_lower, row_upper, lower, upper, cost, integer, offset, *,
-    threads, seconds, max_nodes, rel_gap, abs_gap, int_tol, feas_tol, presolve, cuts, verbose,
+    threads, seconds, max_nodes, rel_gap, abs_gap, int_tol, feas_tol, presolve, cuts, heuristics, verbose,
     start=None, line=None, incumbent=None
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -48,6 +48,7 @@ fn solve_mip<'py>(
     feas_tol: f64,
     presolve: u32,
     cuts: bool,
+    heuristics: bool,
     verbose: bool,
     start: Option<&Bound<'py, PyAny>>,
     line: Option<&Bound<'py, PyAny>>,
@@ -89,6 +90,8 @@ fn solve_mip<'py>(
         feas_tol,
         presolve,
         cuts,
+        heuristics,
+        cutoff: None,
         verbose,
         start: start.map(copy).transpose()?,
     };
@@ -168,6 +171,9 @@ fn solve_mip<'py>(
     d.set_item("node_cuts", c.node_cuts)?;
     d.set_item("root_seconds", c.root_seconds)?;
     d.set_item("conflicts", c.conflicts)?;
+    d.set_item("heuristics", c.heuristics)?;
+    d.set_item("heuristic_wins", c.heuristic_wins)?;
+    d.set_item("heuristic_seconds", c.heuristic_seconds)?;
     d.set_item("conflict_pruned", c.conflict_pruned)?;
     d.set_item("conflict_seconds", c.conflict_seconds)?;
     Ok(d)

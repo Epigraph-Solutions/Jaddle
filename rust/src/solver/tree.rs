@@ -11,7 +11,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::conflicts::{self, ConflictPool, Snapshot, Within};
-use super::cuts::max_nnz;
+use super::cuts::{Vertex, max_nnz};
+use super::heuristics;
 use super::queue::{Node, Order};
 use super::search::{RootBox, Search, State};
 use super::separators::{Cut, MIN_EFFICACY};
@@ -146,6 +147,13 @@ struct Held {
     hot: bool,
 }
 
+enum Next {
+    Node(Held),
+    /// The others hold all there are.
+    Idle,
+    End,
+}
+
 struct Worker<'a> {
     search: &'a Search<'a>,
     index: usize,
@@ -213,24 +221,50 @@ impl<'a> Worker<'a> {
 
     fn run(&mut self) {
         let mut held = None;
-        while let Some(job) = held.take().or_else(|| self.take()) {
-            held = self.plunge(job);
+        loop {
+            if held.is_none() {
+                self.heuristic();
+            }
+            let next = held.take().map_or_else(|| self.take(), Next::Node);
+            held = match next {
+                Next::Node(job) => self.plunge(job),
+                Next::Idle => None,
+                Next::End => return,
+            };
         }
     }
 
-    /// The next node, counted as this worker's, or `None` at the end.
-    fn take(&self) -> Option<Held> {
+    /// Runs a heuristic if it is time for one. This worker holds no node.
+    fn heuristic(&mut self) {
+        let search = self.search;
+        if !search.options.heuristics || search.halt.load(Ordering::Relaxed) {
+            return;
+        }
+        let (root_seconds, with_point) = {
+            let state = search.lock();
+            if state.done {
+                return;
+            }
+            (state.counters.root_seconds, state.incumbent.is_some())
+        };
+        if let Some(turn) = heuristics::turn(search, root_seconds, with_point) {
+            heuristics::run(search, turn, &mut self.solver, &mut self.prop, &self.lp);
+        }
+    }
+
+    /// The next node, counted as this worker's.
+    fn take(&self) -> Next {
         let search = self.search;
         let mut state = search.lock();
         loop {
             if state.done || search.halt.load(Ordering::Relaxed) {
-                return None;
+                return Next::End;
             }
             if state.nodes >= search.options.max_nodes {
                 state.status = "node_limit";
                 search.halt.store(true, Ordering::Relaxed);
                 search.wake.notify_all();
-                return None;
+                return Next::End;
             }
             state.takes += 1;
             let order = if state.diving() {
@@ -247,14 +281,19 @@ impl<'a> Worker<'a> {
                 }
                 state.active[self.index] = Some((node.bound, node.proven));
                 let left = if state.diving() { DIVE_NODES } else { PLUNGE_NODES };
-                return Some(Held { node, left, hot: false });
+                return Next::Node(Held { node, left, hot: false });
             }
             if state.active.iter().all(Option::is_none) {
                 state.done = true;
+                search.halt.store(true, Ordering::Relaxed); // heuristics still at work
                 search.wake.notify_all();
-                return None;
+                return Next::End;
             }
-            state = search.wake.wait_timeout(state, Duration::from_millis(2)).unwrap().0;
+            let waited;
+            (state, waited) = search.wake.wait_timeout(state, Duration::from_millis(2)).unwrap();
+            if waited.timed_out() {
+                return Next::Idle;
+            }
         }
     }
 
@@ -532,7 +571,7 @@ impl<'a> Worker<'a> {
         let Some(&first) = free.first() else {
             // Every integer is fixed: its LP's point, off the rows by more
             // than the tolerance or worse than its bound, is all there is.
-            return if value.is_some() { Leaf::Closed } else { Leaf::Unresolved };
+            return if value.is_some() || self.settle(&leaf).is_some() { Leaf::Closed } else { Leaf::Unresolved };
         };
         let mut var = free.iter().copied().fold(first, |a, b| if off(b) > off(a) { b } else { a });
         if off(var) <= 1e-12 {
@@ -541,6 +580,48 @@ impl<'a> Worker<'a> {
         }
         let at = x[var].round();
         Leaf::Split(split(&leaf, var, if at < leaf.upper[var] { at } else { at - 1.0 }))
+    }
+
+    /// Whether every integer of the box is fixed.
+    fn whole(&self, leaf: &PlungeChild) -> bool {
+        let is_int = &self.search.problem.arrays.integer;
+        (0..is_int.len()).all(|j| !is_int[j] || leaf.lower[j] >= leaf.upper[j])
+    }
+
+    /// The end of a box with every integer fixed, its continuous columns given
+    /// the model's own bounds again: fixing at the cutoff can leave them a
+    /// range too thin for an LP. Offers the best point, and returns its bound
+    /// and the rigorous one, or `None` if that LP fails as well.
+    fn settle(&self, leaf: &PlungeChild) -> Option<(f64, f64)> {
+        let search = self.search;
+        let a = &search.problem.arrays;
+        let lp = &search.problem.lp;
+        let (mut lower, mut upper) = (a.lower.clone(), a.upper.clone());
+        for j in (0..lower.len()).filter(|&j| a.integer[j]) {
+            (lower[j], upper[j]) = (leaf.lower[j], leaf.upper[j]);
+        }
+        for seed in 0..COLD_TRIES {
+            let mut solver = SimplexSolver::new(Arc::clone(lp));
+            solver.stop = Some(Arc::clone(&search.halt));
+            solver.reseed(seed + 1);
+            let solved = tree::solve_cold(
+                &mut solver, &lower, &upper, &a.integer, 1_000_000, search.seconds_left(),
+            );
+            if solved.status == "infeasible" {
+                let floor = search.lock().cutoff_bound;
+                return Some((floor, floor));
+            }
+            if let Some(vertex) = Vertex::of(solved) {
+                let (bound, rigorous) =
+                    lp.exact_side_bound(&vertex.y, &lower, &upper, &a.integer, ROUNDOFF, RC_TOL);
+                // A point off the rows by more than the tolerance settles
+                // nothing, unless the box is past the cutoff.
+                if search.offer(&vertex.x, 'T').is_some() || bound >= search.lock().cutoff {
+                    return Some((bound, if rigorous { bound } else { -INF }));
+                }
+            }
+        }
+        None
     }
 
     /// A node whose LP did not finish. Out of time it goes back as it was.
@@ -571,11 +652,17 @@ impl<'a> Worker<'a> {
             children.push(node_of(root, child, node.epoch));
             return;
         }
-        if child.lower == child.upper {
-            // One point is left. It counts or it does not; no LP is needed.
-            search.offer(&child.lower, 'T');
-            let floor = child.bound.max(search.lock().cutoff_bound);
-            closed.push((floor, true, child.proven.max(floor)));
+        if self.whole(&child) {
+            match self.settle(&child) {
+                Some((bound, proven)) => {
+                    let bound = bound.max(child.bound);
+                    closed.push((bound, proven >= bound, proven.max(child.proven)));
+                }
+                None if search.halt.load(Ordering::Relaxed) => {
+                    children.push(node_of(root, child, node.epoch));
+                }
+                None => *unresolved = Some(child.bound),
+            }
             return;
         }
         search.lock().counters.failures += 1;

@@ -257,15 +257,15 @@ impl State {
     }
 }
 
-struct RunOut {
+pub(crate) struct RunOut {
     moves: i64,
-    found: bool,
+    pub(crate) found: bool,
     target: Vec<f64>,
     score: Vec<f64>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_k(
+pub(crate) fn run_k(
     md: Model,
     x: &mut [f64],
     w: &mut [f64],

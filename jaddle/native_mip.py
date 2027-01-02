@@ -45,6 +45,7 @@ def solve(
     incumbent_callback=None,
     lean_threads="auto",
     cuts=True,
+    heuristics=True,
 ):
     """``mip`` (a ``jaddle_mip.MIP``) solved by the native search; the
     settings are ``jm.solve``'s. Returns its result's main entries."""
@@ -88,7 +89,7 @@ def solve(
         threads=int(threads), seconds=max_seconds, max_nodes=max_nodes,
         rel_gap=mip_rel_gap, abs_gap=mip_abs_gap, int_tol=integrality_tolerance,
         feas_tol=feasibility_tolerance, presolve=sum(rules) if presolve else 0,
-        cuts=bool(cuts), verbose=verbose, start=start, line=print, incumbent=found,
+        cuts=bool(cuts), heuristics=bool(heuristics), verbose=verbose, start=start, line=print, incumbent=found,
     )
     x = out["x"]
     bound = out["bound"]

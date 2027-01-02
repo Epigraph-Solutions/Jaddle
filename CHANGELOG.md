@@ -8,8 +8,10 @@
   Rust call, with no JAX, PDHG or HiGHS in it. So far it has the native
   presolve, the root LP, the root's cut rounds (cliques, network rows and the
   other families of `cut_round_lp="lean"`) and the lean tree on `lean_threads`
-  threads, with cuts at single nodes and conflict learning. It has no
-  heuristics yet, and refuses settings it lacks. Without cuts pk1 runs about
+  threads, with cuts at single nodes, conflict learning, and heuristics: a
+  jump beside the root, 1-opt, dives, and sub-MIPs (RENS, RINS and
+  neighbourhoods of the best point) that it solves itself. It refuses settings
+  it lacks. Without cuts pk1 runs about
   80,000 nodes/s on 8 threads, where the lean tree runs about 22,000.
 - `presolve="native"` in `jm.solve`: a presolve of our own, in Rust. It stops
   at a work limit (HiGHS's takes over 10 s on 5 of 63 benchmark models), its

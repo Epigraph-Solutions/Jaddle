@@ -5,6 +5,7 @@
 pub mod cliques;
 pub mod conflicts;
 pub mod cuts;
+pub mod heuristics;
 pub mod model;
 pub mod queue;
 pub mod search;

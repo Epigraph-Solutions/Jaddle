@@ -270,3 +270,29 @@ def test_conflict_proofs_match_the_python_pool(cutoff):
             np.testing.assert_allclose(got[1], coef)
             assert got[2] == pytest.approx(offset, abs=1e-9)
     assert kept > 30
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_heuristics_find_a_point_before_the_tree(threads):
+    from jaddle import native_mip
+
+    rng = np.random.default_rng(3)
+    n, m = 200, 20
+    A = rng.integers(1, 40, (m, n)).astype(float)
+    mip = jm.MIP(
+        jl.LP(
+            c=-rng.integers(1, 40, n).astype(float), A_eq=np.zeros((0, n)), b_eq=np.zeros(0),
+            A_ineq=A, b_ineq=np.floor(A.sum(1) / 3), lower_bounds=np.zeros(n),
+            upper_bounds=np.ones(n),
+        ),
+        np.ones(n, bool),
+    )
+    points = []
+    result = native_mip.solve(
+        mip, lean_threads=threads, max_nodes=200, max_seconds=20,
+        incumbent_callback=points.append,
+    )
+    assert points[0]["source"] == "J" and points[0]["nodes"] == 0
+    assert result["heuristics"] > 0 and mip.is_feasible(result["x"], 1e-6)
+    off = native_mip.solve(mip, lean_threads=threads, max_nodes=50, heuristics=False)
+    assert off["heuristics"] == 0 and all(h["source"] == "T" for h in off["history"])
