@@ -196,6 +196,7 @@ function solverDisplayName(name) {
   const low = String(name).toLowerCase();
   if (low === "jaddle") return "Jaddle-GPU";
   if (low === "lean") return "Jaddle-Simplex";
+  if (low === "twin") return "Jaddle-Twin";
   return name;
 }
 
@@ -203,21 +204,23 @@ function displayLabel(text) {
   if (!text) return text;
   return String(text)
     .replace(/\bLean\s+tree\s+feed\b/gi, "Jaddle-Simplex feed")
+    .replace(/\bTwin(\s+tree)?\s+feed\b/gi, "Jaddle-Twin feed")
     .replace(/\bLean\b/gi, "Jaddle-Simplex")
-    .replace(/\bJaddle\b(?!-(?:GPU|Simplex)|\s+COGNITO)/g, "Jaddle-GPU");
+    .replace(/\bJaddle\b(?!-(?:GPU|Simplex|Twin)|\s+COGNITO)/g, "Jaddle-GPU");
 }
 
 // Who holds the bound in a progress row (``LogSeries.parse``): 0 Jaddle-GPU,
 // "h" HiGHS (feed_highs; 1 in series parsed before SCIP), "s" SCIP (feed_scip),
-// "n" Jaddle-Simplex (feed_lean).
+// "n" Jaddle-Simplex (feed_lean), "w" Jaddle-Twin (feed_twin).
 function boundHolderName(holder) {
-  return holder === "s" ? "SCIP" : holder === "n" ? "Jaddle-Simplex" : holder ? "HiGHS" : "Jaddle-GPU";
+  return holder === "s" ? "SCIP" : holder === "n" ? "Jaddle-Simplex" : holder === "w" ? "Jaddle-Twin" : holder ? "HiGHS" : "Jaddle-GPU";
 }
 
 const solverState = (b) => b.distrusted ? "ignored: " + b.distrusted : b.live ? (b.status || "running") : (b.status || "ended");
 
 const FEED_META = [
   { key: "lean", solver: "Lean", label: "Jaddle-Simplex", shortLabel: "Simplex", color: "#0f9d74" },
+  { key: "twin", solver: "Twin", label: "Jaddle-Twin", shortLabel: "Twin", color: "#b45f06" },
   { key: "highs", solver: "HiGHS", label: "HiGHS", shortLabel: "HiGHS", color: "#7b5cd6" },
   { key: "scip", solver: "SCIP", label: "SCIP", shortLabel: "SCIP", color: "#c2185b" },
 ];
@@ -1104,7 +1107,7 @@ function showClaimForm() {
 // ---------- switchboard: every live setting at its current value ----------
 // Groups by what the settings do (SettingsQueue's docstring); a name missing here lands in "Other".
 const SB_GROUPS = [
-  ["Lower-bound solvers", ["jaddle_lb", "feed_highs", "feed_scip", "feed_lean", "park_tree"]],
+  ["Lower-bound solvers", ["jaddle_lb", "feed_highs", "feed_scip", "feed_lean", "feed_twin", "park_tree"]],
   ["Limits", ["mip_rel_gap", "mip_abs_gap", "max_nodes", "max_seconds", "verbose"]],
   ["Heuristic pacing", ["heuristic_effort", "heuristic_every", "rins_every", "rins_seconds", "dive_every", "round_repair_every"]],
   ["Branching", ["reliability_threshold", "strong_candidates", "strong_epochs"]],
@@ -1149,6 +1152,7 @@ const SB_HINTS = {
   feed_highs: "HiGHS lower-bound feed",
   feed_scip: "SCIP lower-bound feed",
   feed_lean: "Jaddle-Simplex lower-bound feed",
+  feed_twin: "Jaddle-Twin lower-bound feed",
   heuristics: "all of them, and gpu_jump",
 };
 

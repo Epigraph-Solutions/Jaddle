@@ -57,6 +57,11 @@ impl PyLink {
         Ok(())
     }
 
+    /// Passes this search's points on to `twin`'s, a search on the same model.
+    fn tell(&self, twin: &Bound<'_, PyLink>) {
+        self.inner.tell(&twin.get().inner);
+    }
+
     fn park(&self, parked: bool) {
         self.inner.parked.store(parked, Ordering::Relaxed);
     }

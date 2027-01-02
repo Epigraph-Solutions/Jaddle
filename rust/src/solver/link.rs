@@ -3,7 +3,7 @@
 //! `Event`s.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use super::separators::Cut;
 use crate::simplex::dual::CompactBasis;
@@ -16,6 +16,8 @@ pub struct Link {
     /// `Options::presolve` 0.
     basis: Mutex<Option<CompactBasis>>,
     waiting: AtomicBool,
+    /// Another search on the same model, which gets this one's points.
+    twin: Mutex<Weak<Link>>,
     /// The workers take no nodes.
     pub parked: AtomicBool,
     /// The workers at work, up to `Options::threads`; 0 for all.
@@ -36,6 +38,20 @@ impl Link {
     pub fn offer_cuts(&self, cuts: Vec<Cut>) {
         self.cuts.lock().unwrap().extend(cuts);
         self.waiting.store(true, Ordering::Release);
+    }
+
+    /// Passes this search's points on to `twin`'s.
+    pub fn tell(&self, twin: &Arc<Link>) {
+        *self.twin.lock().unwrap() = Arc::downgrade(twin);
+    }
+
+    /// The search has a better point. Its twin may have sent it, and then
+    /// finds it no better than its own.
+    pub(super) fn pass_on(&self, x: &[f64]) {
+        let twin = self.twin.lock().unwrap().upgrade();
+        if let Some(twin) = twin {
+            twin.offer(x.to_vec());
+        }
     }
 
     pub fn start_from(&self, basis: CompactBasis) {

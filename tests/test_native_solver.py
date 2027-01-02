@@ -444,3 +444,104 @@ def test_linked_cuts_hold_for_every_point():
             assert np.all(every[:, idx] @ coef <= rhs + 1e-6 * (1 + abs(rhs))), seed
         sent += len(cuts)
     assert sent > 20
+
+
+def twin(mip, **options):
+    return jm._TwinFeed(mip, 0.0, 1e-6, False, 60.0, {"threads": 2, **options})
+
+
+@pytest.mark.parametrize("tree", ["lean", "jaddle"])
+def test_twin_feed_beside_a_tree(tree, tmp_path):
+    mip = hard_knapsack(n=30, m=5)
+    best = jm.solve(mip, engine="native", mip_rel_gap=0.0)["objective"]
+    result = jm.solve(
+        mip, device="cpu", tree=tree, feed_highs=False, feed_twin=True, feed_twin_threads=3,
+        twin_feed_log=str(tmp_path / "twin.log"), mip_rel_gap=0.0, max_seconds=60.0,
+        verbose=False,
+    )
+    assert result["status"] == "optimal"
+    assert result["objective"] == pytest.approx(best)
+    feed = result["twin_feed"]
+    assert feed["contradiction"] is None and not str(feed["status"]).startswith("error")
+    assert set(feed["trees"]) == {"cuts", "plain"}
+    assert feed["nodes"] == sum(each["nodes"] for each in feed["trees"].values())
+    assert (tmp_path / "twin.cuts.log").exists() and (tmp_path / "twin.plain.log").exists()
+
+
+@pytest.mark.parametrize("first", ["cuts", "plain"])
+def test_twin_trees_pass_points_and_stop_together(first):
+    mip = hard_knapsack(n=30, m=5)
+    best = jm.solve(mip, engine="native", mip_rel_gap=0.0)
+    feed = twin(mip)
+    other = {"cuts": "plain", "plain": "cuts"}[first]
+    # The other only waits: what it knows is what the first tells it.
+    feed.trees[other].park(True)
+    feed.start()
+    feed.join(60.0)
+    assert feed.done() and feed.optimal() and feed.trees[first].optimal()
+    assert feed.trees[other].cancelled and feed.trees[other].done()
+    assert feed.bound() == pytest.approx(best["objective"], abs=1e-3)
+    assert min(mip.c @ x for x in feed.trees[first].poll()) == pytest.approx(best["objective"])
+
+
+def test_twin_links_relay_points():
+    from jaddle._native import solver
+
+    from jaddle import native_mip
+
+    mip = hard_knapsack(n=12, m=3)
+    first, second = solver.Link(), solver.Link()
+    first.tell(second)
+    settings = dict(
+        threads=1, rel_gap=0.0, abs_gap=1e-6, int_tol=1e-5, feas_tol=1e-6, cuts=False,
+        heuristics=False, verbose=False,
+    )
+    best = native_mip.run_linked(mip, first, seconds=10.0, **settings)
+    assert best["status"] == "optimal"
+    got = []
+    native_mip.run_linked(
+        mip, second, seconds=10.0, incumbent=lambda x, *_: got.append(mip.c @ x), **settings
+    )
+    # Its first point is already the optimum the other one sent.
+    assert got and got[0] == pytest.approx(best["bound"], abs=1e-3)
+
+
+def test_twin_feed_on_an_infeasible_model():
+    # 2 x + 2 y = 3 with integers.
+    mip = make([1, 1], np.zeros((0, 2)), [], [0, 0], [5, 5], [1, 1], [[2, 2]], [3])
+    feed = twin(mip)
+    feed.start()
+    feed.join(60.0)
+    assert feed.done() and feed.infeasible() and not feed.optimal()
+
+
+def test_twin_feed_refuses_what_it_lacks():
+    mip = hard_knapsack()
+    with pytest.raises(ValueError, match="feed_twin_options lean_cuts"):
+        jm.solve(mip, feed_twin=True, feed_twin_options={"lean_cuts": False})
+    with pytest.raises(ValueError, match="at least 2 threads"):
+        jm.solve(mip, feed_twin=True, feed_twin_threads=1)
+    with pytest.raises(ValueError):
+        jm.solve(mip, engine="native", feed_twin=True)
+
+
+def test_twin_feed_parks_and_grows_both_trees():
+    feed = twin(hard_knapsack())
+    feed.park(True)
+    assert feed.parked and all(tree.parked for tree in feed.trees.values())
+    feed.grow_to(4)
+    assert feed.threads == 4
+    feed.distrust("test")
+    assert feed.bound() == -np.inf and not feed.optimal()
+
+
+def test_twin_feed_started_while_the_search_runs():
+    mip = hard_knapsack(seed=3, n=200, m=20)
+    queue = jm.SettingsQueue()
+    queue.put(feed_twin=True)
+    result = jm.solve(
+        mip, device="cpu", tree="lean", lean_threads=1, feed_highs=False, feed_twin_threads=2,
+        settings_queue=queue, mip_rel_gap=0.0, max_seconds=6.0, verbose=False,
+    )
+    feed = result["twin_feed"]
+    assert feed is not None and feed["nodes"] > 0 and feed["contradiction"] is None

@@ -62,7 +62,7 @@ POOL_NAME = re.compile(r"^(-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)_(.+)_(\d+)\.n
 # One row of Jaddle's progress table: Src Proc InQueue Leaves Expl% BestBound[j|h|s|n] BestSol Gap Cuts InLp Confl Epochs Time
 # (the bound's holder: Jaddle, HiGHS, SCIP or Lean; "*" from older logs means HiGHS)
 LOG_ROW = re.compile(
-    r"^ ([A-Za-z0-9 ]) +(\d+) +(\d+) +(\d+) +([\d.]+)% +(-?inf|nan|[^\s*jhsn]+)([*jhsn]?) +(\S+) +(\S+) +(\d+) +(\d+) +(\d+) +(\d+) +([\d.]+)s\s*$"
+    r"^ ([A-Za-z0-9 ]) +(\d+) +(\d+) +(\d+) +([\d.]+)% +(-?inf|nan|[^\s*jhsnw]+)([*jhsnw]?) +(\S+) +(\S+) +(\d+) +(\d+) +(\d+) +(\d+) +([\d.]+)s\s*$"
 )
 SRC_LEGEND = re.compile(r"([A-Za-z0-9]) => ([^;]+)")
 DONE_LINE = re.compile(r"^DONE (\S+) (\S+) (\S+)\s*$")  # the seed script's last line: status, objective, bound
@@ -222,7 +222,7 @@ SOLVE_GROUP_ORDER = [*SOLVE_GROUPS, "HiGHS alongside", "Primal heuristics", "Oth
 SOLVE_GROUP_PINS = {
     **dict.fromkeys(("mip_rel_gap", "mip_abs_gap", "max_nodes", "max_seconds", "primal_target", "verbose",
                      "log_every_seconds", "memory_limit", "max_open_nodes"), "Limits and output"),
-    **dict.fromkeys(("feed_highs", "park_tree", "highs_feed_options", "highs_options", "feed_scip", "scip_feed_options", "feed_lean", "feed_lean_threads", "feed_lean_cuts", "feed_lean_options", "feed_lean_engine", "shared_root", "share_lean_tree"), "HiGHS alongside"),
+    **dict.fromkeys(("feed_highs", "park_tree", "highs_feed_options", "highs_options", "feed_scip", "scip_feed_options", "feed_lean", "feed_lean_threads", "feed_lean_cuts", "feed_lean_options", "feed_lean_engine", "feed_twin", "feed_twin_threads", "feed_twin_options", "twin_feed_log", "shared_root", "share_lean_tree"), "HiGHS alongside"),
     **dict.fromkeys(("gpu_jump", "gpu_jump_chains", "gpu_jump_moves", "parallel_heuristics", "jump_threads"),
                     "Primal heuristics"),
 }
@@ -1273,8 +1273,8 @@ class LogSeries:
         bound, inc, gap = num(m.group(6)), num(m.group(8)), num(m.group(9))
         point = [
             num(m.group(14)), finite(bound), finite(inc), finite(gap),
-            int(m.group(2)), int(m.group(3)), {"*": "h", "h": "h", "s": "s", "n": "n"}.get(m.group(7), 0),
-        ]  # t, bound, incumbent, gap %, nodes, open, bound's holder: 0 Jaddle, "h" HiGHS, "s" SCIP, "n" Lean
+            int(m.group(2)), int(m.group(3)), {"*": "h", "h": "h", "s": "s", "n": "n", "w": "w"}.get(m.group(7), 0),
+        ]  # t, bound, incumbent, gap %, nodes, open, bound's holder: 0 Jaddle, "h" HiGHS, "s" SCIP, "n" Lean, "w" Twin
         entry["done"] = None
         entry["recent"].append((point[0], point[4]))
         last = entry["last"]
@@ -1530,7 +1530,7 @@ def state(run_dir):
     logs = log_files(run_dir)
     if status and isinstance(status.get("solver_bounds"), list):
         fnodes = feed_nodes_for(run_dir, logs[0] if logs else None)
-        key_for = {"HiGHS": "highs", "SCIP": "scip", "Lean": "lean"}
+        key_for = {"HiGHS": "highs", "SCIP": "scip", "Lean": "lean", "Twin": "twin"}
         enriched = []
         for row in status["solver_bounds"]:
             if isinstance(row, dict):

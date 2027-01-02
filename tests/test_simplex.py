@@ -2185,7 +2185,7 @@ def test_lean_thread_target_counts_running_plunges():
     outside the GIL, though no node has been counted yet."""
     search = types.SimpleNamespace(
         lean_stats={"native_seconds": 0.0}, lean_node_lp_seconds=0.0, lean_in_native={},
-        lean_feed=None,
+        lean_feed=None, twin_feed=None,
     )
     target = jm._BranchAndBound.lean_thread_target
     assert target(search, 2.0) == 1

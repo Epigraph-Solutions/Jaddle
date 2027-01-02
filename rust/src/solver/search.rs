@@ -688,6 +688,9 @@ impl<'a> Search<'a> {
         }
         state.tighten_root(self);
         self.log(&mut state, source, true);
+        if let Some(link) = self.link {
+            link.pass_on(&lifted);
+        }
         if let Some(events) = self.events {
             let _ = events.send(Event::Incumbent {
                 objective: objective(&self.given.arrays, &lifted),

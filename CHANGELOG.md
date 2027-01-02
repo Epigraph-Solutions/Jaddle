@@ -18,6 +18,12 @@
   points and cuts both ways and can be parked; `feed_lean_options` it lacks
   and `share_lean_tree` raise. Beside a lean tree on 4 threads each it visited
   2 to 7 times the nodes in 12 s on pk1, mas76, neos5 and timtab1.
+- `feed_twin` in `jm.solve` (off by default): two lean trees on the native
+  engine, one with cuts and one without, as one feed beside any `tree` (the
+  GPU's too) and any other feed. They pass points straight to each other, the
+  better of their bounds counts, and either finishing ends the solve.
+  `feed_twin_threads`, `feed_twin_options`, `twin_feed_log`; counts in
+  `result["twin_feed"]`.
 - `jaddle-mip`: the native engine as a command on an MPS file, with no Python.
   Build it with `cargo build --release --no-default-features --features cli` in
   `rust/`.

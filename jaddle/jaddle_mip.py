@@ -9111,6 +9111,7 @@ _LIVE_SETTINGS = {
     "feed_highs": ("feed_highs", bool, None, False),
     "feed_scip": ("feed_scip", bool, None, False),
     "feed_lean": ("feed_lean", bool, None, False),
+    "feed_twin": ("feed_twin", bool, None, False),
     "park_tree": ("park_tree", bool, None, False),
     "gpu_jump": ("gpu_jump_live", bool, None, False),
     "heuristic_every": ("heuristic_every", int, 0, False),
@@ -9225,8 +9226,8 @@ class SettingsQueue:
       and children's bounds, ``True`` resumes it; only when it was on at
       the start), ``jaddle_lb`` (``False`` pauses Jaddle's own B&B
       lower-bound tree; ``True`` resumes it unless ``disable_jaddle_lb``
-      was set at the start), ``feed_highs``, ``feed_scip``, ``feed_lean``
-      (``False`` cancels that lower-bound feed while keeping its already
+      was set at the start), ``feed_highs``, ``feed_scip``, ``feed_lean``,
+      ``feed_twin`` (``False`` cancels that lower-bound feed while keeping its already
       proven bound; ``True`` starts it);
     * tree: ``park_tree`` (park the tree while an outside feed's bound leads);
     * lanes: ``gpu_jump`` (``False`` shuts the GPU jump chains down after
@@ -10401,6 +10402,7 @@ class _LeanFeed:
                         feed_highs=False,
                         feed_scip=False,
                         feed_lean=False,
+                        feed_twin=False,
                         highs_feed_log=None,
                         scip_feed_log=None,
                         lean_feed_log=None,
@@ -10796,6 +10798,174 @@ class _NativeLeanFeed(_LeanFeed):
 
     def stats(self):
         return dict(super().stats(), engine="native")
+
+
+class _TwinFeed:
+    """Two native lean trees on the MIP (``solve(feed_twin=True)``), one with
+    cuts and one without, as one feed: a ``_NativeLeanFeed`` each.
+
+    Each passes its points straight to the other (``solver.Link.tell``), and
+    the search's go to both. Its cuts go to the tree that takes them. The
+    feed's bound is the better of the two, as each holds for the whole MIP,
+    and it has ended once either tree has finished the search."""
+
+    name, source, mark = "Twin", "t", "w"
+    OPTIONS = ("threads", "heuristics")
+
+    @classmethod
+    def check(cls, options):
+        """Raises for settings it does not have."""
+        from jaddle import native_mip
+
+        if not native_mip.available():
+            raise ImportError("feed_twin needs jaddle's native module")
+        other = sorted(set(options) - set(cls.OPTIONS))
+        if other:
+            raise ValueError(f"feed_twin does not have feed_twin_options {', '.join(other)}")
+        threads = options.get("threads")
+        if threads not in (None, "auto") and int(threads) < 2:
+            raise ValueError("feed_twin needs at least 2 threads, one for each tree")
+
+    def __init__(self, mip, rel_gap, abs_gap, verbose, time_limit=None, options=None, log_file=None):
+        options = dict(options or {})
+        threads = options.pop("threads", None)
+        if threads in (None, "auto"):
+            threads = max(2, min(8, (os.cpu_count() or 2) // 2))
+        self.mip = mip
+        self.trees = {}
+        for key, cuts, share in zip(
+            ("cuts", "plain"), (True, False), self._split(int(threads))
+        ):
+            log = log_file
+            if log_file:
+                stem, end = os.path.splitext(str(log_file))
+                log = f"{stem}.{key}{end}"
+            self.trees[key] = _NativeLeanFeed(
+                mip, rel_gap, abs_gap, verbose, time_limit,
+                dict(options, threads=share, lean_cuts=cuts), log,
+            )
+        cuts, plain = self.trees.values()
+        cuts.link.tell(plain.link)
+        plain.link.tell(cuts.link)
+        self._stop_with(cuts, plain)
+        self._stop_with(plain, cuts)
+        self.contradiction = None
+        self.cancelled = False
+        self.parked = False
+
+    @staticmethod
+    def _split(threads):
+        return threads - threads // 2, threads // 2
+
+    @staticmethod
+    def _stop_with(tree, other):
+        """``other`` stops once ``tree`` has finished the search."""
+        search = tree._run
+
+        def run(log):
+            search(log)
+            # ``optimal()`` is only so once this thread has ended.
+            if tree.status in ("Optimal", "Infeasible"):
+                other.cancel()
+
+        tree._run = run
+
+    def offer(self, x, value):
+        for tree in self.trees.values():
+            tree.offer(x, value)
+
+    def offer_cuts(self, cuts):
+        self.trees["cuts"].offer_cuts(cuts)
+
+    def poll(self):
+        return [x for tree in self.trees.values() for x in tree.poll()]
+
+    def poll_cuts(self):
+        return self.trees["cuts"].poll_cuts()
+
+    def bound(self):
+        if self.contradiction:
+            return -np.inf
+        return max(tree.bound() for tree in self.trees.values())
+
+    @property
+    def nodes(self):
+        return sum(tree.nodes for tree in self.trees.values())
+
+    @property
+    def threads(self):
+        """Those of the trees still at work."""
+        return sum(tree.threads for tree in self.trees.values() if not tree.done())
+
+    def _winner(self):
+        """The tree that has finished the search, or None."""
+        for tree in self.trees.values():
+            if tree.optimal() or tree.infeasible():
+                return tree
+        return None
+
+    @property
+    def status(self):
+        winner = self._winner()
+        if winner is not None:
+            return winner.status
+        if not self.done():
+            return None
+        return self.trees["cuts"].status
+
+    def start(self):
+        for tree in self.trees.values():
+            tree.start()
+
+    def parkable(self):
+        return True
+
+    def park(self, parked):
+        self.parked = bool(parked)
+        for tree in self.trees.values():
+            tree.park(parked)
+
+    def grow_to(self, threads):
+        for tree, share in zip(self.trees.values(), self._split(int(threads))):
+            tree.grow_to(share)
+
+    def done(self):
+        return self._winner() is not None or all(tree.done() for tree in self.trees.values())
+
+    def optimal(self):
+        winner = self._winner()
+        return winner is not None and winner.optimal()
+
+    def infeasible(self):
+        winner = self._winner()
+        return winner is not None and winner.infeasible()
+
+    def distrust(self, reason):
+        self.contradiction = reason
+        for tree in self.trees.values():
+            tree.distrust(reason)
+
+    def cancel(self):
+        self.cancelled = True
+        for tree in self.trees.values():
+            tree.cancel()
+
+    def join(self, timeout=10.0):
+        until = time.time() + timeout
+        for tree in self.trees.values():
+            tree.join(max(0.0, until - time.time()))
+
+    def stats(self):
+        bounds = {key: tree.bound() for key, tree in self.trees.items()}
+        return {
+            "status": self.status,
+            "bound": self.mip.sign * (self.bound() + self.mip.offset),
+            # Which tree's bound that is.
+            "holder": max(bounds, key=bounds.get) if np.isfinite(self.bound()) else None,
+            "nodes": self.nodes,
+            "contradiction": self.contradiction,
+            "trees": {key: tree.stats() for key, tree in self.trees.items()},
+        }
 
 
 # ``gpu_jump``: the share of the device's free memory the chains may take,
@@ -11266,7 +11436,7 @@ def _native_short_jump(mip):
     return max(10_000, 5 * (mip.num_variables + mip.A.shape[0]))
 
 
-def _device_tree_reason(feed_lean, node_policy, node_refinement, interrupt, **options):
+def _device_tree_reason(feed_lean, feed_twin, node_policy, node_refinement, interrupt, **options):
     """Why ``tree="auto"`` runs the device tree alone: an option that only
     that tree serves, a sub-search, or no native simplex. ``None``: the two
     trees race (``_BranchAndBound.start_race``)."""
@@ -11276,6 +11446,8 @@ def _device_tree_reason(feed_lean, node_policy, node_refinement, interrupt, **op
         return "sub-search"
     if feed_lean:
         return "feed_lean"  # the lean tree already runs beside it
+    if feed_twin:
+        return "feed_twin"  # two of them do
     if node_policy:
         return "node_policy"
     if node_refinement is not None:
@@ -11414,6 +11586,7 @@ _LOG_SOURCES = (
     ("M", "HiGHS MIP feed"),
     ("m", "SCIP MIP feed"),
     ("r", "Lean tree feed"),
+    ("t", "Twin tree feed"),
     ("W", "GPU feasibility jump"),
     ("A", "User incumbent"),
     ("1", "1-opt"),
@@ -11436,7 +11609,7 @@ def _log_legend(sources, width=80, best_bound=False):
             line = "    "
         line += " " + entry
     lines.append(line)
-    feeds = [("M", "h => HiGHS"), ("m", "s => SCIP"), ("r", "n => Lean")]
+    feeds = [("M", "h => HiGHS"), ("m", "s => SCIP"), ("r", "n => Lean"), ("t", "w => Twin")]
     held = [text for mark, text in feeds if mark in sources]
     if held and best_bound:
         lines.append("BestBound: j => Jaddle; " + "; ".join(held))
@@ -14937,11 +15110,15 @@ class _BranchAndBound:
         feed_lean_cuts=True,
         feed_lean_options=None,
         feed_lean_engine="python",
+        feed_twin=False,
+        feed_twin_threads=None,
+        feed_twin_options=None,
         shared_root=False,
         share_lean_tree=False,
         highs_feed_log=None,
         scip_feed_log=None,
         lean_feed_log=None,
+        twin_feed_log=None,
         park_tree=False,
         park_tree_seconds=60.0,
         disable_jaddle_lb=False,
@@ -14984,7 +15161,10 @@ class _BranchAndBound:
         self.feed_highs = bool(feed_highs) and interrupt is None
         self.feed_scip = bool(feed_scip) and interrupt is None
         self.feed_lean = bool(feed_lean) and interrupt is None
-        self.outside_feed = self.feed_highs or self.feed_scip or self.feed_lean
+        self.feed_twin = bool(feed_twin) and interrupt is None
+        self.outside_feed = (
+            self.feed_highs or self.feed_scip or self.feed_lean or self.feed_twin
+        )
         self.highs_feed_options = highs_feed_options
         self.scip_feed_options = scip_feed_options
         self.feed_lean_options = dict(feed_lean_options or {})
@@ -15000,6 +15180,11 @@ class _BranchAndBound:
         if feed_lean_engine == "native":
             _NativeLeanFeed.check(self.feed_lean_options, share_lean_tree)
             self.lean_feed_kind = _NativeLeanFeed
+        self.feed_twin_options = dict(feed_twin_options or {})
+        if feed_twin_threads is not None:
+            self.feed_twin_options["threads"] = feed_twin_threads
+        if self.feed_twin:
+            _TwinFeed.check(self.feed_twin_options)
         # The lean feed waits for the first root LP and starts from its
         # crossover (``shared_root``, ``publish_root``). ``settled``: the
         # point is in, or none will come. The lock covers handing it over.
@@ -15014,8 +15199,10 @@ class _BranchAndBound:
         self.highs_feed_log = highs_feed_log
         self.scip_feed_log = scip_feed_log
         self.lean_feed_log = lean_feed_log
+        self.twin_feed_log = twin_feed_log
         self.highs_feed = None
         self.scip_feed = None
+        self.twin_feed = None
         self.lean_feed = None
         self._lean_feed_bridge = None
         self._log_stream = None
@@ -15029,7 +15216,7 @@ class _BranchAndBound:
         # ``park_lean_feed``: its last check, since when the feed has trailed,
         # and the best bound of this tree and when it was reached.
         self.feed_park_checked = 0.0
-        self.feed_behind_since = None
+        self.feed_behind_since = {}  # by the feed's name
         self.feed_park_bound, self.feed_park_risen = -np.inf, 0.0
         self.lean_grow_to = 0  # threads asked of a running ``_lean_tree``
         self.park_tree_seconds = float(park_tree_seconds)
@@ -15047,7 +15234,7 @@ class _BranchAndBound:
         self.retired_feed_floor = -np.inf
         if self.disable_jaddle_lb and not self.outside_feed:
             raise ValueError(
-                "disable_jaddle_lb needs feed_highs=True (or feed_scip=True):"
+                "disable_jaddle_lb needs feed_highs=True (or feed_scip, feed_lean, feed_twin):"
                 " the outside solver is then the only bound"
             )
         # Jump chains on a CUDA GPU (``gpu_jump``, ``_GpuJumpLane``),
@@ -15294,7 +15481,7 @@ class _BranchAndBound:
         self.tree_auto = tree == "auto"
         if self.tree_auto:
             reason = _device_tree_reason(
-                feed_lean=feed_lean, interrupt=interrupt, exact_nodes=exact_nodes,
+                feed_lean=feed_lean, feed_twin=feed_twin, interrupt=interrupt, exact_nodes=exact_nodes,
                 exact_plunges=exact_plunges, node_policy=node_policy,
                 node_crossover=node_crossover, node_refinement=node_refinement,
                 gpu_dive_every=gpu_dive_every, tree_heuristics=tree_heuristics,
@@ -16647,7 +16834,7 @@ class _BranchAndBound:
             sym = self.symmetry_stats or {}
             if (
                 not from_lean
-                and self.lean_feed is not None
+                and (self.lean_feed is not None or self.twin_feed is not None)
                 and not sym.get("rows")
                 and not sym.get("fixed")
                 and self.root_fixed_at is None
@@ -16655,7 +16842,9 @@ class _BranchAndBound:
                 and not self.probe_stats["fixed"]
                 and not self.root_exact_stats["fixed"]
             ):
-                self.lean_feed.offer_cuts(cuts)
+                for feed in (self.lean_feed, self.twin_feed):
+                    if feed is not None:
+                        feed.offer_cuts(cuts)
 
     def archive_cuts(self, cuts):
         """Keep ``cuts`` (``(family, idx, coef, rhs)``) for propagation
@@ -16804,10 +16993,10 @@ class _BranchAndBound:
     @property
     def feeds(self):
         """The outside solvers running alongside (``feed_highs``,
-        ``feed_scip``, ``feed_lean``), HiGHS first."""
+        ``feed_scip``, ``feed_lean``, ``feed_twin``), HiGHS first."""
         return [
             feed
-            for feed in (self.highs_feed, self.scip_feed, self.lean_feed)
+            for feed in (self.highs_feed, self.scip_feed, self.lean_feed, self.twin_feed)
             if feed is not None
         ]
 
@@ -16841,7 +17030,7 @@ class _BranchAndBound:
 
     def start_highs_feed(self):
         """Start the outside solvers asked for (``feed_highs``,
-        ``feed_scip``, ``feed_lean``) alongside the search."""
+        ``feed_scip``, ``feed_lean``, ``feed_twin``) alongside the search."""
         if self.feed_highs:
             self.highs_feed = self.start_feed(
                 _HighsFeed, self.highs_feed_options, self.highs_feed_log
@@ -16855,6 +17044,14 @@ class _BranchAndBound:
                 self.lean_feed_kind, self.lean_feed_settings(), self.lean_feed_log
             )
             self.hand_over_root()
+        if self.feed_twin:
+            self.twin_feed = self.start_feed(
+                _TwinFeed, self.twin_feed_settings(), self.twin_feed_log
+            )
+
+    def twin_feed_settings(self):
+        """The options a ``_TwinFeed`` of this search is built with."""
+        return {**self.feed_twin_options, "_base_settings": self.settings}
 
     def lean_feed_settings(self):
         """The options a ``_LeanFeed`` of this search is built with."""
@@ -16916,7 +17113,7 @@ class _BranchAndBound:
 
     def sync_feed(self, name, on):
         """Stop or start one outside lower-bound feed (``feed_highs``,
-        ``feed_scip``, ``feed_lean``) from ``settings_queue``. Stopping
+        ``feed_scip``, ``feed_lean``, ``feed_twin``) from ``settings_queue``. Stopping
         cancels the feed thread while preserving its already-proven bound;
         restarting records the old bound in ``retired_feed_floor`` first."""
         if name == "feed_highs":
@@ -16939,6 +17136,14 @@ class _BranchAndBound:
                 self.lean_feed_kind,
                 self.lean_feed_settings(),
                 self.lean_feed_log,
+            )
+        elif name == "feed_twin":
+            try:
+                _TwinFeed.check(self.feed_twin_options)
+            except (ImportError, ValueError) as error:
+                return False, str(error)
+            attr, kind, opts, log_file = (
+                "twin_feed", _TwinFeed, self.twin_feed_settings(), self.twin_feed_log,
             )
         else:
             return False, f"unknown feed {name!r}"
@@ -17048,6 +17253,10 @@ class _BranchAndBound:
         for feed in self.feeds:
             for x in feed.poll():
                 self.try_incumbent(x, feed.source, None)
+        if self.twin_feed is not None:
+            twin_cuts = self.twin_feed.poll_cuts()
+            if twin_cuts:
+                self.pool_cuts(twin_cuts, from_lean=True)
         if self.lean_feed is not None:
             lean_cuts = self.lean_feed.poll_cuts()
             if lean_cuts:
@@ -17158,7 +17367,9 @@ class _BranchAndBound:
                 self.gpu_jump_chains < 1 or self.gpu_jump_moves < 1
             ):
                 reason = "gpu_jump_chains and gpu_jump_moves must be at least 1"
-            if reason is None and name in ("feed_highs", "feed_scip", "feed_lean"):
+            if reason is None and name in (
+                "feed_highs", "feed_scip", "feed_lean", "feed_twin"
+            ):
                 old, reason = self.sync_feed(name, value)
                 if reason is None:
                     queue.applied.append((time.time() - self.start, name, old, value))
@@ -17225,6 +17436,9 @@ class _BranchAndBound:
                 value = bool(f is not None and not f.done() and not f.cancelled)
             elif name == "feed_lean":
                 f = self.lean_feed
+                value = bool(f is not None and not f.done() and not f.cancelled)
+            elif name == "feed_twin":
+                f = self.twin_feed
                 value = bool(f is not None and not f.done() and not f.cancelled)
             else:
                 value = getattr(self, attribute, None)
@@ -17415,7 +17629,7 @@ class _BranchAndBound:
 
     def highs_floor(self):
         """The best outside dual bound (``feed_highs``, ``feed_scip``,
-        ``feed_lean``), rounded as the search's."""
+        ``feed_lean``, ``feed_twin``), rounded as the search's."""
         return max(
             [self.retired_feed_floor, *(self.round_bound(feed.bound()) for feed in self.feeds)]
         )
@@ -17512,6 +17726,14 @@ class _BranchAndBound:
             )
         return self.parked
 
+    def lean_threads_taken(self):
+        """The threads of the lean trees beside the search (``feed_lean``,
+        ``feed_twin``) that are at work."""
+        return sum(
+            feed.threads for feed in (self.lean_feed, self.twin_feed)
+            if feed is not None and not feed.done()
+        )
+
     def park_lean_feed(self):
         """The other way round from ``tree_parked``, for ``tree="lean"`` with
         ``feed_lean``, two trees that search the same box under one GIL: with
@@ -17521,45 +17743,54 @@ class _BranchAndBound:
         stood still for as long (at least ``_PARK_STALL_SECONDS``).
 
         When this tree is the one parked, and the feed holds the bound, the
-        feed gets threads in its place."""
-        feed = self.lean_feed
-        if feed is None or feed.done() or not feed.parkable() or self.race is not None:
+        feed gets threads in its place. ``feed_twin``'s two trees are parked
+        together, by the better of their bounds."""
+        feeds = [
+            feed for feed in (self.lean_feed, self.twin_feed)
+            if feed is not None and not feed.done() and feed.parkable()
+        ]
+        if not feeds or self.race is not None:
             return
         now = time.time()
         if now - self.feed_park_checked < _PARK_CHECK_SECONDS:
             return
         self.feed_park_checked = now
-        if self.parked and self.jaddle_lb_live and self.floor_holder() is feed:
-            feed.grow_to(max(1, min(_LEAN_MAX_THREADS, (os.cpu_count() or 2) // 2)))
         bound = self.frontier_bound()
         if bound > self.feed_park_bound:
             self.feed_park_bound, self.feed_park_risen = bound, now
+        for feed in feeds:
+            self._park_behind(feed, bound, now)
+
+    def _park_behind(self, feed, bound, now):
+        """``park_lean_feed`` for one feed: this tree's ``bound`` against its."""
+        if self.parked and self.jaddle_lb_live and self.floor_holder() is feed:
+            feed.grow_to(max(1, min(_LEAN_MAX_THREADS, (os.cpu_count() or 2) // 2)))
         behind = False
         if self.park_tree and not self.parked and self.incumbent is not None:
             gap = self.cutoff() - bound
             behind = gap > 0 and bound - feed.bound() > _PARK_GAP_SHARE * gap
         stalled = now - self.feed_park_risen > max(_PARK_STALL_SECONDS, self.park_tree_seconds)
         if not behind or stalled:
-            self.feed_behind_since = None
+            self.feed_behind_since.pop(feed.name, None)
             if feed.parked:
-                self.set_feed_parked(False, "this tree's bound stands still" if stalled
+                self.set_feed_parked(feed, False, "this tree's bound stands still" if stalled
                                      else "it no longer trails, or this tree parked")
             return
-        if self.feed_behind_since is None:
-            self.feed_behind_since = now
-        if not feed.parked and now - self.feed_behind_since >= self.park_tree_seconds:
+        since = self.feed_behind_since.setdefault(feed.name, now)
+        if not feed.parked and now - since >= self.park_tree_seconds:
             self.set_feed_parked(
+                feed,
                 True,
                 f"its bound {self.model_value(feed.bound()):.10g} trails the tree's "
                 f"{self.model_value(bound):.10g}",
             )
 
-    def set_feed_parked(self, parked, reason):
-        self.lean_feed.park(parked)
+    def set_feed_parked(self, feed, parked, reason):
+        feed.park(parked)
         kind = "park feed" if parked else "unpark feed"
         self.park_events.append((time.time() - self.start, kind, reason))
         if self.verbose:
-            print(f"Lean feed {'parked' if parked else 'unparked'}: {reason}", flush=True)
+            print(f"{feed.name} feed {'parked' if parked else 'unparked'}: {reason}", flush=True)
 
     def set_parked(self, parked, reason):
         now = time.time()
@@ -20936,11 +21167,7 @@ class _BranchAndBound:
                     pol_sf = int(_SIGN_FIX_SWEEPS)
 
                 obj_step = 0.0 if self.objective_step is None else float(self.objective_step)
-                lean_res = (
-                    self.lean_feed.threads
-                    if (self.lean_feed is not None and not self.lean_feed.done())
-                    else 0
-                )
+                lean_res = self.lean_threads_taken()
                 n_threads = max(1, min((os.cpu_count() or 1) - lean_res, 8))
                 started = time.perf_counter()
                 out_b = batch_mod.eval_batch(
@@ -21625,6 +21852,7 @@ class _BranchAndBound:
             "M": self.feed_highs,
             "m": self.feed_scip,
             "r": self.feed_lean or self.tree_auto,
+            "t": self.feed_twin,
             "W": self.gpu_jump,
             "A": self.incumbent_queue is not None,
         }
@@ -21681,7 +21909,9 @@ class _BranchAndBound:
             if np.isfinite(outside) and outside >= bound:
                 bound = outside if self.incumbent is None else min(outside, self.incumbent[0])
                 feed = self.floor_holder()
-                holder = {"HiGHS": "h", "SCIP": "s", "Lean": "n"}.get(getattr(feed, "name", None), "")
+                holder = {
+                    "HiGHS": "h", "SCIP": "s", "Lean": "n", "Twin": "w",
+                }.get(getattr(feed, "name", None), "")
             elif np.isfinite(bound):
                 holder = "j"
         bound_text = _log_value(self.model_value(bound)) + holder
@@ -21825,10 +22055,8 @@ class _BranchAndBound:
             if bound < value:
                 value, source, holder = bound, kind, node
         fh = self.floor_holder()
-        fh_name = (
-            "scip"
-            if fh is self.scip_feed is not None
-            else ("lean" if fh is self.lean_feed is not None else "highs")
+        fh_name = {"SCIP": "scip", "Lean": "lean", "Twin": "twin"}.get(
+            getattr(fh, "name", None), "highs"
         )
         for floor, kind in (
             (self.proven_floor, "restart_floor"),
@@ -22294,6 +22522,7 @@ class _BranchAndBound:
             "nodes": self.nodes,
             "highs_feed": None if self.highs_feed is None else self.highs_feed.stats(),
             "scip_feed": None if self.scip_feed is None else self.scip_feed.stats(),
+            "twin_feed": None if self.twin_feed is None else self.twin_feed.stats(),
             "lean_feed": (
                 None  # a race's is in ``tree_choice``
                 if self.lean_feed is None or self.lean_feed.start_from is not None
@@ -29004,11 +29233,7 @@ class _BranchAndBound:
 
         cutoff = float(self.cutoff())
         obj_step = 0.0 if self.objective_step is None else float(self.objective_step)
-        lean_res = (
-            self.lean_feed.threads
-            if (self.lean_feed is not None and not self.lean_feed.done())
-            else 0
-        )
+        lean_res = self.lean_threads_taken()
         n_threads = max(1, min((os.cpu_count() or 1) - lean_res, 8))
         t_cpol = time.perf_counter()
         out = batch_mod.process_children_batch(
@@ -29334,7 +29559,8 @@ class _BranchAndBound:
         if self.outside_feed:
             self.start_highs_feed()
         elif self.park_tree and self.verbose and self.settings_queue is None:
-            print("park_tree needs feed_highs, feed_scip or feed_lean: the tree will not park")
+            print("park_tree needs feed_highs, feed_scip, feed_lean or feed_twin:"
+                  " the tree will not park")
         if self.gpu_jump:
             self.start_gpu_jump()
         self.root_phase("presolve, search setup and feeds", 0.05)
@@ -30385,8 +30611,11 @@ class _BranchAndBound:
         parallel = self.lean_stats["native_seconds"] + self.lean_node_lp_seconds
         parallel += sum(now - since for since in list(self.lean_in_native.values()))
         python = max(seconds - parallel, 1e-9)
-        cpus, feed = os.cpu_count() or 2, self.lean_feed
-        taken = 0 if feed is None or feed.done() or feed.parked else feed.threads
+        cpus = os.cpu_count() or 2
+        taken = sum(
+            feed.threads for feed in (self.lean_feed, self.twin_feed)
+            if feed is not None and not feed.done() and not feed.parked
+        )
         cap = max(1, min(_LEAN_MAX_THREADS, cpus // 2, cpus - taken))
         return int(min(cap, max(1, round(0.5 + parallel / python))))
 
@@ -32466,11 +32695,15 @@ def solve(
     feed_lean_cuts=True,
     feed_lean_options=None,
     feed_lean_engine="python",
+    feed_twin=False,
+    feed_twin_threads=None,
+    feed_twin_options=None,
     shared_root=False,
     share_lean_tree=False,
     highs_feed_log=None,
     scip_feed_log=None,
     lean_feed_log=None,
+    twin_feed_log=None,
     park_tree=False,
     park_tree_seconds=60.0,
     disable_jaddle_lb=False,
@@ -33975,6 +34208,20 @@ def solve(
     ``True``) sets the feed's alone, and ``result["lean_feed"]`` has its
     ``objective_levels``.
 
+    ``feed_twin=True`` runs two lean trees on the native engine beside the
+    search, one with cuts (root rounds and single nodes) and one without, as
+    one feed, with any ``tree`` and next to any other feed. They pass points
+    to each other and to the search; cuts go between the search and the tree
+    that takes them. The feed's bound is the better of the two, and either
+    tree finishing ends the solve. ``feed_twin_threads`` (half the CPUs, at
+    most 8; at least 2) are split between them, and
+    ``feed_twin_options={"heuristics": True}`` gives both heuristics of their
+    own. Each starts from its own root LP (``shared_root`` is
+    ``feed_lean``'s). ``result["twin_feed"]`` has ``"trees"``, the ``"cuts"``
+    and the ``"plain"`` one's counts, and ``"holder"``, which of them has the
+    bound. ``twin_feed_log="twin.log"`` writes ``twin.cuts.log`` and
+    ``twin.plain.log``.
+
     ``highs_feed_log`` and ``scip_feed_log``: file paths for the feeds' own
     logs (they run silent otherwise). COGNITO sets them to
     ``highs_run<n>.log`` and ``scip_run<n>.log`` beside ``jaddle_run<n>.log``.
@@ -34459,11 +34706,15 @@ def solve(
         feed_lean_cuts=feed_lean_cuts,
         feed_lean_options=feed_lean_options,
         feed_lean_engine=feed_lean_engine,
+        feed_twin=feed_twin,
+        feed_twin_threads=feed_twin_threads,
+        feed_twin_options=feed_twin_options,
         shared_root=shared_root,
         share_lean_tree=share_lean_tree,
         highs_feed_log=highs_feed_log,
         scip_feed_log=scip_feed_log,
         lean_feed_log=lean_feed_log,
+        twin_feed_log=twin_feed_log,
         park_tree=park_tree,
         park_tree_seconds=park_tree_seconds,
         disable_jaddle_lb=disable_jaddle_lb,
