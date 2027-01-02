@@ -10972,9 +10972,10 @@ class _NativeLeanFeed(_LeanFeed):
         self.link.offer_cut(np.asarray(idx).tolist(), np.asarray(coef, np.float64).tolist(), rhs)
 
     def _on_progress(self, bound, nodes, open_nodes, leaves):
+        bound = float(bound) - float(self.mip.offset)
         with self.lock:
             if np.isfinite(bound) and bound > self.dual_bound and not self.contradiction:
-                self.dual_bound = float(bound)
+                self.dual_bound = bound
             self.nodes, self.leaves = int(nodes), int(leaves)
 
     def _wait_for_root(self, deadline, log):

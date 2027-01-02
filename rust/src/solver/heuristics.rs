@@ -548,7 +548,7 @@ fn dive(
     let until = Instant::now() + Duration::from_secs_f64(turn.seconds);
     let is_int = &search.problem.arrays.integer;
     let tol = search.options.feas_tol;
-    let history = (kind == Kind::Pseudocost).then(|| search.history.lock().unwrap().clone());
+    let history = (kind == Kind::Pseudocost).then(|| search.history.lock().unwrap().snapshot());
     solver.set_cuts(None);
     let (mut lower, mut upper) = (root.lower.clone(), root.upper.clone());
     let mut loaded = false;

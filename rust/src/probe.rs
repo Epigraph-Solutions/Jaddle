@@ -654,11 +654,16 @@ pub struct Lists<'a> {
     pub is_int: &'a [bool],
 }
 
-/// What `probe_binaries` found: `(j, v, a, b)` for `x_j = a + (b - a) x_v`,
-/// and the entries read.
+/// What `probe_binaries` found:
+/// - `equal`: `(j, v, a, b)` for `x_j = a + (b - a) x_v`
+/// - `conflicts`: `(u, w)` binary literal conflict pairs (`2j` = `x_j`, `2j+1` = `1 - x_j`)
+/// - `vbounds`: `(y, kind, z, c, d)` probing-implied variable bounds on continuous `y`
+///   (`kind = 0`: `y <= d + c z`; `kind = 1`: `y >= d + c z`)
 pub struct Found {
     pub infeasible: bool,
     pub equal: Vec<(usize, usize, f64, f64)>,
+    pub conflicts: Vec<(u32, u32)>,
+    pub vbounds: Vec<(i64, i64, i64, f64, f64)>,
     pub work: u64,
 }
 
@@ -686,11 +691,19 @@ pub fn probe_binaries(
         tol: 1e-6,
         round_slack: 1e-6,
     };
-    let mut found = Found { infeasible: false, equal: Vec::new(), work: 0 };
+    let mut found = Found {
+        infeasible: false,
+        equal: Vec::new(),
+        conflicts: Vec::new(),
+        vbounds: Vec::new(),
+        work: 0,
+    };
     let mut useless = 0;
     let mut useful = 0; // the work at the last find
     let mut after = vec![Vec::new(); 2 * lower.len()];
-    let mut value = vec![(usize::MAX, 0.0); lower.len()];
+    // For each variable `j`, remember side 0's `(stamp, lo, up)`.
+    let mut side0 = vec![(usize::MAX, 0.0_f64, 0.0_f64); lower.len()];
+    let mut side1_mark = vec![usize::MAX; lower.len()];
     for (part, chunk) in order.chunks(PROBE_CHUNK).enumerate() {
         if found.work >= max_work || found.work - useful > PROBE_IDLE || late() {
             break;
@@ -708,19 +721,78 @@ pub fn probe_binaries(
             if o.empty[2 * t] || o.empty[2 * t + 1] {
                 continue;
             }
+            let vu = v as usize;
+            let v_binary = rows.is_int[vu] && lower[vu] == 0.0 && upper[vu] == 1.0;
             let stamp = part * PROBE_CHUNK + t;
             let side = |s: usize| o.ptr[2 * t + s] as usize..o.ptr[2 * t + s + 1] as usize;
             for q in side(0) {
-                if o.lo[q] == o.up[q] {
-                    value[o.idx[q] as usize] = (stamp, o.lo[q]);
-                }
+                let j = o.idx[q] as usize;
+                side0[j] = (stamp, o.lo[q], o.up[q]);
             }
             for q in side(1) {
                 let j = o.idx[q] as usize;
-                let (seen, at) = value[j];
-                let b = o.up[q];
-                if j as i64 != v && seen == stamp && o.lo[q] == b && at != b && exact(at) && exact(b) {
-                    found.equal.push((j, v as usize, at, b));
+                side1_mark[j] = stamp;
+                let (seen, l0, u0) = side0[j];
+                let (l1, u1) = (o.lo[q], o.up[q]);
+                if j != vu && seen == stamp && l0 == u0 && l1 == u1 && u0 != u1 && exact(u0) && exact(u1) {
+                    found.equal.push((j, vu, u0, u1));
+                }
+                if v_binary && j != vu && !rows.is_int[j] && found.vbounds.len() < MAX_VBOUNDS {
+                    let (gl, gu) = (lower[j], upper[j]);
+                    let ub0 = if seen == stamp { u0 } else { gu };
+                    let ub1 = u1;
+                    if ub0.is_finite()
+                        && ub1.is_finite()
+                        && (ub1 - ub0).abs() > 1e-6
+                        && (ub1 - ub0).abs() <= 1e9
+                        && (ub0 < gu - 1e-6 * (1.0 + gu.abs()) || ub1 < gu - 1e-6 * (1.0 + gu.abs()))
+                    {
+                        let eps = 1e-9 * (1.0 + ub0.abs() + ub1.abs());
+                        found.vbounds.push((j as i64, 0, v, ub1 - ub0, ub0 + eps));
+                    }
+                    let lb0 = if seen == stamp { l0 } else { gl };
+                    let lb1 = l1;
+                    if lb0.is_finite()
+                        && lb1.is_finite()
+                        && (lb1 - lb0).abs() > 1e-6
+                        && (lb1 - lb0).abs() <= 1e9
+                        && (lb0 > gl + 1e-6 * (1.0 + gl.abs()) || lb1 > gl + 1e-6 * (1.0 + gl.abs()))
+                    {
+                        let eps = 1e-9 * (1.0 + lb0.abs() + lb1.abs());
+                        found.vbounds.push((j as i64, 1, v, lb1 - lb0, lb0 - eps));
+                    }
+                }
+            }
+            // Continuous variables tightened only on side 0 (`x_v = 0`).
+            if v_binary && found.vbounds.len() < MAX_VBOUNDS {
+                for q in side(0) {
+                    let j = o.idx[q] as usize;
+                    if j == vu || rows.is_int[j] || side1_mark[j] == stamp {
+                        continue;
+                    }
+                    if found.vbounds.len() >= MAX_VBOUNDS {
+                        break;
+                    }
+                    let (gl, gu) = (lower[j], upper[j]);
+                    let (l0, u0) = (o.lo[q], o.up[q]);
+                    if u0.is_finite()
+                        && gu.is_finite()
+                        && (gu - u0).abs() > 1e-6
+                        && (gu - u0).abs() <= 1e9
+                        && u0 < gu - 1e-6 * (1.0 + gu.abs())
+                    {
+                        let eps = 1e-9 * (1.0 + u0.abs() + gu.abs());
+                        found.vbounds.push((j as i64, 0, v, gu - u0, u0 + eps));
+                    }
+                    if l0.is_finite()
+                        && gl.is_finite()
+                        && (gl - l0).abs() > 1e-6
+                        && (gl - l0).abs() <= 1e9
+                        && l0 > gl + 1e-6 * (1.0 + gl.abs())
+                    {
+                        let eps = 1e-9 * (1.0 + l0.abs() + gl.abs());
+                        found.vbounds.push((j as i64, 1, v, gl - l0, l0 - eps));
+                    }
                 }
             }
         }
@@ -731,6 +803,36 @@ pub fn probe_binaries(
             break;
         }
     }
+    // Convert `after` implications into binary conflict pairs in `cliques.rs`
+    // literal encoding (`2j` = `x_j = 1`, `2j+1` = `x_j = 0`).
+    // In `after[2a + va]`, entry `2b + vb` means: `x_a = va => x_b = vb`,
+    // i.e. `(x_a = va)` conflicts with `(x_b = 1 - vb)`.
+    for (src, dsts) in after.iter().enumerate() {
+        if found.conflicts.len() >= MAX_CONFLICT_PAIRS {
+            break;
+        }
+        let a = src / 2;
+        if !(rows.is_int[a] && lower[a] == 0.0 && upper[a] == 1.0) {
+            continue;
+        }
+        let va = src % 2;
+        let lit_a = (2 * a + (1 - va)) as u32;
+        for &dst in dsts {
+            let b = dst as usize / 2;
+            if b == a || !(rows.is_int[b] && lower[b] == 0.0 && upper[b] == 1.0) {
+                continue;
+            }
+            let vb = dst as usize % 2;
+            let lit_b = (2 * b + vb) as u32;
+            let pair = if lit_a < lit_b { (lit_a, lit_b) } else { (lit_b, lit_a) };
+            found.conflicts.push(pair);
+            if found.conflicts.len() >= MAX_CONFLICT_PAIRS {
+                break;
+            }
+        }
+    }
+    found.conflicts.sort_unstable();
+    found.conflicts.dedup();
     found
 }
 
@@ -744,6 +846,8 @@ fn exact(v: f64) -> bool {
 const PROBE_IDLE: u64 = 20_000_000;
 /// Literals `probe_binaries` keeps.
 const MAX_LITERALS: usize = 4_000_000;
+const MAX_CONFLICT_PAIRS: usize = 200_000;
+const MAX_VBOUNDS: usize = 100_000;
 /// Probes between two looks at the limits.
 const PROBE_CHUNK: usize = 256;
 /// Probes in a row that teach nothing, after which `probe_binaries` stops.

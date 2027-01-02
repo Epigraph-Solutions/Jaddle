@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::search::Search;
-use super::separators::{Cut, MIN_EFFICACY, Separators, Side, counted_integers, select, unique};
+use super::separators::{Cut, MIN_EFFICACY, ProbingInfo, Separators, Side, counted_integers, select, unique};
 use super::structure::{Dicut, Structure};
 use super::tree::{RC_TOL, ROUNDOFF};
 use crate::simplex::dual::{CompactBasis, HS_BASIC, SimplexSolver};
@@ -67,10 +67,10 @@ impl Vertex {
 }
 
 /// The cuts found so far, for the nodes' own rounds: each holds in the whole
-/// tree.
+/// tree. Root cuts are prioritized over weaker tree cuts on eviction.
 #[derive(Default)]
 pub struct Pool {
-    cuts: std::collections::VecDeque<(u64, Cut)>,
+    cuts: Vec<(u64, Cut, f64, bool)>,
     held: HashSet<u64>,
     shown: Option<Arc<CutRows>>,
     made: Option<Instant>,
@@ -79,6 +79,10 @@ pub struct Pool {
 
 impl Pool {
     pub fn add(&mut self, cut: &Cut, max_nnz: usize) {
+        self.add_scored(cut, max_nnz, 0.0, false);
+    }
+
+    pub fn add_scored(&mut self, cut: &Cut, max_nnz: usize, score: f64, root: bool) {
         if cut.idx.is_empty() || cut.idx.len() > max_nnz {
             return;
         }
@@ -88,12 +92,29 @@ impl Pool {
         if !self.held.insert(key) {
             return;
         }
-        self.cuts.push_back((key, cut.clone()));
+        self.cuts.push((key, cut.clone(), score, root));
         self.changed = true;
         if self.cuts.len() > POOL {
-            for (key, _) in self.cuts.drain(..POOL / 10) {
-                self.held.remove(&key);
+            // Keep root cuts and highest-scoring cuts; drop the weakest 10%.
+            let mut order: Vec<usize> = (0..self.cuts.len()).collect();
+            order.sort_by(|&a, &b| {
+                self.cuts[a]
+                    .3
+                    .cmp(&self.cuts[b].3)
+                    .then_with(|| self.cuts[a].2.total_cmp(&self.cuts[b].2))
+            });
+            let drop_n = POOL / 10;
+            let mut dropped = vec![false; self.cuts.len()];
+            for &idx in order.iter().take(drop_n) {
+                dropped[idx] = true;
+                self.held.remove(&self.cuts[idx].0);
             }
+            let mut keep_idx = 0;
+            self.cuts.retain(|_| {
+                let keep = !dropped[keep_idx];
+                keep_idx += 1;
+                keep
+            });
         }
     }
 
@@ -101,7 +122,7 @@ impl Pool {
     pub fn rows(&mut self) -> Option<Arc<CutRows>> {
         if self.changed && self.made.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
             let mut rows = CutRows::new();
-            for (_, cut) in &self.cuts {
+            for (_, cut, _, _) in &self.cuts {
                 let idx: Vec<usize> = cut.idx.iter().map(|&j| j as usize).collect();
                 rows.push(&idx, &cut.coef, cut.rhs);
             }
@@ -333,7 +354,7 @@ fn tight_only(base: &Arc<TreeLp>, cuts: &[Cut], mut vertex: Vertex) -> (Arc<Tree
 /// then needs. `solver` holds that vertex.
 pub fn rounds(
     search: &Search<'_>, base: &Arc<TreeLp>, solver: SimplexSolver, first: Vertex, lower: &[f64],
-    upper: &[f64],
+    upper: &[f64], probing: Option<&ProbingInfo>,
 ) -> Rounds {
     let problem = search.problem;
     let n = problem.n();
@@ -345,7 +366,7 @@ pub fn rounds(
     let mut seconds = [0.0; 4];
     let mut run = Loop { search, solver, lower, upper, pivots: 0, lps: 0 };
     let counted = counted_integers(is_int, lower, upper);
-    let separators = Separators::new(base, &counted, lower, upper, search.threads());
+    let separators = Separators::with_probing(base, &counted, lower, upper, search.threads(), probing);
     let mut structure = Structure::new(&separators);
     seconds[2] += clock();
 
@@ -360,12 +381,19 @@ pub fn rounds(
     let mut last: (Vec<Cut>, Vertex) = (Vec::new(), first);
     let mut rounds = 0;
     let mut inout: Option<(f64, Option<f64>)> = None;
+    // Running average of past LP vertices for incumbent-free in-out separation.
+    let mut avg_x = last.1.x.clone();
     while rounds < ROUNDS {
         if search.stopped() || clock() > most_seconds || counts.last() == Some(&0) {
             break;
         }
         search.service();
         let x = last.1.x.clone();
+        if rounds > 0 {
+            for j in 0..n {
+                avg_x[j] = 0.7 * avg_x[j] + 0.3 * x[j];
+            }
+        }
         let at = clock();
         let gomory = run.solver.gomory_cuts(lower, upper, is_int, GOMORY, gomory_nnz, MIN_EFFICACY);
         seconds[1] += clock() - at;
@@ -380,7 +408,8 @@ pub fn rounds(
             (best, search.objective_row(state.bound()))
         };
         candidates.extend(separators.of_lp(&lp, objective.as_ref(), &x, 2 * PER_ROUND));
-        // The same at a point nearer the incumbent, whose cuts go deeper.
+        // In-out separation: toward the incumbent when one exists, or toward
+        // the moving average of past LP vertices once rounds >= 1.
         let mut second = None;
         if let Some((value, best)) = &incumbent {
             if inout.is_none_or(|(of, _)| of != *value) {
@@ -394,6 +423,16 @@ pub fn rounds(
                 candidates.extend(separators.of_rows(&point));
                 candidates.extend(structure.cuts(&separators, &point));
                 candidates.extend(separators.of_lp(&lp, objective.as_ref(), &point, 2 * PER_ROUND));
+            }
+        } else if rounds >= 1 {
+            let diff: f64 = (0..n).map(|j| (x[j] - avg_x[j]).abs()).fold(0.0, f64::max);
+            if diff > 1e-4 {
+                let point: Vec<f64> = (0..n)
+                    .map(|j| (0.5 * x[j] + 0.5 * avg_x[j]).max(lower[j]).min(upper[j]))
+                    .collect();
+                second = Some(candidates.len());
+                candidates.extend(separators.of_rows(&point));
+                candidates.extend(structure.cuts(&separators, &point));
             }
         }
         separators.strengthen(&mut candidates);
@@ -424,10 +463,12 @@ pub fn rounds(
         }
         {
             let mut pool = search.pool.lock().unwrap();
-            candidates
-                .iter()
-                .filter(|cut| cut.efficacy(&x) >= MIN_EFFICACY)
-                .for_each(|cut| pool.add(cut, pool_nnz));
+            for cut in &candidates {
+                let eff = cut.efficacy(&x);
+                if eff >= MIN_EFFICACY {
+                    pool.add_scored(cut, pool_nnz, eff, true);
+                }
+            }
         }
         seconds[2] += clock() - at;
         if found.is_empty() {

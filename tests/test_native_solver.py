@@ -515,6 +515,40 @@ def test_twin_feed_on_an_infeasible_model():
     assert feed.done() and feed.infeasible() and not feed.optimal()
 
 
+def test_twin_feed_respects_relative_gap_with_large_offset():
+    # Regression test: when presolve moves large costs into mip.offset (e.g.
+    # +1e6 while c @ x is ~-1e6 so true objective is O(100)), run_linked must
+    # pass mip.offset so rel_gap is measured against the true objective, not
+    # |c @ x| alone.
+    base = hard_knapsack(seed=7, n=25, m=4)
+    best = jm.solve(base, engine="native", mip_rel_gap=0.0)["objective"]
+    shift = 1e6
+    # Shift by adding a fixed dummy variable at 1 with cost -shift and offset +shift
+    # so c @ x is ~-1e6 while c @ x + offset equals base's exact objective.
+    A = sp.hstack([base.A, sp.csc_matrix((base.A.shape[0], 1))], format="csc")
+    c = np.append(base.c, -shift)
+    lb = np.append(base.lower, 1.0)
+    ub = np.append(base.upper, 1.0)
+    integrality = np.append(base.integrality, False)
+    lp = jl.LP(c, A[:base.n_eq], base.b[:base.n_eq], A[base.n_eq:], base.b[base.n_eq:], lb, ub)
+    shifted = jm.MIP(lp, integrality, offset=shift)
+    res = jm.solve(
+        shifted,
+        device="cpu",
+        presolve=False,
+        tree="lean",
+        feed_highs=False,
+        feed_twin=True,
+        feed_twin_threads=2,
+        mip_rel_gap=1e-4,
+        max_seconds=30.0,
+        verbose=False,
+    )
+    assert res["status"] == "optimal"
+    assert res["objective"] == pytest.approx(best, rel=2e-4)
+    assert res["gap"] <= 1.1e-4
+
+
 def test_twin_feed_refuses_what_it_lacks():
     mip = hard_knapsack()
     with pytest.raises(ValueError, match="feed_twin_options lean_cuts"):

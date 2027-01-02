@@ -155,6 +155,28 @@ impl ConflictRows {
     }
 }
 
+/// A single bound deduction recorded by `PropEngine` for 1-UIP / cut-based
+/// conflict analysis.
+#[derive(Clone, Copy, Debug)]
+pub struct Deduction {
+    pub var: usize,
+    pub is_lower: bool,
+    pub row: usize,
+    pub row_is_upper: bool,
+}
+
+/// Snapshot of a propagation conflict (initial box before propagation plus the
+/// deduction trail and failing row).
+#[derive(Clone, Debug)]
+pub struct PropConflict {
+    pub lower: Vec<f64>,
+    pub upper: Vec<f64>,
+    pub trail: Vec<Deduction>,
+    pub conflict_row: usize,
+    pub conflict_is_upper: bool,
+    pub wipeout_var: Option<usize>,
+}
+
 /// Reusable lazy-activity incremental bound propagator over a `RowsView`.
 /// Only computes row activities for rows actually touched by changed variables
 /// (timestamp-guarded), avoiding full O(nnz) scans on sparse branchings.
@@ -175,6 +197,10 @@ pub struct PropEngine {
     /// closed the box), in order, with repeats.
     pub moved: Vec<usize>,
     pub acted: Vec<usize>,
+    /// Ordered reason trail of bound deductions from the last call.
+    pub trail: Vec<Deduction>,
+    /// `(row, row_is_upper, wipeout_var)` when the last call returned infeasible.
+    pub conflict_row: Option<(usize, bool, Option<usize>)>,
     /// Since the engine was made: the nonzeros visited, and the seconds in
     /// `propagate_changed`.
     pub work: usize,
@@ -196,6 +222,8 @@ impl PropEngine {
             ring: vec![0; m.max(1)],
             moved: Vec::new(),
             acted: Vec::new(),
+            trail: Vec::new(),
+            conflict_row: None,
             work: 0,
             seconds: 0.0,
         }
@@ -285,6 +313,8 @@ impl PropEngine {
     ) -> bool {
         self.moved.clear();
         self.acted.clear();
+        self.trail.clear();
+        self.conflict_row = None;
         let m = lp.m;
         if m == 0 || (changed.is_empty() && !all_rows) {
             for &j in changed {
@@ -354,9 +384,12 @@ impl PropEngine {
             let rl = if i < lp.n_eq { ru } else { -INF };
             if self.n_min_inf[i] == 0 && self.min_act[i] > ru + tol * (1.0 + ru.abs()) {
                 self.acted.push(i);
+                self.conflict_row = Some((i, true, None));
                 return true;
             }
             if self.n_max_inf[i] == 0 && self.max_act[i] < rl - tol * (1.0 + rl.abs()) {
+                self.acted.push(i);
+                self.conflict_row = Some((i, false, None));
                 return true;
             }
 
@@ -428,8 +461,12 @@ impl PropEngine {
                 }
                 self.acted.push(i);
                 self.moved.push(j);
+                let lo_moved = new_lo > lo;
+                let up_moved = new_up < up;
                 if new_lo > new_up {
                     if is_int[j] || new_lo > new_up + tol * (1.0 + new_up.abs()) {
+                        let cis_up = if lo_moved { a < 0.0 } else { a > 0.0 };
+                        self.conflict_row = Some((i, cis_up, Some(j)));
                         lower[j] = new_lo;
                         upper[j] = new_up;
                         return true;
@@ -437,6 +474,22 @@ impl PropEngine {
                     let mid = 0.5 * (new_lo + new_up);
                     new_lo = mid;
                     new_up = mid;
+                }
+                if lo_moved {
+                    self.trail.push(Deduction {
+                        var: j,
+                        is_lower: true,
+                        row: i,
+                        row_is_upper: a < 0.0,
+                    });
+                }
+                if up_moved {
+                    self.trail.push(Deduction {
+                        var: j,
+                        is_lower: false,
+                        row: i,
+                        row_is_upper: a > 0.0,
+                    });
                 }
 
                 // Update lower/upper and incrementally update any already-computed row activities.
@@ -613,6 +666,7 @@ pub struct PlungeOutput {
     pub farkas_proofs: Vec<(Vec<f64>, Vec<f64>, f64, Vec<f64>)>,
     pub obj_proofs: Vec<(Vec<f64>, Vec<f64>, f64, Vec<f64>)>,
     pub prop_nogoods: Vec<(Vec<f64>, Vec<f64>)>,
+    pub prop_conflicts: Vec<PropConflict>,
     pub conflict_boxes: Vec<(Vec<f64>, Vec<f64>)>,
     pub active_cuts: Vec<usize>,
     pub cut_points: Vec<(f64, Vec<f64>)>,
@@ -811,6 +865,7 @@ pub fn run_plunge(
         farkas_proofs: Vec::new(),
         obj_proofs: Vec::new(),
         prop_nogoods: Vec::new(),
+        prop_conflicts: Vec::new(),
         conflict_boxes: Vec::new(),
         active_cuts: Vec::new(),
         cut_points: Vec::new(),
@@ -931,8 +986,10 @@ pub fn run_plunge(
             out.leaves += 1;
             out.infeasible += 1;
             if cfg.do_conflicts {
-                if let Some((fc, fr)) = solver.last_farkas.take() {
-                    out.farkas_proofs.push((cur_lo.clone(), cur_up.clone(), fc, fr));
+                if !solver.has_local_cuts() {
+                    if let Some((fc, fr)) = solver.last_farkas.take() {
+                        out.farkas_proofs.push((cur_lo.clone(), cur_up.clone(), fc, fr));
+                    }
                 }
                 out.conflict_boxes.push((cur_lo, cur_up));
             }
@@ -1025,7 +1082,7 @@ pub fn run_plunge(
         if bound >= cfg.cutoff {
             out.leaves += 1;
             if cfg.do_conflicts {
-                if rigorous {
+                if rigorous && !solver.local_cut_active(&y_full) {
                     out.obj_proofs.push((cur_lo.clone(), cur_up.clone(), constant, r_buf.clone()));
                 }
                 out.conflict_boxes.push((cur_lo, cur_up));
@@ -1075,15 +1132,25 @@ pub fn run_plunge(
             break;
         }
 
-        // Cuts for this node alone: the violated ones of the pool and of its
-        // own tableau, then its LP again, while that moves the bound.
-        if cfg.node_cuts && cfg.cutoff.is_finite() {
-            let gap = cfg.cutoff - cur_bound.max(if cut_round > 0 { cut_start } else { bound });
+        // Cuts for this node alone: the violated ones of the pool, global GMI
+        // cuts, and (at shallow depths) local-bound GMI cuts valid in this
+        // subtree; then solve its LP again while that moves the bound.
+        if cfg.node_cuts {
+            let progress_scale = if cfg.cutoff.is_finite() {
+                (cfg.cutoff - cur_bound.max(if cut_round > 0 { cut_start } else { bound })).max(1e-9)
+            } else {
+                bound.abs().max(1.0)
+            };
+            let min_gain = if cfg.cutoff.is_finite() {
+                0.02 * progress_scale
+            } else {
+                1e-4 * progress_scale
+            };
             let go = if cut_round == 0 {
                 cut_start = bound;
                 cut_pace.due(cur_depth)
             } else {
-                cut_round < node_cuts::MAX_ROUNDS && bound - cur_bound > 0.02 * gap
+                cut_round < node_cuts::MAX_ROUNDS && bound - cur_bound > min_gain
             };
             let room = node_cuts::max_rows(m).saturating_sub(solver.cut_count());
             if go && room > 0 {
@@ -1103,7 +1170,36 @@ pub fn run_plunge(
                         act <= rhs + 1e-6 * (1.0 + rhs.abs())
                     });
                     if keeps {
-                        fresh.push(&idx, val, *rhs);
+                        fresh.push_marked(&idx, val, *rhs, false);
+                    }
+                }
+                // Local-bound GMI cuts at shallow nodes using exact local bounds
+                // on integer columns only (continuous columns stay at root bounds
+                // so propagation tolerances cannot be amplified by 1/f0).
+                if cur_depth > 0 && cur_depth <= 8 && cut_round == 0 {
+                    let tighter_int = (0..n).any(|j| {
+                        cfg.is_int[j]
+                            && (cur_lo[j] > cfg.root_lower[j] || cur_up[j] < cfg.root_upper[j])
+                    });
+                    if tighter_int {
+                        let local_lo: Vec<f64> = (0..n)
+                            .map(|j| if cfg.is_int[j] { cur_lo[j] } else { cfg.root_lower[j] })
+                            .collect();
+                        let local_up: Vec<f64> = (0..n)
+                            .map(|j| if cfg.is_int[j] { cur_up[j] } else { cfg.root_upper[j] })
+                            .collect();
+                        let local_gmi = solver.gomory_cuts(
+                            &local_lo,
+                            &local_up,
+                            cfg.is_int,
+                            cfg.gmi_max_cuts / 2 + 4,
+                            cfg.gmi_max_nnz,
+                            cfg.gmi_min_eff,
+                        );
+                        for (idx, val, rhs, _) in &local_gmi {
+                            let idx: Vec<usize> = idx.iter().map(|&j| j as usize).collect();
+                            fresh.push_marked(&idx, val, *rhs, true);
+                        }
                     }
                 }
                 let new = node_cuts::select(cfg.cut_pool, &fresh, &x, room);
@@ -1124,7 +1220,12 @@ pub fn run_plunge(
                 }
             }
             if cut_round > 0 {
-                cut_pace.record(bound - cut_start >= 0.05 * (cfg.cutoff - cut_start));
+                let helped = if cfg.cutoff.is_finite() {
+                    bound - cut_start >= 0.05 * (cfg.cutoff - cut_start)
+                } else {
+                    bound - cut_start >= 1e-3 * cut_start.abs().max(1.0)
+                };
+                cut_pace.record(helped);
                 cut_round = 0;
             }
         }
@@ -1164,7 +1265,7 @@ pub fn run_plunge(
                 out.prop_infeasible += 1;
                 out.infeasible += 1;
                 if cfg.do_conflicts {
-                    if rigorous {
+                    if rigorous && !solver.local_cut_active(&y_full) {
                         out.obj_proofs.push((cur_lo.clone(), cur_up.clone(), constant, r_buf.clone()));
                     }
                     out.conflict_boxes.push((cur_lo, cur_up));
@@ -1234,6 +1335,10 @@ pub fn run_plunge(
         let mut gains_down = Vec::with_capacity(nf);
         let mut gains_up = Vec::with_capacity(nf);
         let mut unreliable: Vec<(f64, usize)> = Vec::new();
+        let max_conf = frac_vars
+            .iter()
+            .map(|&j| cfg.conflict_score[j])
+            .fold(0.0_f64, f64::max);
         for &j in &frac_vars {
             let f = x[j] - x[j].floor();
             let pd = if pc_cnt_d[j] > 0.0 { pc_sum_d[j] / pc_cnt_d[j] } else { mean_d };
@@ -1244,7 +1349,11 @@ pub fn run_plunge(
             gains_up.push(gu);
             if pc_cnt_d[j].min(pc_cnt_u[j]) < reliable as f64 {
                 let prod = gd.max(1e-6) * gu.max(1e-6);
-                unreliable.push((prod, j));
+                let conf_boost = if max_conf > 0.0 { cfg.conflict_score[j] / max_conf } else { 0.0 };
+                let cut_boost = cfg.branch_cutoffs_down[j] / cfg.branch_children_down[j].max(1.0)
+                    + cfg.branch_cutoffs_up[j] / cfg.branch_children_up[j].max(1.0);
+                let rank_score = prod * (1.0 + 0.15 * conf_boost + 0.15 * cut_boost);
+                unreliable.push((rank_score, j));
             }
         }
 
@@ -1277,7 +1386,7 @@ pub fn run_plunge(
                 None
             };
 
-            if let Ok((sides, sb_pivots)) = tree::strong_branch(
+            if let Ok((sides, sb_pivots)) = tree::strong_branch_with_prop(
                 solver,
                 None,
                 &cur_lo,
@@ -1293,6 +1402,7 @@ pub fn run_plunge(
                 false, // lazy bounds: only evaluate exact_side_bound on cutoff or winning var!
                 cfg.roundoff,
                 cfg.rc_tol,
+                cfg.do_propagate.then_some((&mut *prop, cfg.prop_tol)),
             ) {
                 out.strong_lps += sides.len();
                 out.strong_seconds += sb_t0.elapsed().as_secs_f64();
@@ -1304,7 +1414,7 @@ pub fn run_plunge(
                         None => continue,
                     };
                     if s.status == "infeasible" {
-                        if cfg.do_conflicts {
+                        if cfg.do_conflicts && !solver.has_local_cuts() {
                             if let Some((fc, fr)) = s.farkas {
                                 let (mut slo, mut sup) = (cur_lo.clone(), cur_up.clone());
                                 if s.is_down {
@@ -1329,11 +1439,23 @@ pub fn run_plunge(
                     let sx = s.x.unwrap();
                     let sy_eq = s.y_eq.unwrap();
                     let sy_ineq = s.y_ineq.unwrap();
-                    let mut obj_est = 0.0_f64;
-                    for j in 0..n {
-                        obj_est += solver.lp.c[j] * sx[j];
-                    }
-                    if s.status == "optimal" {
+                    let obj_est = if s.status == "optimal" {
+                        let mut acc = 0.0_f64;
+                        for j in 0..n {
+                            acc += solver.lp.c[j] * sx[j];
+                        }
+                        acc
+                    } else if s.obj.is_finite() {
+                        s.obj
+                    } else {
+                        value
+                    };
+                    // Record pseudocost observations from optimal solves AND
+                    // valid dual lower-bound gains from partial (iter-limited) solves.
+                    let use_obs = s.status == "optimal"
+                        || (obj_est > value + 1e-9)
+                        || (if s.is_down { pc_cnt_d[s.var] } else { pc_cnt_u[s.var] }) == 0.0;
+                    if use_obs {
                         let dist = if s.is_down {
                             x[s.var] - x[s.var].floor()
                         } else {
@@ -1375,25 +1497,27 @@ pub fn run_plunge(
                         if erig && eb >= cfg.cutoff && cfg.do_conflicts {
                             y_full[..n_eq].copy_from_slice(&sy_eq);
                             y_full[n_eq..].copy_from_slice(&sy_ineq);
-                            let (mut slo, mut sup) = (cur_lo.clone(), cur_up.clone());
-                            if s.is_down {
-                                sup[s.var] = x[s.var].floor();
-                            } else {
-                                slo[s.var] = x[s.var].ceil();
+                            if !solver.local_cut_active(&y_full) {
+                                let (mut slo, mut sup) = (cur_lo.clone(), cur_up.clone());
+                                if s.is_down {
+                                    sup[s.var] = x[s.var].floor();
+                                } else {
+                                    slo[s.var] = x[s.var].ceil();
+                                }
+                                let (sc, _, _) = solver.lp.exact_bound_and_rc_fix(
+                                    &y_full,
+                                    &mut slo,
+                                    &mut sup,
+                                    cfg.is_int,
+                                    cfg.roundoff,
+                                    cfg.rc_tol,
+                                    INF, // don't rc-fix, just get constant & r
+                                    &mut r_buf,
+                                    &mut rc_moved,
+                                );
+                                out.obj_proofs.push((slo.clone(), sup.clone(), sc, r_buf.clone()));
+                                out.conflict_boxes.push((slo, sup));
                             }
-                            let (sc, _, _) = solver.lp.exact_bound_and_rc_fix(
-                                &y_full,
-                                &mut slo,
-                                &mut sup,
-                                cfg.is_int,
-                                cfg.roundoff,
-                                cfg.rc_tol,
-                                INF, // don't rc-fix, just get constant & r
-                                &mut r_buf,
-                                &mut rc_moved,
-                            );
-                            out.obj_proofs.push((slo.clone(), sup.clone(), sc, r_buf.clone()));
-                            out.conflict_boxes.push((slo, sup));
                         }
                     }
 
@@ -1636,7 +1760,23 @@ pub fn run_plunge(
                     out.leaves += 1;
                     cut_counts[side_i] += 1;
                     if cfg.do_conflicts {
-                        out.prop_nogoods.push((lo0.clone(), up0.clone()));
+                        let base_m = solver.base_m();
+                        let global_trail = prop.conflict_row.and_then(|(crow, cis_up, wvar)| {
+                            let ok = crow < base_m && prop.trail.iter().all(|d| d.row < base_m);
+                            ok.then(|| PropConflict {
+                                lower: lo0.clone(),
+                                upper: up0.clone(),
+                                trail: prop.trail.clone(),
+                                conflict_row: crow,
+                                conflict_is_upper: cis_up,
+                                wipeout_var: wvar,
+                            })
+                        });
+                        if let Some(pc) = global_trail {
+                            out.prop_conflicts.push(pc);
+                        } else {
+                            out.prop_nogoods.push((lo0.clone(), up0.clone()));
+                        }
                         out.conflict_boxes.push((lo0, up0));
                     }
                     // The box may have lost solutions at the cutoff or above

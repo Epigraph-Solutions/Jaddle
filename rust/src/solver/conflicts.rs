@@ -1,11 +1,12 @@
 //! What closed regions teach the rest of the tree: rows that every point
 //! better than the cutoff keeps, as `jaddle_mip.ConflictPool` has them.
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::simplex::matrix::TreeLp;
-use crate::simplex::plunge::{ConflictRows, PropEngine};
+use crate::simplex::plunge::{ConflictRows, PropConflict, PropEngine};
 
 const MAX_ROWS: usize = 2000;
 const TOL: f64 = 1e-6;
@@ -95,6 +96,337 @@ pub fn proof(
     let here: f64 = idx.iter().map(|&j| least(j as usize, at.lower, at.upper)).sum();
     (here.is_finite() && here > side + TOL * (1.0 + side.abs()))
         .then_some(Row { idx, coef, offset, objective: cutoff.is_some() })
+}
+
+/// Maximum resolution steps in cut-based propagation conflict analysis.
+const MAX_RESOLVE_STEPS: usize = 16;
+
+/// Strengthens a globally valid non-objective conflict row (`coef · x <= offset`)
+/// via binary coefficient tightening over the root box `[root_lower, root_upper]`.
+pub fn strengthen_farkas(
+    row: &mut Row,
+    is_int: &[bool],
+    root_lower: &[f64],
+    root_upper: &[f64],
+) {
+    if row.objective || row.idx.is_empty() {
+        return;
+    }
+    let mut max_act = 0.0_f64;
+    for (&j, &a) in row.idx.iter().zip(&row.coef) {
+        let j = j as usize;
+        let hi = if a > 0.0 { a * root_upper[j] } else { a * root_lower[j] };
+        if !hi.is_finite() {
+            return;
+        }
+        max_act += hi;
+    }
+    let excess = (max_act - row.offset) * (1.0 + 1e-9) + 1e-9;
+    if !excess.is_finite() || excess <= 1e-6 * (1.0 + row.offset.abs()) {
+        return;
+    }
+    for k in 0..row.idx.len() {
+        let j = row.idx[k] as usize;
+        if !(is_int[j] && root_lower[j] == 0.0 && root_upper[j] == 1.0) {
+            continue;
+        }
+        let a = row.coef[k];
+        if a > excess + 1e-9 * a.abs() {
+            let delta = a - excess;
+            row.coef[k] = excess;
+            row.offset -= delta;
+        } else if -a > excess + 1e-9 * a.abs() {
+            row.coef[k] = -excess;
+        }
+    }
+}
+
+/// Helper: build a binary no-good row from `(var, fixed_to_one)` pairs and
+/// verify in one propagation pass that fixing them on the root box is empty.
+fn verify_clause(
+    prop: &mut PropEngine,
+    lp: &TreeLp,
+    is_int: &[bool],
+    at: &Within,
+    lits: &[(usize, bool)],
+    tol: f64,
+) -> Option<Row> {
+    if lits.is_empty() || lits.len() > MAX_FIXINGS {
+        return None;
+    }
+    let (mut lower, mut upper) = (at.root_lower.to_vec(), at.root_upper.to_vec());
+    let mut changed = Vec::with_capacity(lits.len());
+    for &(j, val_one) in lits {
+        if !(is_int[j] && at.root_lower[j] == 0.0 && at.root_upper[j] == 1.0) {
+            return None;
+        }
+        let v = if val_one { 1.0 } else { 0.0 };
+        (lower[j], upper[j]) = (v, v);
+        changed.push(j);
+    }
+    if !prop.propagate_changed(lp, is_int, &mut lower, &mut upper, &changed, tol) {
+        return None;
+    }
+    let mut pairs: Vec<(usize, bool)> = lits.to_vec();
+    pairs.sort_unstable_by_key(|&(j, _)| j);
+    pairs.dedup_by_key(|p| p.0);
+    let ones = pairs.iter().filter(|&&(_, one)| one).count();
+    Some(Row {
+        idx: pairs.iter().map(|&(j, _)| j as u32).collect(),
+        coef: pairs.iter().map(|&(_, one)| if one { 1.0 } else { -1.0 }).collect(),
+        offset: ones as f64 - 1.0,
+        objective: false,
+    })
+}
+
+/// Cut-based linear resolution on a propagation conflict: starts from the
+/// failing row `conflict_row` and resolves against reason rows in reverse
+/// trail order until the combined globally-valid row closes `at` directly.
+fn resolve_cut(
+    lp: &TreeLp,
+    is_int: &[bool],
+    conflict: &PropConflict,
+    at: &Within,
+    tol: f64,
+    max_nnz: usize,
+) -> Option<Row> {
+    let crow = conflict.conflict_row;
+    if crow >= lp.m {
+        return None;
+    }
+    let mut w: BTreeMap<usize, f64> = BTreeMap::new();
+    let sgn0 = if conflict.conflict_is_upper { 1.0 } else { -1.0 };
+    for k in lp.csr_ptr[crow]..lp.csr_ptr[crow + 1] {
+        let a = sgn0 * lp.csr_val[k];
+        if a != 0.0 {
+            w.insert(lp.csr_idx[k] as usize, a);
+        }
+    }
+    let mut rhs = sgn0 * lp.b[crow];
+    if !rhs.is_finite() {
+        return None;
+    }
+
+    let min_act = |w: &BTreeMap<usize, f64>, lo: &[f64], up: &[f64]| -> f64 {
+        let mut s = 0.0;
+        for (&j, &a) in w {
+            let t = if a > 0.0 { a * lo[j] } else { a * up[j] };
+            if !t.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            s += t;
+        }
+        s
+    };
+
+    let mut steps = 0usize;
+    let mut size_accum = rhs.abs();
+    for d in conflict.trail.iter().rev() {
+        if min_act(&w, at.lower, at.upper) > rhs + tol * (1.0 + rhs.abs()) {
+            break;
+        }
+        if steps >= MAX_RESOLVE_STEPS || d.row >= lp.m {
+            break;
+        }
+        let Some(&wv) = w.get(&d.var) else { continue };
+        let needed = (wv > 0.0 && d.is_lower) || (wv < 0.0 && !d.is_lower);
+        if !needed {
+            continue;
+        }
+        let rsgn = if d.row_is_upper { 1.0 } else { -1.0 };
+        let mut rv = 0.0;
+        for k in lp.csr_ptr[d.row]..lp.csr_ptr[d.row + 1] {
+            if lp.csr_idx[k] as usize == d.var {
+                rv = rsgn * lp.csr_val[k];
+                break;
+            }
+        }
+        if wv * rv >= 0.0 || rv.abs() < 1e-12 {
+            continue;
+        }
+        let lam = -wv / rv;
+        if !lam.is_finite() || !(1e-4..=1e4).contains(&lam) {
+            continue;
+        }
+        let row_len = lp.csr_ptr[d.row + 1] - lp.csr_ptr[d.row];
+        if w.len() + row_len > 3 * max_nnz + 32 {
+            break;
+        }
+        let drhs = rsgn * lp.b[d.row];
+        if !drhs.is_finite() {
+            continue;
+        }
+        rhs += lam * drhs;
+        size_accum += (lam * drhs).abs();
+        for k in lp.csr_ptr[d.row]..lp.csr_ptr[d.row + 1] {
+            let j = lp.csr_idx[k] as usize;
+            let add = lam * rsgn * lp.csr_val[k];
+            let entry = w.entry(j).or_insert(0.0);
+            let mag = entry.abs().max(add.abs());
+            *entry += add;
+            size_accum += add.abs();
+            if entry.abs() <= 1e-12 * mag {
+                w.remove(&j);
+            }
+        }
+        w.remove(&d.var);
+        steps += 1;
+    }
+
+    if w.is_empty() || w.len() > 2 * max_nnz + 32 {
+        return None;
+    }
+    let rhs_safe = rhs + 1e-9 * (1.0 + rhs.abs() + size_accum);
+    if min_act(&w, at.lower, at.upper) <= rhs_safe + tol * (1.0 + rhs_safe.abs()) {
+        return None;
+    }
+    let (mut max_a, mut min_a) = (0.0_f64, f64::INFINITY);
+    for &a in w.values() {
+        let av = a.abs();
+        if av > max_a {
+            max_a = av;
+        }
+        if av < min_a {
+            min_a = av;
+        }
+    }
+    if max_a == 0.0 || max_a / min_a > 1e6 {
+        return None;
+    }
+    let mut r = vec![0.0_f64; lp.n];
+    for (&j, &a) in &w {
+        r[j] = a;
+    }
+    let mut row = proof(-rhs_safe, &r, at, None, max_nnz)?;
+    strengthen_farkas(&mut row, is_int, at.root_lower, at.root_upper);
+    Some(row)
+}
+
+/// Reason-trail 1-UIP + cut-based conflict analysis for a propagation failure.
+/// Returns up to two globally valid conflict rows (a linear resolved cut and/or
+/// a minimal 1-UIP binary clause), falling back to `nogood` if needed.
+pub fn analyze_prop_conflict(
+    prop: &mut PropEngine,
+    lp: &TreeLp,
+    is_int: &[bool],
+    conflict: &PropConflict,
+    at: &Within,
+    tol: f64,
+    max_nnz: usize,
+) -> Vec<Row> {
+    let mut out = Vec::new();
+    // 1. Cut-based linear resolution (works for general integers & continuous too).
+    if let Some(cut) = resolve_cut(lp, is_int, conflict, at, tol, max_nnz) {
+        out.push(cut);
+    }
+
+    // 2. Reason-trail 1-UIP binary clause extraction.
+    let is_bin = |j: usize| is_int[j] && at.root_lower[j] == 0.0 && at.root_upper[j] == 1.0;
+    let mut deduced_pos: BTreeMap<(usize, bool), usize> = BTreeMap::new();
+    for (k, d) in conflict.trail.iter().enumerate() {
+        deduced_pos.entry((d.var, d.is_lower)).or_insert(k);
+    }
+    let row_reasons = |r: usize, is_upper: bool, skip: Option<usize>| -> Vec<(usize, bool)> {
+        let sgn = if is_upper { 1.0 } else { -1.0 };
+        let mut out = Vec::new();
+        for q in lp.csr_ptr[r]..lp.csr_ptr[r + 1] {
+            let j = lp.csr_idx[q] as usize;
+            if Some(j) == skip {
+                continue;
+            }
+            let a = sgn * lp.csr_val[q];
+            if a == 0.0 {
+                continue;
+            }
+            let need_lower = a > 0.0;
+            let tightened = if need_lower {
+                at.lower[j] > at.root_lower[j] || deduced_pos.contains_key(&(j, true))
+            } else {
+                at.upper[j] < at.root_upper[j] || deduced_pos.contains_key(&(j, false))
+            };
+            if tightened {
+                out.push((j, need_lower));
+            }
+        }
+        out
+    };
+
+    if conflict.conflict_row < lp.m {
+        let mut clause: HashSet<(usize, bool)> = HashSet::new();
+        for lit in row_reasons(conflict.conflict_row, conflict.conflict_is_upper, conflict.wipeout_var) {
+            clause.insert(lit);
+        }
+        if let Some(wv) = conflict.wipeout_var {
+            // The opposite bound on `wv` was already active before `conflict_row` fired.
+            let prev_is_lower = {
+                // Find sign of `wv` in `conflict_row`: if `conflict_row` pushed upper, prev was lower.
+                let sgn = if conflict.conflict_is_upper { 1.0 } else { -1.0 };
+                let mut aw = 0.0;
+                for q in lp.csr_ptr[conflict.conflict_row]..lp.csr_ptr[conflict.conflict_row + 1] {
+                    if lp.csr_idx[q] as usize == wv {
+                        aw = sgn * lp.csr_val[q];
+                        break;
+                    }
+                }
+                aw > 0.0
+            };
+            clause.insert((wv, prev_is_lower));
+        }
+
+        let mut uip_saved = false;
+        let to_bin_lits = |c: &HashSet<(usize, bool)>| -> Option<Vec<(usize, bool)>> {
+            if c.is_empty() || c.len() > MAX_FIXINGS {
+                return None;
+            }
+            let mut lits = Vec::with_capacity(c.len());
+            for &(j, is_lower) in c {
+                if !is_bin(j) {
+                    return None;
+                }
+                // For a binary in [0, 1], a tightened lower bound means x_j = 1,
+                // and a tightened upper bound means x_j = 0.
+                lits.push((j, is_lower));
+            }
+            Some(lits)
+        };
+
+        for (k, d) in conflict.trail.iter().enumerate().rev() {
+            let deduced_in_clause =
+                clause.iter().filter(|lit| deduced_pos.contains_key(lit)).count();
+            if deduced_in_clause == 1 && !uip_saved {
+                if let Some(lits) = to_bin_lits(&clause) {
+                    if let Some(row) = verify_clause(prop, lp, is_int, at, &lits, tol) {
+                        out.push(row);
+                        uip_saved = true;
+                    }
+                }
+            }
+            let key = (d.var, d.is_lower);
+            if clause.contains(&key) && deduced_pos.get(&key) == Some(&k) && d.row < lp.m {
+                clause.remove(&key);
+                for lit in row_reasons(d.row, d.row_is_upper, Some(d.var)) {
+                    clause.insert(lit);
+                }
+                if clause.len() > 2 * MAX_FIXINGS {
+                    break;
+                }
+            }
+        }
+        if !uip_saved {
+            if let Some(lits) = to_bin_lits(&clause) {
+                if let Some(row) = verify_clause(prop, lp, is_int, at, &lits, tol) {
+                    out.push(row);
+                }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        if let Some(row) = nogood(prop, lp, is_int, at, tol) {
+            out.push(row);
+        }
+    }
+    out
 }
 
 /// The binary fixings of a box that propagation closed, cut down to a set
@@ -322,5 +654,68 @@ mod tests {
         pool.mark_used([0].into_iter());
         pool.add(row);
         assert_eq!((pool.rows.len(), pool.rows[0].id, pool.rows[1].id), (MAX_ROWS, 0, 2));
+    }
+
+    #[test]
+    fn cut_resolution_and_uip_analyze_a_chain() {
+        // Row 0: x0 - x1 <= 0  (x0 = 1 => x1 = 1)
+        // Row 1: x1 + x2 <= 1  (x1 = 1, x2 = 1 => infeasible)
+        // With x3 fixed irrelevantly, fixing x0 = 1, x2 = 1 propagates to infeasible.
+        let lp = TreeLp::from_csc(
+            2,
+            4,
+            0,
+            vec![0.0; 4],
+            vec![0.0, 1.0],
+            &[0, 1, 3, 4, 4],
+            &[0, 0, 1, 1],
+            &[1.0, -1.0, 1.0, 1.0],
+        );
+        let is_int = [true; 4];
+        let root_lo = [0.0; 4];
+        let root_up = [1.0; 4];
+        let lo0 = [1.0, 0.0, 1.0, 1.0];
+        let up0 = [1.0, 1.0, 1.0, 1.0];
+        let (mut lo, mut up) = (lo0, up0);
+        let mut prop = PropEngine::new(2);
+        assert!(prop.propagate_changed(&lp, &is_int, &mut lo, &mut up, &[0, 2], 1e-6));
+        let (crow, cis_up, wvar) = prop.conflict_row.expect("conflict row recorded");
+        let pc = PropConflict {
+            lower: lo0.to_vec(),
+            upper: up0.to_vec(),
+            trail: prop.trail.clone(),
+            conflict_row: crow,
+            conflict_is_upper: cis_up,
+            wipeout_var: wvar,
+        };
+        let at = Within { lower: &lo0, upper: &up0, root_lower: &root_lo, root_upper: &root_up };
+        let rows = analyze_prop_conflict(&mut PropEngine::new(2), &lp, &is_int, &pc, &at, 1e-6, 10);
+        assert!(!rows.is_empty());
+        // Every learned row must be valid for all feasible points (x0<=x1, x1+x2<=1)
+        // and violated by the closed box (x0=1, x2=1).
+        for row in &rows {
+            for x0 in 0..=1 {
+                for x1 in 0..=1 {
+                    for x2 in 0..=1 {
+                        for x3 in 0..=1 {
+                            if x0 <= x1 && x1 + x2 <= 1 {
+                                let x = [x0 as f64, x1 as f64, x2 as f64, x3 as f64];
+                                let lhs: f64 =
+                                    row.idx.iter().zip(&row.coef).map(|(&j, &c)| c * x[j as usize]).sum();
+                                assert!(lhs <= row.offset + 1e-6, "invalid conflict row: {row:?} at {x:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strengthen_farkas_tightens_big_binary_coef() {
+        // 5 x0 + x1 <= 2 over x0, x1 in [0, 1] -> max_act = 6, excess = 4 -> 4 x0 + x1 <= 1.
+        let mut row = Row { idx: vec![0, 1], coef: vec![5.0, 1.0], offset: 2.0, objective: false };
+        strengthen_farkas(&mut row, &[true, true], &[0.0, 0.0], &[1.0, 1.0]);
+        assert!((row.coef[0] - 4.0).abs() < 1e-7 && (row.offset - 1.0).abs() < 1e-7);
     }
 }

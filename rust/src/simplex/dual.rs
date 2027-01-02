@@ -501,6 +501,21 @@ impl SimplexSolver {
         self.cuts.as_ref().map_or(0, |c| c.len())
     }
 
+    pub fn has_local_cuts(&self) -> bool {
+        self.cuts.as_ref().is_some_and(|c| c.has_local())
+    }
+
+    pub fn local_cut_active(&self, y_full: &[f64]) -> bool {
+        let Some(cuts) = &self.cuts else { return false };
+        if !cuts.has_local() {
+            return false;
+        }
+        let base_m = self.base_m();
+        (0..cuts.len()).any(|k| {
+            cuts.is_local(k) && y_full.get(base_m + k).is_some_and(|&y| y.abs() > 1e-12)
+        })
+    }
+
     /// Make the LP the shared one plus `cuts`. Returns whether it changed (it
     /// then has no basis).
     pub fn set_cuts(&mut self, cuts: Option<Arc<CutRows>>) -> bool {
@@ -3270,6 +3285,22 @@ impl SimplexSolver {
         let mut out = Vec::with_capacity(max_cuts.min(cands.len()));
         let mut tried = 0usize;
         let max_try = (max_cuts * 3).max(64);
+        // Identify inequality rows whose slack `s_i = b_i - a_i · x` is
+        // guaranteed integral for every integer-feasible point: integer GMI
+        // coefficients on those slacks are strictly stronger than continuous.
+        let base_m = self.base_m();
+        let is_exact_int = |v: f64| v.abs() < 1e12 && v == v.round();
+        let int_slack: Vec<bool> = (0..m)
+            .map(|i| {
+                if i < n_eq || i >= base_m || !is_exact_int(self.lp.b[i]) {
+                    return false;
+                }
+                (self.lp.csr_ptr[i]..self.lp.csr_ptr[i + 1]).all(|t| {
+                    let j = self.lp.csr_idx[t] as usize;
+                    is_int[j] && is_exact_int(self.lp.csr_val[t])
+                })
+            })
+            .collect();
 
         for &(_, p, k) in &cands {
             if out.len() >= max_cuts || tried >= max_try {
@@ -3382,130 +3413,156 @@ impl SimplexSolver {
                 continue;
             }
 
-            let f0 = tilde_b - tilde_b.floor();
-            if !(0.01..=0.99).contains(&f0) {
+            let f0_base = tilde_b - tilde_b.floor();
+            if !(0.01..=0.99).contains(&f0_base) {
                 continue;
             }
-            let inv_f0 = 1.0 / f0;
-            let inv_1mf0 = 1.0 / (1.0 - f0);
+            // Try multiplier 1.0, and when `f0` is far from 0.5 also try 2.0
+            // (a rank-1 split cut that doubles `f0` mod 1 and can sharpen
+            // continuous coefficients by up to 2x).
+            let mults: &[f64] = if (0.35..=0.65).contains(&f0_base) { &[1.0] } else { &[1.0, 2.0] };
+            let mut best_row_cut: Option<(Vec<i64>, Vec<f64>, f64, f64)> = None;
 
-            // 6. Compute GMI coefficients and map back to x-space: cut_coef · x <= cut_rhs.
-            cut_coef.clear();
-            let mut cut_rhs = -1.0_f64;
-            for &(j, a_tilde, bound, sign, t_is_int) in &shifted {
-                let pi_j = if t_is_int {
-                    let fj = a_tilde - a_tilde.floor();
-                    if fj <= f0 {
-                        fj * inv_f0
+            for &mult in mults {
+                let tb = mult * tilde_b;
+                let f0 = tb - tb.floor();
+                if !(0.01..=0.99).contains(&f0) {
+                    continue;
+                }
+                let inv_f0 = 1.0 / f0;
+                let inv_1mf0 = 1.0 / (1.0 - f0);
+
+                // 6. Compute GMI coefficients and map back to x-space: cut_coef · x <= cut_rhs.
+                cut_coef.clear();
+                let mut cut_rhs = -1.0_f64;
+                for &(j, a_tilde, bound, sign, t_is_int) in &shifted {
+                    let at = mult * a_tilde;
+                    let pi_j = if t_is_int {
+                        let fj = at - at.floor();
+                        if fj <= f0 {
+                            fj * inv_f0
+                        } else {
+                            (1.0 - fj) * inv_1mf0
+                        }
+                    } else if at >= 0.0 {
+                        at * inv_f0
                     } else {
-                        (1.0 - fj) * inv_1mf0
-                    }
-                } else if a_tilde >= 0.0 {
-                    a_tilde * inv_f0
-                } else {
-                    -a_tilde * inv_1mf0
-                };
-                if pi_j > 0.0 {
-                    cut_coef.add(j, -sign * pi_j);
-                    cut_rhs -= sign * pi_j * bound;
-                }
-            }
-            for &i in &u_vec.indices {
-                // Equality slacks (i < n_eq) are fixed at 0 globally and drop out.
-                if i < n_eq {
-                    continue;
-                }
-                let ui = u_vec.values[i];
-                let pi_s = if ui >= 0.0 {
-                    ui * inv_f0
-                } else {
-                    -ui * inv_1mf0
-                };
-                if pi_s > 0.0 {
-                    cut_rhs += pi_s * self.lp.b[i];
-                    for t in self.lp.csr_ptr[i]..self.lp.csr_ptr[i + 1] {
-                        cut_coef.add(self.lp.csr_idx[t] as usize, pi_s * self.lp.csr_val[t]);
+                        -at * inv_1mf0
+                    };
+                    if pi_j > 0.0 {
+                        cut_coef.add(j, -sign * pi_j);
+                        cut_rhs -= sign * pi_j * bound;
                     }
                 }
-            }
-
-            // 7. Numerical hygiene: drop tiny coefficients with safe root-bound
-            // relaxation, check sparsity, dynamism, and efficacy at x.
-            let mut max_abs = 0.0_f64;
-            for &j in &cut_coef.indices {
-                let av = cut_coef.values[j].abs();
-                if av > max_abs {
-                    max_abs = av;
-                }
-            }
-            if !max_abs.is_finite() || max_abs <= 1e-12 || !cut_rhs.is_finite() {
-                continue;
-            }
-            let tiny = (1e-6 * max_abs).max(1e-12);
-            let mut idx_vec: Vec<i64> = Vec::with_capacity(cut_coef.indices.len());
-            let mut val_vec: Vec<f64> = Vec::with_capacity(cut_coef.indices.len());
-            let mut min_abs = INF;
-            let mut ok = true;
-            for &j in &cut_coef.indices {
-                let cj = cut_coef.values[j];
-                if cj.abs() <= tiny {
-                    if cj > 0.0 {
-                        if root_lower[j].is_finite() {
-                            cut_rhs -= cj * root_lower[j];
+                for &i in &u_vec.indices {
+                    // Equality slacks (i < n_eq) are fixed at 0 globally and drop out.
+                    if i < n_eq {
+                        continue;
+                    }
+                    let ui = mult * u_vec.values[i];
+                    let pi_s = if int_slack[i] {
+                        let fs = ui - ui.floor();
+                        if fs <= f0 {
+                            fs * inv_f0
                         } else {
-                            ok = false;
-                            break;
+                            (1.0 - fs) * inv_1mf0
                         }
-                    } else if cj < 0.0 {
-                        if root_upper[j].is_finite() {
-                            cut_rhs -= cj * root_upper[j];
-                        } else {
-                            ok = false;
-                            break;
+                    } else if ui >= 0.0 {
+                        ui * inv_f0
+                    } else {
+                        -ui * inv_1mf0
+                    };
+                    if pi_s > 0.0 {
+                        cut_rhs += pi_s * self.lp.b[i];
+                        for t in self.lp.csr_ptr[i]..self.lp.csr_ptr[i + 1] {
+                            cut_coef.add(self.lp.csr_idx[t] as usize, pi_s * self.lp.csr_val[t]);
                         }
                     }
+                }
+
+                // 7. Numerical hygiene: drop tiny coefficients with safe bound
+                // relaxation, check sparsity, dynamism, and efficacy at x.
+                let mut max_abs = 0.0_f64;
+                for &j in &cut_coef.indices {
+                    let av = cut_coef.values[j].abs();
+                    if av > max_abs {
+                        max_abs = av;
+                    }
+                }
+                if !max_abs.is_finite() || max_abs <= 1e-12 || !cut_rhs.is_finite() {
                     continue;
                 }
-                if cj.abs() < min_abs {
-                    min_abs = cj.abs();
+                let tiny = (1e-6 * max_abs).max(1e-12);
+                let mut idx_vec: Vec<i64> = Vec::with_capacity(cut_coef.indices.len());
+                let mut val_vec: Vec<f64> = Vec::with_capacity(cut_coef.indices.len());
+                let mut min_abs = INF;
+                let mut ok = true;
+                for &j in &cut_coef.indices {
+                    let cj = cut_coef.values[j];
+                    if cj.abs() <= tiny {
+                        if cj > 0.0 {
+                            if root_lower[j].is_finite() {
+                                cut_rhs -= cj * root_lower[j];
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else if cj < 0.0 {
+                            if root_upper[j].is_finite() {
+                                cut_rhs -= cj * root_upper[j];
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if cj.abs() < min_abs {
+                        min_abs = cj.abs();
+                    }
+                    idx_vec.push(j as i64);
+                    val_vec.push(cj);
                 }
-                idx_vec.push(j as i64);
-                val_vec.push(cj);
-            }
-            if !ok || idx_vec.is_empty() || idx_vec.len() > max_nnz {
-                continue;
-            }
-            if max_abs / min_abs > 1e6 {
-                continue;
-            }
-            // Tiny safety margin on RHS against floating-point roundoff.
-            cut_rhs += 1e-9 * (1.0 + cut_rhs.abs());
+                if !ok || idx_vec.is_empty() || idx_vec.len() > max_nnz {
+                    continue;
+                }
+                if max_abs / min_abs > 1e6 {
+                    continue;
+                }
+                // Tiny safety margin on RHS against floating-point roundoff.
+                cut_rhs += 1e-9 * (1.0 + cut_rhs.abs());
 
-            let mut lhs = 0.0_f64;
-            let mut norm2 = 0.0_f64;
-            for t in 0..idx_vec.len() {
-                let c = val_vec[t];
-                lhs += c * x[idx_vec[t] as usize];
-                norm2 += c * c;
+                let mut lhs = 0.0_f64;
+                let mut norm2 = 0.0_f64;
+                for t in 0..idx_vec.len() {
+                    let c = val_vec[t];
+                    lhs += c * x[idx_vec[t] as usize];
+                    norm2 += c * c;
+                }
+                let norm = norm2.sqrt();
+                if norm <= 0.0 || !norm.is_finite() {
+                    continue;
+                }
+                let eff = (lhs - cut_rhs) / norm;
+                if !eff.is_finite() || eff < min_efficacy {
+                    continue;
+                }
+                if best_row_cut.as_ref().is_none_or(|b| eff > b.3) {
+                    let inv_norm = 1.0 / norm;
+                    for v in &mut val_vec {
+                        *v *= inv_norm;
+                    }
+                    best_row_cut = Some((idx_vec, val_vec, cut_rhs * inv_norm, eff));
+                }
             }
-            let norm = norm2.sqrt();
-            if norm <= 0.0 || !norm.is_finite() {
+            let Some((idx_vec, val_vec, cut_rhs_norm, eff)) = best_row_cut else {
                 continue;
-            }
-            let eff = (lhs - cut_rhs) / norm;
-            if !eff.is_finite() || eff < min_efficacy {
-                continue;
-            }
-
-            // Sort indices canonically and normalize to unit L2 norm.
-            let inv_norm = 1.0 / norm;
-            let mut pairs: Vec<(i64, f64)> = idx_vec
-                .into_iter()
-                .zip(val_vec.into_iter().map(|v| v * inv_norm))
-                .collect();
+            };
+            // Sort indices canonically (already normalized to unit L2 norm).
+            let mut pairs: Vec<(i64, f64)> = idx_vec.into_iter().zip(val_vec).collect();
             pairs.sort_unstable_by_key(|&(j, _)| j);
             let (s_idx, s_val): (Vec<i64>, Vec<f64>) = pairs.into_iter().unzip();
-            out.push((s_idx, s_val, cut_rhs * inv_norm, eff));
+            out.push((s_idx, s_val, cut_rhs_norm, eff));
         }
 
         out

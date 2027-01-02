@@ -304,11 +304,13 @@ impl PyCutRows {
         let (ptr, idx) = (ixs(indptr)?, ixs(indices)?);
         let (ptr, idx) = (ptr.view(), idx.view());
         let (coef, rhs) = (f64s(coef)?, f64s(rhs)?);
+        let rhs_vec = slice(&rhs).to_vec();
         let rows = CutRows {
             ptr: (0..ptr.len()).map(|k| ptr.at(k)).collect(),
             idx: (0..idx.len()).map(|k| idx.at(k)).collect(),
             val: slice(&coef).to_vec(),
-            rhs: slice(&rhs).to_vec(),
+            local: vec![false; rhs_vec.len()],
+            rhs: rhs_vec,
         };
         let fits = rows.ptr.len() == rows.rhs.len() + 1
             && rows.ptr[0] == 0

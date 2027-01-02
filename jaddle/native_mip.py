@@ -42,14 +42,15 @@ def _arrays(mip):
 
 
 def run_linked(mip, link, **settings):
-    """The native search on ``mip`` as it is, in min form and without the
-    offset, with ``link`` (a ``solver.Link``) into it while it runs: the lean
-    feed's (``jaddle_mip._NativeLeanFeed``). ``settings`` are
-    ``solver.solve_mip``'s. Returns what that does."""
+    """The native search on ``mip`` as it is, in min form with ``mip.offset``
+    (so relative gap tolerances see the true objective magnitude), with
+    ``link`` (a ``solver.Link``) into it while it runs: the lean feed's
+    (``jaddle_mip._NativeLeanFeed``). ``settings`` are ``solver.solve_mip``'s.
+    Returns what that does (bounds include ``mip.offset``)."""
     from jaddle._native import solver
 
     return solver.solve_mip(
-        *_arrays(mip), 0.0, max_nodes=None, presolve=0, link=link, **settings
+        *_arrays(mip), float(mip.offset), max_nodes=None, presolve=0, link=link, **settings
     )
 
 

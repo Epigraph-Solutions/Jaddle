@@ -11,6 +11,7 @@ use crate::simplex::dual::{
     CompactBasis, SimplexSolver, SolveOptions, SolveStatus, VarStatus,
 };
 use crate::simplex::matrix::TreeLp;
+use crate::simplex::plunge::{PropEngine, RowsView};
 
 const INF: f64 = f64::INFINITY;
 
@@ -25,6 +26,7 @@ pub struct StrongSideResult {
     pub var: usize,
     pub is_down: bool,
     pub status: &'static str, // "optimal", "partial", "infeasible", "failed"
+    pub obj: f64,
     pub x: Option<Vec<f64>>,
     pub y_eq: Option<Vec<f64>>,
     pub y_ineq: Option<Vec<f64>>,
@@ -330,6 +332,34 @@ pub fn strong_branch(
     roundoff: f64,
     rc_tol: f64,
 ) -> Result<(Vec<StrongSideResult>, usize), &'static str> {
+    strong_branch_with_prop(
+        solver, basis, lower, upper, x, chosen, is_int, max_iters, seconds, lookahead,
+        objective_bound, keep_bases, compute_bounds, roundoff, rc_tol, None,
+    )
+}
+
+/// Strong branching with optional fast 2-pass bound propagation on each side
+/// before solving the child LP: detects propagation-infeasible sides in 0
+/// pivots and feeds tighter implied bounds to the dual simplex.
+#[allow(clippy::too_many_arguments)]
+pub fn strong_branch_with_prop(
+    solver: &mut SimplexSolver,
+    basis: Option<&CompactBasis>,
+    lower: &[f64],
+    upper: &[f64],
+    x: &[f64],
+    chosen: &[usize],
+    is_int: &[bool],
+    max_iters: usize,
+    seconds: Option<f64>,
+    lookahead: Option<usize>,
+    objective_bound: Option<f64>,
+    keep_bases: bool,
+    compute_bounds: bool,
+    roundoff: f64,
+    rc_tol: f64,
+    mut prop: Option<(&mut PropEngine, f64)>,
+) -> Result<(Vec<StrongSideResult>, usize), &'static str> {
     if chosen.is_empty() {
         return Ok((Vec::new(), 0));
     }
@@ -381,12 +411,28 @@ pub fn strong_branch(
             } else {
                 (x[var].ceil(), up)
             };
+            side_lo[var] = s_lo;
+            side_up[var] = s_up;
 
-            if !solver.tighten_col_bound(var, s_lo, s_up) {
+            // Optional 2-pass incremental propagation before pivoting.
+            let mut prop_moved: Vec<usize> = Vec::new();
+            let mut prop_infeas = false;
+            if let Some((ref mut pe, ptol)) = prop {
+                if pe.propagate_rows(
+                    &RowsView::of_lp(&solver.lp), is_int, &mut side_lo, &mut side_up,
+                    &[var], false, 2, ptol,
+                ) {
+                    prop_infeas = true;
+                } else if !pe.moved.is_empty() {
+                    prop_moved.extend_from_slice(&pe.moved);
+                }
+            }
+            if prop_infeas {
                 out.push(StrongSideResult {
                     var,
                     is_down,
                     status: "infeasible",
+                    obj: INF,
                     x: None,
                     y_eq: None,
                     y_ineq: None,
@@ -396,6 +442,62 @@ pub fn strong_branch(
                 });
                 gains[side_idx] = INF;
                 got_gains += 1;
+                if let Some((ref pe, _)) = prop {
+                    for &j in &pe.moved {
+                        side_lo[j] = lower[j];
+                        side_up[j] = upper[j];
+                    }
+                }
+                side_lo[var] = lo;
+                side_up[var] = up;
+                continue;
+            }
+
+            let mut used_prop = !prop_moved.is_empty();
+            let bounds_ok = if !used_prop {
+                solver.tighten_col_bound(var, s_lo, s_up)
+            } else {
+                match solver.update_bounds_in_place(&side_lo, &side_up) {
+                    Ok(ok) => ok,
+                    Err(_) => {
+                        // Dual infeasibility on a propagated nonbasic column is NOT
+                        // primal infeasibility: roll back and branch on `var` alone.
+                        solver.restore(&snap)?;
+                        for &j in &prop_moved {
+                            side_lo[j] = lower[j];
+                            side_up[j] = upper[j];
+                        }
+                        side_lo[var] = s_lo;
+                        side_up[var] = s_up;
+                        used_prop = false;
+                        solver.tighten_col_bound(var, s_lo, s_up)
+                    }
+                }
+            };
+
+            if !bounds_ok {
+                out.push(StrongSideResult {
+                    var,
+                    is_down,
+                    status: "infeasible",
+                    obj: INF,
+                    x: None,
+                    y_eq: None,
+                    y_ineq: None,
+                    basis: None,
+                    bound: Some((INF, true)),
+                    farkas: None,
+                });
+                gains[side_idx] = INF;
+                got_gains += 1;
+                if used_prop {
+                    for &j in &prop_moved {
+                        side_lo[j] = lower[j];
+                        side_up[j] = upper[j];
+                    }
+                }
+                side_lo[var] = lo;
+                side_up[var] = up;
                 solver.restore(&snap)?;
                 continue;
             }
@@ -422,6 +524,7 @@ pub fn strong_branch(
                         var,
                         is_down,
                         status: "infeasible",
+                        obj: INF,
                         x: None,
                         y_eq: None,
                         y_ineq: None,
@@ -451,15 +554,11 @@ pub fn strong_branch(
                     let bound = if let Some(rb) = res.rigorous_bound {
                         Some(rb)
                     } else if compute_bounds {
-                        side_lo[var] = s_lo;
-                        side_up[var] = s_up;
                         y_full[..solver.lp.n_eq].copy_from_slice(&y_eq);
                         y_full[solver.lp.n_eq..].copy_from_slice(&y_ineq);
                         let b = solver.lp.exact_side_bound(
                             &y_full, &side_lo, &side_up, is_int, roundoff, rc_tol,
                         );
-                        side_lo[var] = lo;
-                        side_up[var] = up;
                         Some(b)
                     } else {
                         None
@@ -473,6 +572,7 @@ pub fn strong_branch(
                         var,
                         is_down,
                         status: side_status,
+                        obj: res.obj,
                         x: Some(sx),
                         y_eq: Some(y_eq),
                         y_ineq: Some(y_ineq),
@@ -486,6 +586,7 @@ pub fn strong_branch(
                         var,
                         is_down,
                         status: "failed",
+                        obj: 0.0,
                         x: None,
                         y_eq: None,
                         y_ineq: None,
@@ -498,7 +599,13 @@ pub fn strong_branch(
                 }
             }
 
-            // O(1) rollback to parent node's factored basis & DSE weights!
+            // Restore side_lo/side_up and O(1) rollback solver to parent snapshot.
+            for &j in &prop_moved {
+                side_lo[j] = lower[j];
+                side_up[j] = upper[j];
+            }
+            side_lo[var] = lo;
+            side_up[var] = up;
             solver.restore(&snap)?;
         }
 

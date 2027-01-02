@@ -172,7 +172,36 @@ impl ConflictGraph {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.cliques.is_empty()
+        self.cliques.is_empty() && self.extra.iter().all(Vec::is_empty)
+    }
+
+    /// Merges extra binary literal conflict pairs `(u, v)` (e.g. from probing)
+    /// into the conflict graph.
+    pub fn add_conflicts(&mut self, pairs: &[(u32, u32)], is_binary: &[bool]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let limit = 2 * self.n;
+        let mut touched = vec![false; limit];
+        for &(u, v) in pairs {
+            let (uu, vv) = (u as usize, v as usize);
+            if uu >= limit || vv >= limit || uu / 2 == vv / 2 {
+                continue;
+            }
+            if !is_binary[uu / 2] || !is_binary[vv / 2] {
+                continue;
+            }
+            self.extra[uu].push(v);
+            self.extra[vv].push(u);
+            touched[uu] = true;
+            touched[vv] = true;
+        }
+        for (l, dirty) in touched.into_iter().enumerate() {
+            if dirty {
+                self.extra[l].sort_unstable();
+                self.extra[l].dedup();
+            }
+        }
     }
 
     /// The literals in conflict with `u`, as bits.
@@ -368,9 +397,17 @@ pub struct VariableBounds {
     pub d: Vec<f64>,
 }
 
-/// The variable bounds of the rows with two entries, a continuous and an
-/// integer one.
+/// The variable bounds of the rows with two entries (a continuous and an
+/// integer one), optionally augmented with probing-derived variable bounds.
 pub fn variable_bounds(rows: RowsOf, is_int: &[bool]) -> VariableBounds {
+    variable_bounds_with(rows, is_int, &[])
+}
+
+pub fn variable_bounds_with(
+    rows: RowsOf,
+    is_int: &[bool],
+    extra: &[(i64, i64, i64, f64, f64)],
+) -> VariableBounds {
     let mut found: Vec<(i64, i64, i64, f64, f64)> = Vec::new();
     for r in 0..rows.len() {
         let (idx, val) = rows.row(r);
@@ -388,7 +425,32 @@ pub fn variable_bounds(rows: RowsOf, is_int: &[bool]) -> VariableBounds {
             }
         }
     }
-    found.sort_by_key(|f| (f.0, f.1));
+    let n = is_int.len() as i64;
+    for &(y, kind, z, c, d) in extra {
+        if (0..n).contains(&y)
+            && (0..n).contains(&z)
+            && (kind == 0 || kind == 1)
+            && !is_int[y as usize]
+            && is_int[z as usize]
+            && c.is_finite()
+            && d.is_finite()
+        {
+            found.push((y, kind, z, c, d));
+        }
+    }
+    found.sort_by(|a, b| {
+        (a.0, a.1, a.2)
+            .cmp(&(b.0, b.1, b.2))
+            .then_with(|| a.3.total_cmp(&b.3))
+            .then_with(|| a.4.total_cmp(&b.4))
+    });
+    found.dedup_by(|a, b| {
+        a.0 == b.0
+            && a.1 == b.1
+            && a.2 == b.2
+            && (a.3 - b.3).abs() <= 1e-9 * (1.0 + a.3.abs())
+            && (a.4 - b.4).abs() <= 1e-9 * (1.0 + a.4.abs())
+    });
     let mut out = VariableBounds { ptr: vec![0; is_int.len() + 1], ..Default::default() };
     for (y, kind, z, c, d) in found {
         out.ptr[y as usize + 1] += 1;
@@ -429,5 +491,22 @@ mod tests {
         let found = variable_bounds(rows, &[false, true]);
         assert_eq!((found.ptr, found.kind), (vec![0, 3, 3], vec![0, 0, 1]));
         assert_eq!((found.c, found.d), (vec![-2.0, 5.0, -2.0], vec![6.0, 0.0, 6.0]));
+    }
+
+    #[test]
+    fn probing_conflicts_and_vbounds_merge_cleanly() {
+        let (ptr, idx) = ([0], []);
+        let (val, b) = ([], []);
+        let rows = RowsOf { ptr: &ptr, idx: &idx, val: &val, b: &b, n_eq: 0 };
+        let mut graph = ConflictGraph::new(rows, &[true; 3], &[0.0; 3], &[1.0; 3], 1e-6);
+        assert!(graph.is_empty());
+        // Add triangle (x0, x1, x2) via probing conflict edges.
+        graph.add_conflicts(&[(0, 2), (2, 4), (0, 4)], &[true; 3]);
+        assert!(!graph.is_empty());
+        assert_eq!(graph.cuts(&[0.5; 3], Limits::default()), vec![(vec![0, 1, 2], vec![1.0; 3], 1.0)]);
+
+        let vb = variable_bounds_with(rows, &[false, true], &[(0, 0, 1, 10.0, 0.0)]);
+        assert_eq!((vb.ptr, vb.kind, vb.z), (vec![0, 1, 1], vec![0], vec![1]));
+        assert_eq!((vb.c, vb.d), (vec![10.0], vec![0.0]));
     }
 }

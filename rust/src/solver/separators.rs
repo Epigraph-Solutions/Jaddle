@@ -5,7 +5,9 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::cliques::{ConflictGraph, Limits, RowsOf, VariableBounds, binaries, gub_partition, variable_bounds};
+use super::cliques::{
+    ConflictGraph, Limits, RowsOf, VariableBounds, binaries, gub_partition, variable_bounds_with,
+};
 use crate::common::{Ix, argsort};
 use crate::separate::{
     Matrix, Point, Scratch, Settings, Vb, clean_cut, cmir_cut, cover_cuts_k, mod_k_cuts_k, postprocess_cut_k, separate_k,
@@ -132,29 +134,54 @@ pub struct Separators<'a> {
     threads: usize,
 }
 
+/// Probing-derived binary conflicts and continuous variable bounds passed into
+/// root cut separators.
+#[derive(Clone, Default)]
+pub struct ProbingInfo {
+    pub conflicts: Vec<(u32, u32)>,
+    pub vbounds: Vec<(i64, i64, i64, f64, f64)>,
+}
+
 impl<'a> Separators<'a> {
     pub fn new(
         lp: &TreeLp, is_int: &'a [bool], lower: &'a [f64], upper: &'a [f64], threads: usize,
     ) -> Self {
-        Self::with(lp, is_int, lower, upper, threads, true)
+        Self::with(lp, is_int, lower, upper, threads, true, None)
+    }
+
+    pub fn with_probing(
+        lp: &TreeLp,
+        is_int: &'a [bool],
+        lower: &'a [f64],
+        upper: &'a [f64],
+        threads: usize,
+        probing: Option<&ProbingInfo>,
+    ) -> Self {
+        Self::with(lp, is_int, lower, upper, threads, true, probing)
     }
 
     fn with(
         lp: &TreeLp, is_int: &'a [bool], lower: &'a [f64], upper: &'a [f64], threads: usize,
-        conflicts: bool,
+        conflicts: bool, probing: Option<&ProbingInfo>,
     ) -> Self {
         let rows = Rows::of(lp);
         let is_binary = binaries(is_int, lower, upper);
         let none = vec![false; if conflicts { 0 } else { is_int.len() }];
         let of = if conflicts { &is_binary } else { &none };
-        let graph = ConflictGraph::new(rows.view(), of, lower, upper, 1e-6);
+        let mut graph = ConflictGraph::new(rows.view(), of, lower, upper, 1e-6);
+        if conflicts {
+            if let Some(info) = probing {
+                graph.add_conflicts(&info.conflicts, &is_binary);
+            }
+        }
+        let extra_vb = probing.map_or(&[][..], |info| &info.vbounds[..]);
         Separators {
             c_ptr: lp.csc_ptr.iter().map(|&k| k as i64).collect(),
             c_row: lp.csc_idx.iter().map(|&i| i as i64).collect(),
             c_val: lp.csc_val.clone(),
             is_eq: (0..lp.m).map(|r| r < lp.n_eq).collect(),
             gub: gub_partition(rows.view(), &is_binary, Some(&graph)),
-            bounds: variable_bounds(rows.view(), is_int),
+            bounds: variable_bounds_with(rows.view(), is_int, extra_vb),
             rows,
             is_int,
             is_binary,
@@ -167,7 +194,7 @@ impl<'a> Separators<'a> {
 
     /// The rows and their variable bounds, without the conflicts.
     pub fn bare(lp: &TreeLp, is_int: &'a [bool], lower: &'a [f64], upper: &'a [f64]) -> Self {
-        Self::with(lp, is_int, lower, upper, 1, false)
+        Self::with(lp, is_int, lower, upper, 1, false, None)
     }
 
     /// What each searched row has to spare at `x`.

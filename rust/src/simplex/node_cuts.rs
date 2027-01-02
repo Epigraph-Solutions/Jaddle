@@ -15,18 +15,19 @@ const MIN_EFFICACY: f64 = 1e-3;
 /// Two cuts of one round are at most this parallel (cosine).
 const MAX_PARALLEL: f64 = 0.9;
 /// Every node this shallow is tried, whatever the back-off.
-const ALWAYS_DEPTH: usize = 6;
-/// Below that depth, at most every so many nodes. (At 1 an LP of few rows
-/// spends its time on cuts: neos5 ran half the nodes.)
-const MIN_EVERY: usize = 4;
+const ALWAYS_DEPTH: usize = 8;
+/// Below that depth, at most every so many nodes.
+const MIN_EVERY: usize = 2;
 
-/// `coef x <= rhs` rows, in CSR form.
+/// `coef x <= rhs` rows, in CSR form. `local[i]` is true when cut `i` was
+/// derived using local node bounds and is valid only in that node's subtree.
 #[derive(Clone, Debug, Default)]
 pub struct CutRows {
     pub ptr: Vec<usize>,
     pub idx: Vec<usize>,
     pub val: Vec<f64>,
     pub rhs: Vec<f64>,
+    pub local: Vec<bool>,
 }
 
 impl CutRows {
@@ -38,16 +39,29 @@ impl CutRows {
         self.rhs.len()
     }
 
+    pub fn has_local(&self) -> bool {
+        self.local.iter().any(|&v| v)
+    }
+
+    pub fn is_local(&self, i: usize) -> bool {
+        self.local.get(i).copied().unwrap_or(false)
+    }
+
     pub fn row(&self, i: usize) -> (&[usize], &[f64]) {
         let at = self.ptr[i]..self.ptr[i + 1];
         (&self.idx[at.clone()], &self.val[at])
     }
 
     pub fn push(&mut self, idx: &[usize], val: &[f64], rhs: f64) {
+        self.push_marked(idx, val, rhs, false);
+    }
+
+    pub fn push_marked(&mut self, idx: &[usize], val: &[f64], rhs: f64, is_local: bool) {
         self.idx.extend_from_slice(idx);
         self.val.extend_from_slice(val);
         self.ptr.push(self.idx.len());
         self.rhs.push(rhs);
+        self.local.push(is_local);
     }
 
     fn efficacy(&self, i: usize, x: &[f64]) -> f64 {
@@ -72,7 +86,7 @@ pub struct CutPace {
 
 impl Default for CutPace {
     fn default() -> Self {
-        CutPace { every: 8, since: 0, tried: 0, helped: 0 }
+        CutPace { every: 4, since: 0, tried: 0, helped: 0 }
     }
 }
 
@@ -143,7 +157,7 @@ pub fn select(pool: Option<&CutRows>, fresh: &CutRows, x: &[f64], room: usize) -
             dense[j] = 0.0;
         }
         if !parallel {
-            taken.push(idx, val, rows.rhs[i]);
+            taken.push_marked(idx, val, rows.rhs[i], rows.is_local(i));
             norms.push(norm);
         }
     }
@@ -162,7 +176,7 @@ pub fn without_slack_cuts(basis: &CompactBasis, base_m: usize) -> CompactBasis {
     let mut rows = CutRows::new();
     for &k in &keep {
         let (idx, val) = cuts.row(k);
-        rows.push(idx, val, cuts.rhs[k]);
+        rows.push_marked(idx, val, cuts.rhs[k], cuts.is_local(k));
     }
     let mut out = basis
         .compacted(base_m, &keep, base_m + keep.len())
@@ -179,7 +193,7 @@ pub fn exchange(solver: &mut SimplexSolver, new: &CutRows) -> CompactBasis {
     let mut rows = basis.cuts.as_ref().map_or_else(CutRows::new, |c| c.as_ref().clone());
     for i in 0..new.len() {
         let (idx, val) = new.row(i);
-        rows.push(idx, val, new.rhs[i]);
+        rows.push_marked(idx, val, new.rhs[i], new.is_local(i));
     }
     let mut basis = basis.widened(base_m + rows.len());
     let rows = Arc::new(rows);
@@ -212,11 +226,11 @@ mod tests {
         for _ in 0..20 {
             pace.record(false);
         }
-        assert_eq!(pace.every, 16);
+        assert_eq!(pace.every, 8);
         for _ in 0..40 {
             pace.record(true);
         }
-        assert_eq!(pace.every, 4);
-        assert!(pace.due(3) && !pace.due(20) && !pace.due(20) && !pace.due(20) && pace.due(20));
+        assert_eq!(pace.every, 2);
+        assert!(pace.due(3) && !pace.due(20) && pace.due(20));
     }
 }

@@ -43,6 +43,9 @@ const GROUPS: u32 = 512;
 const PROBE: u32 = 1024;
 const FLOWS: u32 = 2048;
 
+/// Mask of every presolve rule.
+pub const ALL_RULES: u32 = (1 << 12) - 1;
+
 /// An integer column with more values than this is a flow to `FLOWS`.
 const WIDE: f64 = 1000.0;
 
@@ -57,8 +60,10 @@ const PROBE_MIN_SHARE: f64 = 0.05;
 /// No row takes more than this multiple of an equation: a point that misses
 /// the equation by 1e-9 then misses that row by at most 1e-6.
 const MAX_FACTOR: f64 = 1000.0;
-/// Entries a substitution may add.
+/// Entries a substitution may add (continuous columns tolerate a little more
+/// fill because eliminating them shrinks the LP basis directly).
 const MAX_FILL: isize = 10;
+const MAX_FILL_CONT: isize = 16;
 
 /// Interchangeable rows are merged only where this share of the columns goes:
 /// the sums are general integers, which symmetry breaking and the cuts on
@@ -1154,6 +1159,7 @@ impl Model {
             match self.rows[i].len() {
                 2 if self.has(DOUBLETONS) => self.doubleton(i)?,
                 3..=1000 => {
+                    self.implied_integer_bounds(i)?;
                     let gone = self.has(FLOWS) && self.integer_flow(i)?;
                     if !gone && self.has(FREE) {
                         self.free_column(i)?;
@@ -1242,15 +1248,54 @@ impl Model {
         Ok(false)
     }
 
+    /// Tightens bounds of a continuous column that equation `i` forces to be
+    /// integer: every other column in `i` is integer and dividing the row by
+    /// the continuous column's coefficient yields exact whole numbers.
+    fn implied_integer_bounds(&mut self, i: usize) -> Go {
+        let mut target: Option<(usize, f64)> = None;
+        for &(j, a) in &self.rows[i] {
+            let j = j as usize;
+            if !self.int[j] {
+                if target.is_some() {
+                    return Ok(());
+                }
+                target = Some((j, a));
+            }
+        }
+        let Some((j, a)) = target else { return Ok(()) };
+        if a == 0.0 || !is_whole(self.rl[i] / a) || (self.rl[i] / a) * a != self.rl[i] {
+            return Ok(());
+        }
+        let exact = self.rows[i].iter().all(|&(k, v)| {
+            k as usize == j || (is_whole(v / a) && (v / a) * a == v)
+        });
+        if !exact {
+            return Ok(());
+        }
+        let nl = if self.lb[j].is_finite() { (self.lb[j] - INT_TOL).ceil() } else { -INF };
+        let nu = if self.ub[j].is_finite() { (self.ub[j] + INT_TOL).floor() } else { INF };
+        if nl > self.lb[j] || nu < self.ub[j] {
+            if self.tighten(j, nl, nu)? {
+                self.count("implied_integer_bounds", 1);
+            }
+        }
+        Ok(())
+    }
+
     fn free_column(&mut self, i: usize) -> Go {
         let top = self.rows[i].iter().fold(0.0f64, |t, e| t.max(e.1.abs()));
         let mut choice: Vec<(usize, usize, f64)> = self.rows[i]
             .iter()
-            .filter(|&&(j, a)| self.col_len[j as usize] <= 4 && a.abs() >= 0.01 * top)
+            .filter(|&&(j, a)| {
+                let j = j as usize;
+                let max_deg = if self.int[j] { 4 } else { 12 };
+                let min_ratio = if self.int[j] { 0.01 } else { 1e-3 };
+                self.col_len[j] <= max_deg && a.abs() >= min_ratio * top
+            })
             .map(|&(j, a)| (self.col_len[j as usize], j as usize, a))
             .collect();
         choice.sort_unstable_by_key(|c| (c.0, c.1));
-        for (_, j, a) in choice.into_iter().take(10) {
+        for (_, j, a) in choice.into_iter().take(20) {
             if !self.can_leave(i, j, a) {
                 continue;
             }
@@ -1409,7 +1454,8 @@ impl Model {
                 new.push((k, v));
             }
             fill += new.len() as isize - old.len() as isize;
-            if fill > MAX_FILL {
+            let fill_limit = if self.int[j] { MAX_FILL } else { MAX_FILL_CONT };
+            if fill > fill_limit {
                 return Ok(false);
             }
             changed.push((r, f, new));

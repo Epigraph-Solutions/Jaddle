@@ -56,7 +56,9 @@ const BASIS_BYTES: usize = 2_000_000_000;
 /// fails is split without one.
 const COLD_TRIES: u64 = 3;
 
-/// What branching has learned, by column.
+/// What branching has learned, by column, with a cached immutable snapshot so
+/// workers share `Arc<History>` across plunges without cloning `11 * n` f64s
+/// on every plunge.
 #[derive(Clone)]
 pub struct History {
     pub pc_sum: [Vec<f64>; 2],
@@ -68,6 +70,8 @@ pub struct History {
     pub children: [Vec<f64>; 2],
     pub inference_sum: [Vec<f64>; 2],
     pub inference_count: [Vec<f64>; 2],
+    dirty: usize,
+    cached: Option<Arc<History>>,
 }
 
 impl History {
@@ -82,7 +86,38 @@ impl History {
             children: pair(),
             inference_sum: pair(),
             inference_count: pair(),
+            dirty: 0,
+            cached: None,
         }
+    }
+
+    /// Cheap O(1) `Arc` snapshot of the history, rebuilt only after enough
+    /// updates have accumulated (proportional to column count).
+    pub fn snapshot(&mut self) -> Arc<History> {
+        let refresh = (self.conflict.len() / 2048).clamp(1, 64);
+        if self.cached.is_none() || self.dirty >= refresh {
+            let snap = Arc::new(History {
+                pc_sum: self.pc_sum.clone(),
+                pc_count: self.pc_count.clone(),
+                conflict: self.conflict.clone(),
+                bump: self.bump,
+                cutoffs: self.cutoffs.clone(),
+                children: self.children.clone(),
+                inference_sum: self.inference_sum.clone(),
+                inference_count: self.inference_count.clone(),
+                dirty: 0,
+                cached: None,
+            });
+            self.cached = Some(Arc::clone(&snap));
+            self.dirty = 0;
+            snap
+        } else {
+            Arc::clone(self.cached.as_ref().unwrap())
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.cached = None;
     }
 
     /// The columns a closed box had moved from the root's gain a score.
@@ -97,9 +132,11 @@ impl History {
             self.conflict.iter_mut().for_each(|v| *v /= self.bump);
             self.bump = 1.0;
         }
+        self.dirty += 1;
     }
 
     fn learn(&mut self, out: &PlungeOutput) {
+        let any = !out.pc_obs.is_empty() || !out.branch_stats.is_empty();
         for &(side, var, gain) in &out.pc_obs {
             self.pc_sum[side as usize][var] += gain;
             self.pc_count[side as usize][var] += 1.0;
@@ -113,6 +150,9 @@ impl History {
                     self.inference_count[side][var] += 1.0;
                 }
             }
+        }
+        if any {
+            self.dirty += 1;
         }
     }
 }
@@ -198,6 +238,10 @@ pub fn run(search: &Search<'_>) {
                 state.status = "time_limit";
                 search.halt.store(true, Ordering::Relaxed);
             } else if state.gap_closed(search) {
+                state.done = true;
+                search.halt.store(true, Ordering::Relaxed);
+            } else if search.should_restart(&state) {
+                state.status = "restart";
                 state.done = true;
                 search.halt.store(true, Ordering::Relaxed);
             }
@@ -353,7 +397,7 @@ impl<'a> Worker<'a> {
             root_basis = state.root_basis.clone();
             best = if options.cuts { state.incumbent.as_ref().map(|b| b.1.clone()) } else { None };
         }
-        let history = search.history.lock().unwrap().clone();
+        let history = search.history.lock().unwrap().snapshot();
         let strong_iters = match lps {
             0 => 100,
             _ => (2 * node_pivots / lps).clamp(10, 100),
@@ -369,8 +413,8 @@ impl<'a> Worker<'a> {
         // A node without a basis starts from the root's.
         let basis = if hot { None } else { node.basis.take().or(root_basis) };
         let several = search.threads() > 1;
-        // Cuts for single nodes, once there is a cutoff to reach.
-        let cuts = options.cuts && best.is_some();
+        // Cuts for single nodes (even before an incumbent is found).
+        let cuts = options.cuts;
         let pool = if cuts { search.pool.lock().unwrap().rows() } else { None };
         let learning = budget > 0.0;
         let rows = if learning { search.conflicts.lock().unwrap().snapshot() } else { None };
@@ -444,13 +488,16 @@ impl<'a> Worker<'a> {
             },
         );
         search.history.lock().unwrap().learn(&out);
-        if let (false, Some(best)) = (out.gmi_cuts.is_empty(), &best) {
+        if !out.gmi_cuts.is_empty() {
             let mut pool = search.pool.lock().unwrap();
             let mut shared = Vec::new();
-            for (idx, coef, rhs, _) in out.gmi_cuts.drain(..).flat_map(|(_, cuts)| cuts) {
+            for (idx, coef, rhs, eff) in out.gmi_cuts.drain(..).flat_map(|(_, cuts)| cuts) {
                 let cut = Cut { idx, coef, rhs };
-                if cut.dot(best) <= rhs + 1e-6 * (1.0 + rhs.abs()) {
-                    pool.add(&cut, pool_nnz);
+                let keeps = best.as_ref().is_none_or(|b| {
+                    cut.dot(b) <= rhs + 1e-6 * (1.0 + rhs.abs())
+                });
+                if keeps {
+                    pool.add_scored(&cut, pool_nnz, eff, false);
                     if whole {
                         shared.push(cut);
                     }
@@ -476,13 +523,24 @@ impl<'a> Worker<'a> {
         }
         let max_nnz = ConflictPool::max_nnz(root.lower.len());
         let mut new = Vec::new();
+        let (is_int, tol) = (&search.problem.arrays.integer, search.options.feas_tol);
         for (lower, upper, constant, r) in out.farkas_proofs.drain(..) {
-            new.extend(conflicts::proof(constant, &r, &inside(root, &lower, &upper), None, max_nnz));
+            if let Some(mut row) =
+                conflicts::proof(constant, &r, &inside(root, &lower, &upper), None, max_nnz)
+            {
+                conflicts::strengthen_farkas(&mut row, is_int, &root.lower, &root.upper);
+                new.push(row);
+            }
         }
         for (lower, upper, constant, r) in out.obj_proofs.drain(..) {
             new.extend(conflicts::proof(constant, &r, &inside(root, &lower, &upper), Some(cutoff), max_nnz));
         }
-        let (is_int, tol) = (&search.problem.arrays.integer, search.options.feas_tol);
+        for pc in out.prop_conflicts.drain(..) {
+            let at = inside(root, &pc.lower, &pc.upper);
+            new.extend(conflicts::analyze_prop_conflict(
+                &mut self.nogood_prop, &self.lp, is_int, &pc, &at, tol, max_nnz,
+            ));
+        }
         for (lower, upper) in out.prop_nogoods.drain(..) {
             new.extend(conflicts::nogood(&mut self.nogood_prop, &self.lp, is_int, &inside(root, &lower, &upper), tol));
         }
