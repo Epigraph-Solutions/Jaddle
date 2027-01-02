@@ -3,6 +3,7 @@
 //! (`jaddle_mip.solve(engine="native")`). `search::solve` is the entry.
 
 pub mod cliques;
+pub mod conflicts;
 pub mod cuts;
 pub mod model;
 pub mod queue;

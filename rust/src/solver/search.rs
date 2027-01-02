@@ -5,6 +5,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::conflicts::ConflictPool;
 use super::cuts::{self, Pool, Vertex};
 use super::model::{Problem, cleaned, is_feasible, objective};
 use super::queue::{Node, Queue};
@@ -89,6 +90,11 @@ pub struct Counters {
     pub node_cut_rounds: usize,
     pub node_cuts: usize,
     pub root_seconds: f64,
+    pub strong_seconds: f64,
+    /// Nodes the conflict rows closed, their seconds, and the rows held.
+    pub conflict_pruned: usize,
+    pub conflict_seconds: f64,
+    pub conflicts: usize,
 }
 
 pub struct Outcome {
@@ -172,6 +178,7 @@ pub struct Search<'a> {
     pub history: Mutex<History>,
     /// Cuts for the nodes' own rounds.
     pub pool: Mutex<Pool>,
+    pub conflicts: Mutex<ConflictPool>,
     state: Mutex<State>,
     pub wake: Condvar,
 }
@@ -342,8 +349,12 @@ impl State {
         let (mut lower, mut upper) = (self.root.lower.clone(), self.root.upper.clone());
         let is_int = &search.problem.arrays.integer;
         let (mut r, mut moved) = (vec![0.0; lower.len()], Vec::new());
-        let (_, bound, rigorous) = lp.exact_bound_and_rc_fix(
+        let (constant, bound, rigorous) = lp.exact_bound_and_rc_fix(
             &y, &mut lower, &mut upper, is_int, ROUNDOFF, RC_TOL, self.cutoff, &mut r, &mut moved,
+        );
+        let proven_cutoff = search.proof_cutoff(self.cutoff);
+        search.conflicts.lock().unwrap().set_root(
+            constant, &r, &self.root.lower, &self.root.upper, proven_cutoff,
         );
         let tol = search.options.feas_tol;
         let empty = rigorous && bound >= self.cutoff
@@ -392,6 +403,7 @@ impl<'a> Search<'a> {
             live,
             history: Mutex::new(History::new(problem.n())),
             pool: Mutex::new(Pool::default()),
+            conflicts: Mutex::new(ConflictPool::new(&problem.lp.c)),
             state: Mutex::new(State {
                 queue: Queue::default(),
                 active: vec![None; options.threads],
@@ -473,6 +485,16 @@ impl<'a> Search<'a> {
         state.cutoff = cutoff;
         state.cutoff_bound = self.round_bound(cutoff);
         self.live.lower(state.cutoff, state.cutoff_bound);
+    }
+
+    /// The most a point below `cutoff` can cost: with an objective step, the
+    /// multiple of it at or below the cutoff, a hair up.
+    pub fn proof_cutoff(&self, cutoff: f64) -> f64 {
+        let step = self.problem.step;
+        if step <= 0.0 || !cutoff.is_finite() {
+            return cutoff;
+        }
+        step * (cutoff / step + 1e-9).floor()
     }
 
     /// `bound` rounded up to a multiple of the objective's step, less a
@@ -717,7 +739,7 @@ impl<'a> Search<'a> {
             open_nodes: state.queue.len(),
             unresolved: state.unresolved,
             root_bound: state.root_bound + offset,
-            counters: state.counters.clone(),
+            counters: Counters { conflicts: self.conflicts.lock().unwrap().len(), ..state.counters.clone() },
             refused: state.refused,
             start_accepted: false,
             presolved: (0, 0, 0, 0.0),

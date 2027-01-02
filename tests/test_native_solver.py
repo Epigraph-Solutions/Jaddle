@@ -238,3 +238,35 @@ def test_cut_selection_is_the_python_one(incumbent):
             [cut[3] for cut in cuts], x, c, ints, best, 15,
         )
         assert [id(cut) for cut in want] == [id(cuts[k]) for k in got], seed
+
+
+@pytest.mark.parametrize("cutoff", [None, 1.5])
+def test_conflict_proofs_match_the_python_pool(cutoff):
+    from jaddle._native import solver
+    kept = 0
+    for seed in range(300):
+        rng = np.random.default_rng(seed)
+        n = 40
+        r = np.where(rng.random(n) < 0.7, rng.normal(size=n), 0.0)
+        low, up = np.zeros(n), rng.integers(1, 4, n).astype(float)
+        up[rng.random(n) < 0.03] = np.inf
+        lower, upper = low.copy(), up.copy()
+        moved = rng.random(n) < 0.5
+        lower[moved & (r > 0)] = 1.0
+        upper[moved & (r < 0)] = 0.0
+        constant = -float(np.where(r > 0, r * lower, r * np.minimum(upper, 9)).sum())
+        constant += float(rng.exponential(2.0)) + (cutoff or 0.0)
+        pool = jm.ConflictPool(n, np.ones(n, bool), max_nnz=12)
+        if cutoff is not None:
+            pool.set_cutoff(cutoff)
+        kind = "farkas" if cutoff is None else "objective"
+        want = pool.add(constant, r, lower, upper, low, up, kind)
+        got = solver.conflict_proof(constant, r, lower, upper, low, up, cutoff, 12)
+        assert want == (got is not None), seed
+        if want:
+            kept += 1
+            idx, coef, offset, _ = pool.rows[0]
+            assert got[0] == list(idx), seed
+            np.testing.assert_allclose(got[1], coef)
+            assert got[2] == pytest.approx(offset, abs=1e-9)
+    assert kept > 30

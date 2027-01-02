@@ -9,6 +9,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use super::conflicts::{proof, Within};
 use super::cliques::{ConflictGraph, RowsOf, binaries};
 use super::search::{Event, Options, solve};
 use super::separators::{Cut, select};
@@ -166,6 +167,9 @@ fn solve_mip<'py>(
     d.set_item("node_cut_rounds", c.node_cut_rounds)?;
     d.set_item("node_cuts", c.node_cuts)?;
     d.set_item("root_seconds", c.root_seconds)?;
+    d.set_item("conflicts", c.conflicts)?;
+    d.set_item("conflict_pruned", c.conflict_pruned)?;
+    d.set_item("conflict_seconds", c.conflict_seconds)?;
     Ok(d)
 }
 
@@ -224,8 +228,33 @@ fn select_cuts<'py>(
     Ok(select(&cuts, slice(&x), slice(&cost), slice(&integer), best.as_ref().map(|b| slice(b)), most))
 }
 
+/// `conflicts::proof`'s row, for the tests: `(idx, coef, offset)`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn conflict_proof<'py>(
+    constant: f64,
+    r: &Bound<'py, PyAny>,
+    lower: &Bound<'py, PyAny>,
+    upper: &Bound<'py, PyAny>,
+    root_lower: &Bound<'py, PyAny>,
+    root_upper: &Bound<'py, PyAny>,
+    cutoff: Option<f64>,
+    max_nnz: usize,
+) -> PyResult<Option<(Vec<u32>, Vec<f64>, f64)>> {
+    let (r, lower, upper) = (f64s(r)?, f64s(lower)?, f64s(upper)?);
+    let (root_lower, root_upper) = (f64s(root_lower)?, f64s(root_upper)?);
+    let at = Within {
+        lower: slice(&lower),
+        upper: slice(&upper),
+        root_lower: slice(&root_lower),
+        root_upper: slice(&root_upper),
+    };
+    Ok(proof(constant, slice(&r), &at, cutoff, max_nnz).map(|row| (row.idx, row.coef, row.offset)))
+}
+
 pub fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solve_mip, m)?)?;
     m.add_function(wrap_pyfunction!(clique_cuts, m)?)?;
-    m.add_function(wrap_pyfunction!(select_cuts, m)?)
+    m.add_function(wrap_pyfunction!(select_cuts, m)?)?;
+    m.add_function(wrap_pyfunction!(conflict_proof, m)?)
 }

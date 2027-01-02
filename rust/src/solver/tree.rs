@@ -8,8 +8,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use super::conflicts::{self, ConflictPool, Snapshot, Within};
 use super::cuts::max_nnz;
 use super::queue::{Node, Order};
 use super::search::{RootBox, Search, State};
@@ -44,6 +45,7 @@ const RELIABLE: usize = 8;
 /// Strong branching's pivots: a share of the node LPs', and free ones.
 const STRONG_SHARE: f64 = 0.5;
 const STRONG_FREE: f64 = 100_000.0;
+const CONFLICT_DECAY: f64 = 0.95;
 /// Bases of queued nodes, in bytes.
 const BASIS_BYTES: usize = 2_000_000_000;
 /// Cold solves tried, each with other perturbations, before a node whose LP
@@ -56,6 +58,8 @@ pub struct History {
     pub pc_sum: [Vec<f64>; 2],
     pub pc_count: [Vec<f64>; 2],
     pub conflict: Vec<f64>,
+    /// What the next conflict adds to its columns' scores; it grows.
+    bump: f64,
     pub cutoffs: [Vec<f64>; 2],
     pub children: [Vec<f64>; 2],
     pub inference_sum: [Vec<f64>; 2],
@@ -69,10 +73,25 @@ impl History {
             pc_sum: pair(),
             pc_count: pair(),
             conflict: vec![0.0; n],
+            bump: 1.0,
             cutoffs: pair(),
             children: pair(),
             inference_sum: pair(),
             inference_count: pair(),
+        }
+    }
+
+    /// The columns a closed box had moved from the root's gain a score.
+    fn bump(&mut self, root: &RootBox, lower: &[f64], upper: &[f64]) {
+        for j in 0..lower.len() {
+            if lower[j] > root.lower[j] || upper[j] < root.upper[j] {
+                self.conflict[j] += self.bump;
+            }
+        }
+        self.bump /= CONFLICT_DECAY;
+        if self.bump > 1e100 {
+            self.conflict.iter_mut().for_each(|v| *v /= self.bump);
+            self.bump = 1.0;
         }
     }
 
@@ -133,6 +152,8 @@ struct Worker<'a> {
     solver: SimplexSolver,
     prop: PropEngine,
     conflict_prop: PropEngine,
+    /// For no-goods, over the shared rows.
+    nogood_prop: PropEngine,
     pace: CutPace,
     lp: Arc<TreeLp>,
 }
@@ -184,6 +205,7 @@ impl<'a> Worker<'a> {
             solver,
             prop: PropEngine::new(lp.m),
             conflict_prop: PropEngine::new(0),
+            nogood_prop: PropEngine::new(lp.m),
             pace: CutPace::default(),
             lp,
         }
@@ -243,7 +265,7 @@ impl<'a> Worker<'a> {
         let problem = search.problem;
         let options = &search.options;
         let Held { mut node, left, hot } = job;
-        let (root, cutoff, cutoff_bound, steps, node_pivots, strong_pivots, lps, root_basis, best);
+        let (root, cutoff, cutoff_bound, steps, node_pivots, strong_pivots, lps, root_basis, best, budget);
         {
             let mut state = search.lock();
             if search.halt.load(Ordering::Relaxed) {
@@ -260,6 +282,9 @@ impl<'a> Worker<'a> {
             }
             steps = most.min(options.max_nodes.saturating_sub(state.nodes).max(1));
             let c = &state.counters;
+            budget = conflicts::budget(
+                c.lp_seconds + c.strong_seconds, state.nodes, c.conflict_pruned, c.conflict_seconds,
+            );
             (node_pivots, strong_pivots, lps) = (c.pivots, c.strong_pivots, c.lps);
             root_basis = state.root_basis.clone();
             best = if options.cuts { state.incumbent.as_ref().map(|b| b.1.clone()) } else { None };
@@ -283,6 +308,8 @@ impl<'a> Worker<'a> {
         // Cuts for single nodes, once there is a cutoff to reach.
         let cuts = options.cuts && best.is_some();
         let pool = if cuts { search.pool.lock().unwrap().rows() } else { None };
+        let learning = budget > 0.0;
+        let rows = if learning { search.conflicts.lock().unwrap().snapshot() } else { None };
         let (pool_nnz, gmi_nnz) = max_nnz(problem.n());
         let mut out = run_plunge(
             &mut self.solver,
@@ -330,16 +357,16 @@ impl<'a> Worker<'a> {
                 strong_cutoff: true,
                 plunge_child_mode: 2,
                 do_propagate: true,
-                do_conflicts: false,
+                do_conflicts: learning,
                 want_cuts: false,
                 gmi_max_nnz: gmi_nnz,
                 gmi_max_cuts: 32,
                 gmi_min_eff: MIN_EFFICACY,
                 node_seconds: search.seconds_left(),
                 total_seconds: search.seconds_left(),
-                conflicts: None,
-                conflict_cutoff: INF,
-                conflict_budget: 0.0,
+                conflicts: rows.as_ref().map(|shown| &shown.rows),
+                conflict_cutoff: search.proof_cutoff(cutoff),
+                conflict_budget: budget.max(0.0),
                 node_pivots: node_pivots as f64,
                 strong_pivots: strong_pivots as f64,
                 strong_share: STRONG_SHARE,
@@ -361,7 +388,48 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        let learnt = self.learn(&root, rows.as_deref(), &mut out);
+        out.conflict_seconds += learnt;
         self.file(&root, node, left, out)
+    }
+
+    /// Adds what the regions `out` closed teach to the pool. Returns its
+    /// seconds.
+    fn learn(&mut self, root: &RootBox, rows: Option<&Snapshot>, out: &mut PlungeOutput) -> f64 {
+        let started = Instant::now();
+        let search = self.search;
+        let (cutoff, _) = search.live.get();
+        let cutoff = search.proof_cutoff(cutoff);
+        fn inside<'a>(root: &'a RootBox, lower: &'a [f64], upper: &'a [f64]) -> Within<'a> {
+            Within { lower, upper, root_lower: &root.lower, root_upper: &root.upper }
+        }
+        let max_nnz = ConflictPool::max_nnz(root.lower.len());
+        let mut new = Vec::new();
+        for (lower, upper, constant, r) in out.farkas_proofs.drain(..) {
+            new.extend(conflicts::proof(constant, &r, &inside(root, &lower, &upper), None, max_nnz));
+        }
+        for (lower, upper, constant, r) in out.obj_proofs.drain(..) {
+            new.extend(conflicts::proof(constant, &r, &inside(root, &lower, &upper), Some(cutoff), max_nnz));
+        }
+        let (is_int, tol) = (&search.problem.arrays.integer, search.options.feas_tol);
+        for (lower, upper) in out.prop_nogoods.drain(..) {
+            new.extend(conflicts::nogood(&mut self.nogood_prop, &self.lp, is_int, &inside(root, &lower, &upper), tol));
+        }
+        if !new.is_empty() || !out.conflict_acted.is_empty() {
+            let mut pool = search.conflicts.lock().unwrap();
+            if let Some(shown) = rows {
+                let acted = out.conflict_acted.iter().map(|&i| shown.ids[i]);
+                pool.mark_used(acted.filter(|&id| id != u64::MAX));
+            }
+            new.into_iter().for_each(|row| pool.add(row));
+        }
+        if !out.conflict_boxes.is_empty() {
+            let mut history = search.history.lock().unwrap();
+            for (lower, upper) in out.conflict_boxes.drain(..) {
+                history.bump(root, &lower, &upper);
+            }
+        }
+        started.elapsed().as_secs_f64()
     }
 
     /// Files what `out` left of `node`, which stays this worker's until then.
@@ -400,6 +468,9 @@ impl<'a> Worker<'a> {
         c.lp_seconds += out.lp_seconds;
         c.strong_lps += out.strong_lps;
         c.strong_pivots += out.strong_pivots;
+        c.strong_seconds += out.strong_seconds;
+        c.conflict_pruned += out.conflict_pruned;
+        c.conflict_seconds += out.conflict_seconds;
         c.node_cut_rounds += out.node_cut_rounds;
         c.node_cuts += out.node_cuts;
         c.infeasible += out.infeasible;
@@ -498,6 +569,13 @@ impl<'a> Worker<'a> {
         };
         if fallback.is_timeout || search.halt.load(Ordering::Relaxed) {
             children.push(node_of(root, child, node.epoch));
+            return;
+        }
+        if child.lower == child.upper {
+            // One point is left. It counts or it does not; no LP is needed.
+            search.offer(&child.lower, 'T');
+            let floor = child.bound.max(search.lock().cutoff_bound);
+            closed.push((floor, true, child.proven.max(floor)));
             return;
         }
         search.lock().counters.failures += 1;
